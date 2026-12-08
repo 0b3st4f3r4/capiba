@@ -323,6 +323,40 @@ export async function fetchLakehouseRegionalOverlap(meshId, territoryIds = [], o
   return apiRequest(qsStr ? `${basePath}?${qsStr}` : basePath, options);
 }
 
+export async function fetchLakehouseHistoricalBridge(territoryId, metricCode = "", options = {}) {
+  const qs = new URLSearchParams();
+  if (territoryId && String(territoryId).trim()) {
+    qs.set("territory_id", String(territoryId).trim());
+  }
+  if (metricCode && String(metricCode).trim()) {
+    qs.set("metric_code", String(metricCode).trim());
+  }
+  const basePath = "/api/lakehouse/historical/ibge-1989-2017";
+  const qsStr = qs.toString();
+  return apiRequest(qsStr ? `${basePath}?${qsStr}` : basePath, options);
+}
+
+export async function fetchLakehousePointLayers(layerKind = "", territoryId = "", options = {}) {
+  const qs = new URLSearchParams();
+  if (layerKind && String(layerKind).trim()) {
+    qs.set("layer_kind", String(layerKind).trim());
+  }
+  if (territoryId && String(territoryId).trim()) {
+    qs.set("territory_id", String(territoryId).trim());
+  }
+  const basePath = "/api/lakehouse/geo/point-layers";
+  const qsStr = qs.toString();
+  return apiRequest(qsStr ? `${basePath}?${qsStr}` : basePath, options);
+}
+
+export async function evaluateParticipatoryValidation(payload = {}, options = {}) {
+  return apiRequest("/api/curation/participatory-validation/evaluate", {
+    ...options,
+    method: "POST",
+    body: payload
+  });
+}
+
 export async function submitSignal(signalPayload = {}, options = {}) {
   const body = {
     territory_id: signalPayload.territory_id,

@@ -4,6 +4,8 @@ import { $, TERRITORY_LEVEL_LABELS, nav, openModalDialog, renderErrorState, show
 import { escapeHtml, formatBrl, formatMathHtml, formatNumber } from "./format.js";
 import {
   apiRequest,
+  fetchLakehouseHistoricalBridge,
+  fetchLakehousePointLayers,
   fetchLakehouseRegionalOverlap,
   fetchRegionDrilldown,
   fetchRegionRollup,
@@ -381,6 +383,360 @@ export async function handleAnalyzeRegionalOverlap() {
       message: err.message,
       kind: err?.kind || "",
       onRetry: handleAnalyzeRegionalOverlap
+    });
+  }
+}
+
+export const POINT_EXACT_COUNT_NOTICE =
+  "Contagem exata de equipamentos georreferenciados — sem estimativa por área";
+
+export const CONTEXTUAL_LAYER_LABELS = Object.freeze({
+  watershed_basin: "Bacia Hidrográfica",
+  watershedbasin: "Bacia Hidrográfica",
+  biome: "Bioma",
+  conservation_unit: "Unidade de Conservação",
+  conservationunit: "Unidade de Conservação",
+  indigenous_land: "Terra Indígena",
+  indigenousland: "Terra Indígena",
+  concession_area: "Área de Concessão",
+  concessionarea: "Área de Concessão"
+});
+
+export const CIVIC_POINT_KIND_LABELS = Object.freeze({
+  public_facility_cnes: "Saúde (CNES)",
+  publicfacilitycnes: "Saúde (CNES)",
+  public_facility_inep: "Educação (INEP)",
+  publicfacilityinep: "Educação (INEP)",
+  public_facility_suas: "Assistência Social (SUAS)",
+  publicfacilitysuas: "Assistência Social (SUAS)",
+  ana_snisb_dam: "Barragens (ANA/SNISB)",
+  anasnisbdam: "Barragens (ANA/SNISB)",
+  senappen_unit: "Unidades Prisionais (SENAPPEN)",
+  senappenunit: "Unidades Prisionais (SENAPPEN)"
+});
+
+function normalizeLayerEnumKey(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+}
+
+export function formatContextualLayerLabel(kind) {
+  const norm = normalizeLayerEnumKey(kind);
+  return CONTEXTUAL_LAYER_LABELS[norm] || String(kind || "Camada contextual");
+}
+
+export function formatCivicPointKindLabel(kind) {
+  const norm = normalizeLayerEnumKey(kind);
+  return CIVIC_POINT_KIND_LABELS[norm] || String(kind || "Equipamento");
+}
+
+export function isNotAskablePreEmancipation(point) {
+  if (!point || typeof point !== "object") return false;
+  if (point.is_pre_emancipation === true || point.pre_emancipation === true) {
+    return true;
+  }
+  const raw = normalizeLayerEnumKey(point.codd_status ?? point.status ?? point.value_status ?? "");
+  return raw === "not_askable" || raw === "notaskable" || raw === "3" || point.codd_status === 3;
+}
+
+export function formatPreEmancipationLabel(plainGuide = isPlainGuideActive()) {
+  if (plainGuide) {
+    return "Município ainda não existia neste ano";
+  }
+  return "NotAskable (pré-emancipação — município ainda não existia neste ano)";
+}
+
+function normalizePointLayerReports(payload) {
+  if (!payload) return [];
+  if (Array.isArray(payload)) return payload.filter(Boolean);
+  if (Array.isArray(payload.reports)) return payload.reports.filter(Boolean);
+  if (Array.isArray(payload.layers)) return payload.layers.filter(Boolean);
+  return [payload];
+}
+
+export function renderPointLayersPanelHtml(
+  payload,
+  {
+    plainGuide = isPlainGuideActive(),
+    includeNotice = true,
+    emptyMessage = "Nenhuma camada contextual georreferenciada carregada para este território ainda."
+  } = {}
+) {
+  const reports = normalizePointLayerReports(payload);
+  const noticeHtml = includeNotice
+    ? `<p class="contextual-point-notice u-mb-xs" role="note">${escapeHtml(POINT_EXACT_COUNT_NOTICE)}</p>`
+    : "";
+
+  const allFeatures = reports.flatMap((rep) => {
+    const features = Array.isArray(rep?.features)
+      ? rep.features
+      : Array.isArray(rep?.polygons)
+        ? rep.polygons
+        : Array.isArray(rep?.items)
+          ? rep.items
+          : [];
+    return features.map((f) => ({ rep, f }));
+  });
+
+  if (!reports.length || !allFeatures.length) {
+    return `${noticeHtml}<p class="empty-state u-mt-xs">${escapeHtml(emptyMessage)}</p>`;
+  }
+
+  const auditMode = !plainGuide;
+  const blocksHtml = reports
+    .map((rep) => {
+      const features = Array.isArray(rep?.features)
+        ? rep.features
+        : Array.isArray(rep?.polygons)
+          ? rep.polygons
+          : Array.isArray(rep?.items)
+            ? rep.items
+            : [];
+      if (!features.length) return "";
+      const layerLabel = formatContextualLayerLabel(rep.layer_kind || rep.kind || features[0]?.layer_kind);
+      const prorationBadge =
+        rep.area_proration_prohibited === false
+          ? ""
+          : `<span class="badge badge-primary">${escapeHtml(
+              plainGuide
+                ? "Sem rateio por área"
+                : "area_proration_prohibited: true · COUNT exato"
+            )}</span>`;
+      const totalMatched =
+        rep.total_matched_points ??
+        rep.total_points_matched ??
+        rep.total_points ??
+        features.reduce((acc, f) => acc + Number(f.total_points ?? f.point_count ?? f.exact_count ?? 0), 0);
+
+      const rowsHtml = features
+        .map((f) => {
+          const countMap = f.counts_by_point_kind || f.point_counts || f.counts_by_kind || f.counts || null;
+          const breakdownBadges =
+            countMap && typeof countMap === "object"
+              ? Object.entries(countMap)
+                  .filter(([, n]) => Number(n) > 0)
+                  .map(
+                    ([k, n]) =>
+                      `<span class="badge badge-muted">${escapeHtml(formatCivicPointKindLabel(k))}: ${escapeHtml(formatNumber(n))}</span>`
+                  )
+                  .join("")
+              : "";
+          const exactCount = Number(f.total_points ?? f.point_count ?? f.matched_points_count ?? f.exact_count ?? 0);
+          return `
+            <li class="item-row">
+              <div class="item-head">
+                <strong>${escapeHtml(f.feature_name || f.name || f.label || f.feature_id || "Polígono contextual")}</strong>
+                <span class="badge badge-success">${escapeHtml(formatNumber(exactCount))} equipamento(s)</span>
+              </div>
+              ${breakdownBadges ? `<div class="chip-list u-mt-xs">${breakdownBadges}</div>` : ""}
+              ${
+                auditMode && f.feature_id
+                  ? `<div class="item-meta mono u-mt-xs">feature_id: ${escapeHtml(f.feature_id)}</div>`
+                  : ""
+              }
+            </li>
+          `;
+        })
+        .join("");
+
+      const shaValue = rep.report_sha256_hex || rep.sha256_hex || "";
+      return `
+        <div class="contextual-layer-card u-mt-xs">
+          <div class="item-head">
+            <strong>${escapeHtml(layerLabel)} · ${escapeHtml(formatNumber(totalMatched))} equipamento(s)</strong>
+            ${prorationBadge}
+          </div>
+          <ul class="item-list u-mt-xs">${rowsHtml}</ul>
+          ${
+            auditMode && shaValue
+              ? `<p class="item-meta mono u-mt-xs u-mb-0 u-break-anywhere">sha256: ${escapeHtml(shaValue)}</p>`
+              : ""
+          }
+        </div>
+      `;
+    })
+    .filter(Boolean)
+    .join("");
+
+  return `${noticeHtml}${blocksHtml}`;
+}
+
+export function renderHistoricalBridgeHtml(
+  report,
+  {
+    plainGuide = isPlainGuideActive(),
+    emptyMessage = "Série histórica IBGE 1989 → 2017 ainda não sincronizada para este território."
+  } = {}
+) {
+  if (!report) {
+    return `<p class="empty-state u-mt-xs">${escapeHtml(emptyMessage)}</p>`;
+  }
+
+  const points = Array.isArray(report.points)
+    ? report.points
+    : Array.isArray(report.series)
+      ? report.series
+      : Array.isArray(report.entries)
+        ? report.entries
+        : [];
+  if (!points.length) {
+    return `<p class="empty-state u-mt-xs">${escapeHtml(emptyMessage)}</p>`;
+  }
+
+  const auditMode = !plainGuide;
+  const breakYear = report.continuity_break_year ?? 2017;
+  const exactPartition = report.is_exact_1989_to_2017_partition !== false;
+  const partitionBadge = exactPartition
+    ? `<span class="badge badge-primary">${escapeHtml(
+        plainGuide
+          ? "Vínculo exato 1989–2017 (sem estimativa por área)"
+          : "is_exact_1989_to_2017_partition: true · vínculo binário 1"
+      )}</span>`
+    : "";
+  const breakBadge = breakYear
+    ? `<span class="badge badge-muted">${escapeHtml(
+        plainGuide
+          ? `Marco de continuidade em ${breakYear} (divisão regional IBGE)`
+          : `continuity_break_year: ${breakYear}`
+      )}</span>`
+    : "";
+
+  const rowsHtml = points
+    .map((pt) => {
+      const year = pt.valid_year ?? pt.year ?? pt.reference_year ?? "—";
+      const preEmancipation = isNotAskablePreEmancipation(pt);
+      const rawStatus = normalizeLayerEnumKey(pt.codd_status ?? pt.status ?? pt.value_status ?? "");
+      let valueHtml = "";
+
+      if (preEmancipation) {
+        valueHtml = `<span class="badge badge-gold historical-pre-emancipation-badge">${escapeHtml(
+          formatPreEmancipationLabel(plainGuide)
+        )}</span>`;
+      } else if (pt.value_display !== undefined && pt.value_display !== null && String(pt.value_display).trim() !== "") {
+        valueHtml = `<span class="badge badge-success">${escapeHtml(pt.value_display)}</span>`;
+      } else if (pt.metric_value !== undefined && pt.metric_value !== null) {
+        valueHtml = `<span class="badge badge-success">${escapeHtml(formatNumber(pt.metric_value, pt.unit || ""))}</span>`;
+      } else if (pt.value !== undefined && pt.value !== null) {
+        valueHtml = `<span class="badge badge-success">${escapeHtml(formatNumber(pt.value, pt.unit || ""))}</span>`;
+      } else if (pt.value_ppm !== undefined && pt.value_ppm !== null) {
+        valueHtml = `<span class="badge badge-success">${escapeHtml(formatOverlapPct(pt.value_ppm))}</span>`;
+      } else if (rawStatus === "inapplicable" || rawStatus === "2") {
+        valueHtml = `<span class="badge badge-muted">${escapeHtml(plainGuide ? "Não se aplica" : "Inapplicable")}</span>`;
+      } else {
+        valueHtml = `<span class="badge badge-muted">${escapeHtml(plainGuide ? "Não informado neste ano" : "ApplicableUnknown")}</span>`;
+      }
+
+      const sourceNote = pt.source_label || pt.source_name || pt.ibge_code_1989 || "";
+      return `
+        <li class="item-row">
+          <div class="item-head">
+            <strong>Ano ${escapeHtml(year)}</strong>
+            ${valueHtml}
+          </div>
+          ${sourceNote ? `<div class="item-meta">${escapeHtml(sourceNote)}</div>` : ""}
+        </li>
+      `;
+    })
+    .join("");
+
+  const shaValue = report.bridge_sha256_hex || report.sha256_hex || "";
+  return `
+    <div class="historical-bridge-card u-mt-xs">
+      <div class="item-head">
+        <strong>${escapeHtml(
+          report.metric_label || report.metric_code || "Série Histórica IBGE 1989 → 2017"
+        )}</strong>
+      </div>
+      <div class="chip-list u-mt-xs u-mb-xs">
+        ${partitionBadge}
+        ${breakBadge}
+      </div>
+      <ul class="item-list historical-series-list">${rowsHtml}</ul>
+      ${
+        auditMode && shaValue
+          ? `<p class="item-meta mono u-mt-xs u-mb-0 u-break-anywhere">bridge_sha256: ${escapeHtml(shaValue)}</p>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+export function renderContextualPointLayersSummary(report) {
+  const outEl = $("#contextual-layers-result");
+  if (!outEl) return;
+  outEl.innerHTML = renderPointLayersPanelHtml(report, {
+    plainGuide: isPlainGuideActive(),
+    includeNotice: false
+  });
+}
+
+export function renderHistoricalBridgeSummary(report) {
+  const outEl = $("#historical-bridge-result");
+  if (!outEl) return;
+  outEl.innerHTML = renderHistoricalBridgeHtml(report, {
+    plainGuide: isPlainGuideActive()
+  });
+}
+
+function resolveContextualTerritoryId() {
+  if (state.activeMunicipality?.id) return state.activeMunicipality.id;
+  const selectedRegion = $("#regional-region-select")?.value || "";
+  if (selectedRegion) return selectedRegion;
+  if (state.selectedOverviewUf) {
+    const firstInUf = (state.municipalities || []).find(
+      (m) => String(m.uf || "").toUpperCase() === state.selectedOverviewUf
+    );
+    if (firstInUf?.id) return firstInUf.id;
+  }
+  return "";
+}
+
+export async function handleLoadContextualPointLayers() {
+  const outEl = $("#contextual-layers-result");
+  if (!outEl) return;
+  const layerKind = $("#contextual-layer-kind-select")?.value || "";
+  const territoryId = resolveContextualTerritoryId();
+  if (!territoryId && !layerKind) {
+    showToast("Selecione uma cidade ativa ou uma camada contextual para consultar.");
+    return;
+  }
+  outEl.innerHTML = `<p class="empty-state">Consultando equipamentos georreferenciados reais…</p>`;
+  try {
+    const report = await fetchLakehousePointLayers(layerKind, territoryId);
+    state.activePointLayers = report;
+    renderContextualPointLayersSummary(report);
+  } catch (err) {
+    renderErrorState(outEl, {
+      title: "Camadas contextuais indisponíveis",
+      message: err.message,
+      kind: err?.kind || "",
+      onRetry: handleLoadContextualPointLayers
+    });
+  }
+}
+
+export async function handleLoadHistoricalBridge() {
+  const outEl = $("#historical-bridge-result");
+  if (!outEl) return;
+  const territoryId = resolveContextualTerritoryId();
+  if (!territoryId) {
+    showToast("Selecione uma cidade ativa para carregar a série histórica 1989 → 2017.");
+    return;
+  }
+  outEl.innerHTML = `<p class="empty-state">Carregando série histórica 1989 → 2017…</p>`;
+  try {
+    const report = await fetchLakehouseHistoricalBridge(territoryId, "");
+    state.activeHistoricalBridge = report;
+    renderHistoricalBridgeSummary(report);
+  } catch (err) {
+    renderErrorState(outEl, {
+      title: "Série histórica 1989 → 2017 indisponível",
+      message: err.message,
+      kind: err?.kind || "",
+      onRetry: handleLoadHistoricalBridge
     });
   }
 }
@@ -1102,6 +1458,13 @@ export function bindMapBrEvents() {
     await handleAnalyzeRegionalOverlap();
   });
   $("#btn-regional-overlap")?.addEventListener("click", handleAnalyzeRegionalOverlap);
+  $("#btn-load-contextual-layers")?.addEventListener("click", handleLoadContextualPointLayers);
+  $("#contextual-layer-kind-select")?.addEventListener("change", () => {
+    if (state.activePointLayers) {
+      void handleLoadContextualPointLayers();
+    }
+  });
+  $("#btn-load-historical-bridge")?.addEventListener("click", handleLoadHistoricalBridge);
   document.addEventListener("capiba:prefs-changed", () => {
     syncRegionalMeshSelectLabels();
     if (state.selectedOverviewUf && $("#brazil-uf-detail")) {
@@ -1109,6 +1472,12 @@ export function bindMapBrEvents() {
     }
     if (state.activeRegionalOverlap) {
       renderRegionalOverlapSummary(state.activeRegionalOverlap);
+    }
+    if (state.activePointLayers) {
+      renderContextualPointLayersSummary(state.activePointLayers);
+    }
+    if (state.activeHistoricalBridge) {
+      renderHistoricalBridgeSummary(state.activeHistoricalBridge);
     }
   });
 }

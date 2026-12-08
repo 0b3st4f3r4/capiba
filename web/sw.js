@@ -1,4 +1,4 @@
-const CACHE_NAME = "capiba-shell-v71";
+const CACHE_NAME = "capiba-shell-v72";
 const API_READ_CACHE = "capiba-api-readonly-v1";
 const HERO_IMAGE_CACHE = "capiba-hero-images-v1";
 const MAX_HERO_CACHE_ENTRIES = 40;

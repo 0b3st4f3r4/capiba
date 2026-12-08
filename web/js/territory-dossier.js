@@ -27,31 +27,62 @@ import {
   tierBadgeClass,
   verdictBadgeClass
 } from "./format.js";
-import { apiRequest, createSlotSignal } from "./api.js";
+import {
+  apiRequest,
+  createSlotSignal,
+  fetchLakehouseHistoricalBridge,
+  fetchLakehousePointLayers
+} from "./api.js";
 import { getSignalTerm } from "./uf-theme.js";
 import { loadCityWiki } from "./city-wiki.js";
 import { renderMethodologyBadgeHtml } from "./methodology.js";
 import { decodeLevel1PackedByte, wasmDiagnoseTrajectory } from "./wasm-verifier.js";
 import { renderCityHeroStage } from "./territory-map.js";
 import { isPlainGuideActive } from "./accessibility.js";
+import { renderHistoricalBridgeHtml, renderPointLayersPanelHtml } from "./map-br.js";
 
 const PLAIN_SMALL_CELL_SUMMARY =
   "Relato protegido por sigilo local para evitar identificação de moradores — já encaminhado aos órgãos de proteção.";
 
+let latestDossierPointLayers = null;
+let latestDossierHistoricalBridge = null;
+let dossierPrefsListenerBound = false;
+
+function ensureDossierPrefsListener() {
+  if (dossierPrefsListenerBound || typeof document === "undefined") return;
+  dossierPrefsListenerBound = true;
+  document.addEventListener("capiba:prefs-changed", () => {
+    const card = $("#territory-dossier-card");
+    if (!card) return;
+    const plainGuide = isPlainGuideActive();
+    const layersBody = card.querySelector(".js-dossier-point-layers-body");
+    if (layersBody) {
+      layersBody.innerHTML = renderPointLayersPanelHtml(latestDossierPointLayers, { plainGuide });
+    }
+    const histBody = card.querySelector(".js-dossier-historical-bridge-body");
+    if (histBody) {
+      histBody.innerHTML = renderHistoricalBridgeHtml(latestDossierHistoricalBridge, { plainGuide });
+    }
+  });
+}
+
 export async function loadTerritoryDossier(territoryId) {
   const card = $("#territory-dossier-card");
   if (!card) return;
+  ensureDossierPrefsListener();
   renderSkeletonRows(card, 4);
 
   try {
     const slotSignal = createSlotSignal("dossier");
     const munId = state.activeMunicipality?.id || territoryId;
-    const [dossierRes, provRes, amendRes, repRes, trajRes] = await Promise.allSettled([
+    const [dossierRes, provRes, amendRes, repRes, trajRes, pointLayersRes, histBridgeRes] = await Promise.allSettled([
       apiRequest(`/api/territories/${encodeURIComponent(territoryId)}/dossier`, { signal: slotSignal }),
       apiRequest(`/api/territories/${encodeURIComponent(munId)}/provenance`, { signal: slotSignal }),
       apiRequest(`/api/capital/amendments?territory_id=${encodeURIComponent(munId)}&limit=10`, { signal: slotSignal }),
       apiRequest(`/api/reputation/territory/${encodeURIComponent(territoryId)}`, { signal: slotSignal }),
-      apiRequest(`/api/lakehouse/trajectories/${encodeURIComponent(territoryId)}`, { signal: slotSignal })
+      apiRequest(`/api/lakehouse/trajectories/${encodeURIComponent(territoryId)}`, { signal: slotSignal }),
+      fetchLakehousePointLayers("", territoryId, { signal: slotSignal }),
+      fetchLakehouseHistoricalBridge(territoryId, "", { signal: slotSignal })
     ]);
     if (dossierRes.status !== "fulfilled") {
       throw dossierRes.reason;
@@ -64,6 +95,8 @@ export async function loadTerritoryDossier(territoryId) {
       amendRes.status === "fulfilled" && Array.isArray(amendRes.value) ? amendRes.value : [];
     const territoryRep = repRes.status === "fulfilled" ? repRes.value : null;
     const trajReport = trajRes.status === "fulfilled" ? trajRes.value : null;
+    latestDossierPointLayers = pointLayersRes.status === "fulfilled" ? pointLayersRes.value : null;
+    latestDossierHistoricalBridge = histBridgeRes.status === "fulfilled" ? histBridgeRes.value : null;
     const t = dossier.territory;
 
     const indicatorYears = (dossier.indicators || [])
@@ -613,6 +646,30 @@ export async function loadTerritoryDossier(territoryId) {
       ${blindSpotDossierHtml}
       ${leontiefDossierHtml}
       ${trajectoryDossierHtml}
+
+      <details class="dossier-accordion">
+        <summary class="dossier-accordion-summary">
+          <span>Bacias e Biomas por Equipamentos Reais</span>
+          <span class="dossier-accordion-meta">
+            <span class="badge ${latestDossierPointLayers ? "badge-primary" : "badge-muted"}">${plainGuide ? "Contagem exata" : "Ponto-em-Polígono"}</span>
+          </span>
+        </summary>
+        <div class="dossier-accordion-body js-dossier-point-layers-body">
+          ${renderPointLayersPanelHtml(latestDossierPointLayers, { plainGuide })}
+        </div>
+      </details>
+
+      <details class="dossier-accordion">
+        <summary class="dossier-accordion-summary">
+          <span>Série Histórica 1989 → 2017 (IBGE)</span>
+          <span class="dossier-accordion-meta">
+            <span class="badge ${latestDossierHistoricalBridge ? "badge-primary" : "badge-muted"}">1989–2017</span>
+          </span>
+        </summary>
+        <div class="dossier-accordion-body js-dossier-historical-bridge-body">
+          ${renderHistoricalBridgeHtml(latestDossierHistoricalBridge, { plainGuide })}
+        </div>
+      </details>
 
       <details class="dossier-accordion">
         <summary class="dossier-accordion-summary">

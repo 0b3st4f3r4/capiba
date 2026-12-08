@@ -796,6 +796,43 @@
               <div id="regional-mesh-summary" class="item-meta u-mt-xs" aria-live="polite"></div>
               <div id="regional-overlap-result" class="u-mt-xs" aria-live="polite"></div>
             </section>
+            <section id="brazil-contextual-layers-section" class="regional-explorer-section u-mt-md" aria-label="Bacias e Biomas por Equipamentos Reais e Série Histórica 1989–2017">
+              <div class="item-head">
+                <strong class="regional-explorer-title">Bacias e Biomas por Equipamentos Reais</strong>
+              </div>
+              <p class="contextual-point-notice u-mt-xs u-mb-xs" role="note">
+                Contagem exata de equipamentos georreferenciados — sem estimativa por área
+              </p>
+              <div class="form-grid two-col u-mt-xs">
+                <div class="field">
+                  <label for="contextual-layer-kind-select">Camada territorial contextual</label>
+                  <select id="contextual-layer-kind-select">
+                    <option value="">Todas as camadas</option>
+                    <option value="watershed_basin">Bacias Hidrográficas</option>
+                    <option value="biome">Biomas</option>
+                    <option value="conservation_unit">Unidades de Conservação</option>
+                    <option value="indigenous_land">Terras Indígenas</option>
+                    <option value="concession_area">Áreas de Concessão</option>
+                  </select>
+                </div>
+                <div class="field u-justify-end">
+                  <button type="button" id="btn-load-contextual-layers" class="btn btn-secondary btn-sm">
+                    Consultar equipamentos reais
+                  </button>
+                </div>
+              </div>
+              <div id="contextual-layers-result" class="u-mt-xs" aria-live="polite"></div>
+
+              <div class="regional-explorer-section u-mt-md">
+                <div class="item-head">
+                  <strong class="regional-explorer-title">Série Histórica 1989 → 2017 (Ponte IBGE)</strong>
+                  <button type="button" id="btn-load-historical-bridge" class="btn btn-secondary btn-sm">
+                    Carregar série 1989–2017
+                  </button>
+                </div>
+                <div id="historical-bridge-result" class="u-mt-xs" aria-live="polite"></div>
+              </div>
+            </section>
           </article>
 
           <article class="card" id="municipality-comparator-card">

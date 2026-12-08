@@ -12,6 +12,8 @@ export function createInitialState() {
     regionalRegions: [],
     activeRegionRollup: null,
     activeRegionalOverlap: null,
+    activePointLayers: null,
+    activeHistoricalBridge: null,
     contractedSubjects: null,
     selectedContractedSubject: null,
     municipalities: [],

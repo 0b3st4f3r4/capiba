@@ -753,3 +753,33 @@
   border: 1px solid var(--border);
   border-left: 4px solid var(--primary-ui);
 }
+
+/* ============================================================================
+   PHASE 3: CONTEXTUAL POINT-IN-POLYGON LAYERS & HISTORICAL SERIES 1989-2017
+   ============================================================================ */
+.contextual-point-notice {
+  margin: 0;
+  padding: 0.5rem 0.72rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--primary-ui);
+  background: var(--primary-soft);
+  color: var(--ink);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.contextual-layer-card,
+.historical-bridge-card {
+  padding: 0.75rem 0.85rem;
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--primary-ui);
+}
+
+.historical-pre-emancipation-badge {
+  white-space: normal;
+  text-align: left;
+}

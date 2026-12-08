@@ -33,7 +33,7 @@ function renderTerritoryQuickSummary(dossier = null, provenance = null) {
   if (!host || !mun) return;
 
   const biome = classifyBrazilBiome(mun.uf, mun.centroid_lat ?? null, mun.centroid_lon ?? null);
-  const seasonal = getBiomeSeasonalContext(biome);
+  const seasonal = getBiomeSeasonalContext(biome, new Date(), { uf: mun.uf });
   const sigCount = Array.isArray(dossier?.signals) ? dossier.signals.length : 0;
   const anomalyCount = Number(dossier?.flagged_anomaly_count || 0);
   const sourcesText = provenance
