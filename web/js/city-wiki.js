@@ -493,7 +493,6 @@ export function applyWikiToCityHero(wiki) {
   if (state.activeMunicipality) {
     applyRegionalMicrocopy(state.activeMunicipality, {
       solarPhase: solar?.solar_phase || "",
-      localTime: tz?.local_time_now || "",
       demonym: epi?.demonym || ""
     });
   }

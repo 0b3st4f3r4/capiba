@@ -128,7 +128,7 @@ export function getBiomeInfraHint(biomeKey) {
   }
 }
 
-export function buildSolarGreeting({ cityName, solarPhase, localTime, demonym }) {
+export function buildSolarGreeting({ cityName, solarPhase, demonym }) {
   const safeCity = String(cityName || "").trim();
   if (!safeCity) return "";
   const regional = isRegionalVoiceEnabled();
@@ -151,16 +151,15 @@ export function buildSolarGreeting({ cityName, solarPhase, localTime, demonym })
       };
 
   const base = prefixMap[solarPhase] || `Panorama de ${safeCity}`;
-  const timePart = localTime ? ` · Agora são ${localTime}` : "";
   const demonymClean = String(demonym || "").trim();
   const demonymPart =
     demonymClean && demonymClean.toLowerCase() !== safeCity.toLowerCase()
       ? ` · Território ${demonymClean}`
       : "";
-  return `${base}${timePart}${demonymPart}`;
+  return `${base}${demonymPart}`;
 }
 
-export function applyRegionalMicrocopy(municipality, { solarPhase = "", localTime = "", demonym = "" } = {}) {
+export function applyRegionalMicrocopy(municipality, { solarPhase = "", demonym = "" } = {}) {
   if (typeof document === "undefined" || !municipality) return;
   const uf = String(municipality.uf || "").trim().toUpperCase();
   const cityName = String(municipality.name || "").trim();
@@ -176,7 +175,6 @@ export function applyRegionalMicrocopy(municipality, { solarPhase = "", localTim
     const greeting = buildSolarGreeting({
       cityName,
       solarPhase,
-      localTime,
       demonym
     });
     if (greeting) {

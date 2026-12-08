@@ -35,20 +35,20 @@ Para responder a isso, o projeto combina **fontes oficiais primárias verificáv
 ## Como o Capiba Funciona Ponta-a-Ponta
 
 1. **Coleta Oficial sem Dado Sintético (`capiba-etl`)** — O pipeline consulta APIs e dumps oficiais primários dos **6 Eixos (A–F)** e carimba cada lote com hash `SHA-256`, ano de referência e status de proveniência (`ingested`, `entity_omission_verified`, `connector_pending`, `source_unavailable`).
-2. **Enciclopédia Viva & Diagnóstico Anti-Goodhart (`capiba-stoch` + `capiba-core`)** — Cada território é lido sobre **3 Superfícies Não-Compensáveis** (**Vital** $S_{\text{vital}}$, **Epistêmica** $S_{\text{epi}}$ e **Governança** $S_{\text{gov}}$) com semântica de 4 estados de Codd (`Known`, `ApplicableUnknown`, `Inapplicable`, `NotAskable`) e **Piso de Leontief** (o pior eixo determina o regime, impedindo médias maquiadas). Na UI principal, o diagnóstico é **não-comparativo** (focado em alertas e carga estrutural para evitar competição artificial), mantendo comparações lado a lado restritas ao **Comparador em Brasil 27 UFs**.
-3. **Algedonia, Matriz 3D/RACI, Sistema 3\* e Cofre Temporal (`capiba-store`)** — Sinais coletivos passam pelo guardrail **ECA/LGPD** (bloqueio de PII e redirecionamento para **Disque 100 / 190**), entram no `audit_ledger` append-only e são roteados pela **Matriz 3D** (10 macrocampos LOA × 6 naturezas × 4 esferas × 4 estágios, incluindo Top-3 parlamentares TSE e trigger anti-remoção). Respostas oficiais vão para revisão (`response_under_review`) e só encerram com **confirmação comunitária em campo**. Contratos de alto valor em silêncio (`>= R$ 500 mil`) entram na fila proativa **Sistema 3\***, e testemunhas contam com o **Cofre Temporal Pré-Retaliação** (selagem de hash SHA-256 sem login e sem envio de arquivo).
-4. **Verificação Zero-Trust, Lakehouse Aberto e Federação (`capiba-wasm` + `capiba-lakehouse` + `capiba-federation`)** — O navegador verifica provas Merkle, hash-chain e kernels matemáticos localmente via `capiba_wasm.wasm`; os dados públicos são materializados em formato aberto (Bronze CAS, Parquet/Iceberg zero-float, PMTiles HTTP 206, grafo societário CSR e busca híbrida sob quarentena estocológica); e nós federados operam com `HyParView`, cerimônias de limiar **FROST `t-of-n` + ML-DSA-65**, watchdog solar e direito garantido de *fork* pacífico (`ForkLocalLineage`).
+2. **Enciclopédia Viva & Diagnóstico Anti-Goodhart (`capiba-stoch` + `capiba-core` + `capiba-store`)** — Cada território é lido sobre **3 Superfícies Não-Compensáveis** (**Vital** $S_{\text{vital}}$, **Epistêmica** $S_{\text{epi}}$ e **Governança** $S_{\text{gov}}$) com semântica de 4 estados de Codd (`Known`, `ApplicableUnknown`, `Inapplicable`, `NotAskable`) e **Piso de Leontief** (o pior eixo determina o regime, impedindo médias maquiadas). Inclui **Pooling Bayesiano Empírico** para pequenos municípios (`<100` nascidos vivos), banda adaptativa em função de $1/\sqrt{n_{\text{eff}}}$, separação constitucional fiscal (FPM/FUNDEB vs. Emendas Pix + deflação IPCA), contexto de equidade territorial, fichas metodológicas com alertas de subnotificação inversa, escudo anti-falácia ecológica (`municipal_fallback` em bairros/RPAs) e comparação justa restrita a **grupos de pares** no Comparador em **Brasil 27 UFs**.
+3. **Algedonia, Matriz 3D/RACI, Sistema 3\* e Cofre Temporal (`capiba-store`)** — Sinais coletivos passam pelo guardrail **ECA/LGPD** contextual (bloqueio absoluto para dados individuais de menores e redirecionamento para **Disque 100 / 190**, preservando demandas coletivas estruturais sem PII), entram no `audit_ledger` append-only e são roteados pela **Matriz 3D** (10 macrocampos LOA × 6 naturezas × 4 esferas × 4 estágios, incluindo Top-3 parlamentares TSE, geografia votos × emendas + HHI, revisão orgânica multi-autor, guarda não punitiva em janela pré-eleitoral 90d, **Conselhos Setoriais Paritários** e trigger anti-remoção). Respostas oficiais vão para revisão (`response_under_review`) e só encerram com **confirmação comunitária em campo**. Contratos de alto valor em silêncio (`>= R$ 500 mil`) entram na fila proativa **Sistema 3\***, e testemunhas contam com o **Cofre Temporal Pré-Retaliação** (selagem de hash SHA-256 sem login e sem envio de arquivo).
+4. **Verificação Zero-Trust, Lakehouse Aberto, PQC Multi-Época e Federação (`capiba-wasm` + `capiba-lakehouse` + `capiba-federation`)** — O navegador verifica provas Merkle, hash-chain e kernels matemáticos localmente via `capiba_wasm.wasm` e oferece seletor de **Jornadas Cívicas** acessíveis por teclado (*Morador / Território*, *OSC / Conselho*, *Auditor / Fork Pacífico*); as chaves híbridas `ed25519+ml-dsa-65` suportam **rotação multi-época** auditável no `audit_ledger`; o Lakehouse materializa Bronze CAS (`LocalFs` / S3), Arrow/Parquet zero-float, PMTiles HTTP 206, grafo societário CSR binário com SHA-256 e busca vetorial híbrida com perfil opcional de **embeddings semânticos locais** e detecção automática de reindexação; e nós federados operam com `HyParView`, cerimônias de limiar **FROST `t-of-n` + ML-DSA-65**, watchdog solar e protocolo reproduzível de *fork* pacífico (`ForkLocalLineage` + `corpus_bundle` sem cofre de identidade alheio).
 
 ```mermaid
 flowchart LR
     PUB["Fontes Oficiais Primárias<br/>IBGE · SICONFI · PNCP · QSA · TransfereGov<br/>CNES · INEP · SUAS · SIPIA · IPEA · MinC · TSE"]
-    ETL["capiba-etl<br/>Conectores Reais + Zero Dado Sintético"]
-    OLTP["capiba-store (SQLite WAL / Postgres 16+)<br/>38 tabelas cívicas + 10 triggers + Ed25519+ML-DSA-65"]
-    VAULT["Cofre LGPD Isolado<br/>capiba_identity.db (8 tabelas · Argon2id · HMAC-SHA256)"]
-    LAKE["capiba-lakehouse<br/>Bronze CAS · Iceberg/Parquet · PMTiles · CSR · Vetorial"]
+    ETL["capiba-etl<br/>54/54 Conectores + Zero Dado Sintético"]
+    OLTP["capiba-store (SQLite WAL / Postgres 16+)<br/>40 tabelas cívicas + 10 triggers + Ed25519+ML-DSA-65 multi-época"]
+    VAULT["Cofre LGPD Isolado<br/>capiba_identity.db (9 tabelas · Argon2id · HMAC-SHA256)"]
+    LAKE["capiba-lakehouse<br/>Bronze CAS Local/S3 · Iceberg/Parquet · PMTiles · CSR SHA-256 · Vetorial"]
     FED["capiba-federation<br/>FROST t-of-n · HyParView · redb L24 · Watchdog Solar"]
-    API["capiba-api (Axum 0.8)<br/>14 grupos de rotas · CSP/HSTS/mTLS · IA Harness"]
-    PWA["PWA Zero-Build (web/)<br/>ES Modules · 27 UFs · Offline DTN · capiba_wasm.wasm"]
+    API["capiba-api (Axum 0.8)<br/>14 grupos de rotas · CSP/HSTS/mTLS · IA Harness · RED Metrics"]
+    PWA["PWA Zero-Build (web/)<br/>33 módulos ES · Jornadas · 27 UFs · Offline DTN · capiba_wasm.wasm"]
 
     PUB --> ETL --> OLTP
     ETL --> LAKE
@@ -71,9 +71,9 @@ Todo o workspace utiliza **Rust edition 2024** com `#![forbid(unsafe_code)]` (ex
 | **`crates/capiba-stoch`** | Núcleo matemático e estocológico puro | `#![no_std]` + `alloc`, **zero deps externas**, `#![deny(clippy::float_arithmetic)]`, ponto fixo `SCALE = 1_000_000`, `CoddValue`, `Bitemporal`, `LPA2v`, lógica paraconsistente (`FdeState`), CRDTs (`RehabLattice`, `StoreCarryQueue`) e `Level1Cue` (`<= 10 bits/s`). | `MIT OR Apache-2.0` |
 | **`crates/capiba-core`** | Base de Confiança Cívica (Pure-TCB) | `#![no_std]` + `alloc`, compilável para `wasm32-unknown-unknown`. Tipos opacos `RawCpf` e `RawDeviceCoords` (doctests `compile_fail`), geometria inteira `0°..36°`, `SanitizedSummary` (ECA/LGPD), motor 4D Anti-Sombra, Divergência Financeira × Campo (`i64` centavos), Sistema 3\*, SHA-256 e Merkle. | `MIT OR Apache-2.0` |
 | **`crates/capiba-wasm`** | Verificador Zero-Trust no navegador | Porta `#![no_std]` com 7 exports WASM (`step`, `accept`, `diagnose`, `vectors_hash`, `abi_version`, `capiba_sha256`, `capiba_verify_merkle_root`) consumidos por `web/js/wasm-verifier.js` sob CSP estrita (`'wasm-unsafe-eval'`). | `MIT OR Apache-2.0` |
-| **`crates/capiba-store`** | Persistência OLTP, Cofre LGPD e PQC | Suporta **SQLite WAL** (padrão, zero deps externas) e **PostgreSQL 16+** (`--features postgres`) via traits `CivicOltpStore` e `IdentityVaultStore`. **40 tabelas** cívicas + **9 tabelas** isoladas de identidade + **10 triggers** imutáveis, Argon2id, 2FA por e-mail, Gov.br OIDC PKCE, passes cegos e assinatura híbrida `ed25519+ml-dsa-65` (`fips204`). | `AGPL-3.0-only` |
-| **`crates/capiba-lakehouse`** | Lakehouse Público Estocológico (Zero-PII) | 5 camadas portáteis para *Fork Pacífico*: Bronze CAS (`LocalFs` / S3), Prata/Ouro Arrow/Parquet zero-float (`Codd` 4 estados), GeoParquet + `PMTiles v3` (`HTTP 206`), grafo societário `CSR` em RAM e busca híbrida BM25 + vetorial para LLM. | `AGPL-3.0-only` |
-| **`crates/capiba-etl`** | Pipeline Nacional (`--brasil`) & Conectores | Conectores modulares por fonte oficial (`common/`, `connectors/`, `national/`, `lakehouse_sync.rs`, `corpus_bundle.rs`, `maintenance.rs`) + `offline_fixture/` isolada exclusivamente para testes sem internet. | `AGPL-3.0-only` |
+| **`crates/capiba-store`** | Persistência OLTP, Cofre LGPD e PQC | Suporta **SQLite WAL** (padrão, zero deps externas) e **PostgreSQL 16+** (`--features postgres`) via traits `CivicOltpStore` e `IdentityVaultStore`. **40 tabelas** cívicas + **9 tabelas** isoladas de identidade + **10 triggers** imutáveis, pooling Bayesiano empírico, Argon2id, 2FA por e-mail, Gov.br OIDC PKCE, passes cegos e rotação multi-época `ed25519+ml-dsa-65` (`fips204`). | `AGPL-3.0-only` |
+| **`crates/capiba-lakehouse`** | Lakehouse Público Estocológico (Zero-PII) | 5 camadas portáteis para *Fork Pacífico*: Bronze CAS (`LocalFs` / `--features s3-object-store`), Prata/Ouro Arrow/Parquet zero-float (`Codd` 4 estados), GeoParquet + `PMTiles v3` (`HTTP 206`), grafo societário `CSR` binário com SHA-256 em RAM e busca híbrida BM25 + vetorial com perfis locais opcionais e detecção de reindexação. | `AGPL-3.0-only` |
+| **`crates/capiba-etl`** | Pipeline Nacional (`--brasil`) & Conectores | Conectores modulares por fonte oficial (`common/`, `connectors/`, `national/`, `lakehouse_sync.rs`, `corpus_bundle.rs`, `maintenance.rs`) com `54/54` módulos testados + `offline_fixture/` isolada exclusivamente para testes sem internet. | `AGPL-3.0-only` |
 | **`crates/capiba-federation`** | Federação, Custódia `L24` e Quórum FROST | `HyParView` 2PC, DKG e assinaturas de limiar `FROST t-of-n` + co-assinatura `ML-DSA-65`, custódia bitemporal em `redb`, `AllostaticCareLedger`, `EmergencyLease`, watchdog solar e manifesto `ForkLocalLineage`. | `AGPL-3.0-only` |
 | **`crates/capiba-api`** | Servidor HTTP Axum 0.8 & PWA Zero-Build | 14 módulos de rotas (`/api/*`, `/livez`, `/readyz`), hardening (`security.rs`), mTLS (`mtls.rs`), agendador interno (`scheduler.rs`), sincronização S2/FROST (`federation_client.rs`, `sync.rs`), Assistente IA multi-provedor sob `Harness` estocológico (`llm.rs`, `harness/`) e serving do PWA (`web/`). | `AGPL-3.0-only` |
 
@@ -102,7 +102,10 @@ capiba/
 ├── Dockerfile                           # Build multi-stage (capiba-api + capiba-etl + Litestream, não-root)
 ├── docker-compose.yml                   # Stack nacional: capiba-api + Caddy TLS/mTLS + perfil capiba-etl
 ├── .env.example                         # Modelo completo de variáveis (servidor, PQC, OIDC, SMTP, S3, federação, IA)
-├── .github/workflows/                   # ci.yml (wasm32, clippy, cargo test, node --check, bash -n, Helm), pages.yml, infra-tofu.yml
+├── .github/workflows/                   # ci.yml (Rust/WASM/PWA, Postgres 16 parity, Playwright A11y, WASM repro, GHCR OCI, release-gate), pages.yml, infra-tofu.yml
+├── config/capiba.toml                   # Configuração estruturada centralizada (sobrescrita apenas por CLI/env)
+├── scripts/                             # check_pwa_and_contracts.mjs (ESM/DTO/DOM/WASM) + check_doc_drift.py (D1–D11)
+├── tests/pwa-e2e/                       # Suíte Playwright + @axe-core/playwright (WCAG 2A/2AA, CSP e jornadas por teclado)
 ├── crates/
 │   ├── capiba-stoch/                    # Núcleo formal #![no_std] (core/, math/, crdt/, disclosure.rs)
 │   ├── capiba-core/                     # Pure-TCB #![no_std]/WASM (cpf, geo, privacy, algedonia, reputation, capital, civic_stoch, sha256, ledger)
@@ -122,8 +125,8 @@ capiba/
 │   ├── js/                              # 33 módulos ES (state, api, territory, city-wiki, regional-voice, glossary, methodology, reputation, signals, capital, curation, vault, federation, wasm-verifier, omnibox, ...)
 │   ├── assets/hero/                     # Banco curado WebP das capitais e paisagens exclusivas por município/bioma (manifest.json)
 │   ├── wasm/capiba_wasm.wasm            # Binário WASM compilado do verificador cliente
-│   └── index.html, app.js, offline-queue.js, sw.js (capiba-shell-v70)
-├── deploy/                              # Caddyfiles (padrão/canary/mTLS), entrypoint.sh, litestream*.yml, helm/capiba/, k3s/, tofu/magalu-cloud/, vps-br/
+│   └── index.html, app.js, runtime-config.json, offline-queue.js, sw.js (capiba-shell-v70)
+├── deploy/                              # Caddyfiles (padrão/canary/mTLS), entrypoint.sh, litestream*.yml, helm/capiba/ (RollingUpdate/PDB/ServiceMonitor/HPA), k3s/, tofu/magalu-cloud/, vps-br/
 ├── data/                                # Banco nacional local (capiba_brasil.db), malhas GeoJSON, merkle_anchors.jsonl (gitignored)
 └── docs/                                # Documentação canônica e capturas reais (docs/assets/)
 ```
@@ -184,11 +187,14 @@ cargo check -p capiba-wasm --target wasm32-unknown-unknown
 # 2. Auditoria estática estrita em todos os 8 crates e alvos
 cargo clippy --workspace --all-targets -- -D warnings
 
-# 3. Suíte completa: matemática inteira, compile_fail doctests, PQC, triggers SQLite, Lakehouse, Federação FROST e E2E HTTP/PWA
+# 3. Suíte completa: matemática inteira, compile_fail doctests, PQC multi-época, triggers SQLite, Lakehouse, Federação FROST/Fork e E2E HTTP/PWA
 cargo test --workspace
+cargo test -p capiba-lakehouse --features "iceberg-arrow,s3-object-store"
 
-# 4. Validação de sintaxe dos módulos ES nativos do PWA
-for f in web/app.js web/sw.js web/offline-queue.js web/js/*.js; do node --check "$f"; done
+# 4. Contratos PWA (ESM, DOM IDs, 71 endpoints, 57/57 vetores WASM), Doc×Code Drift (D1–D11) e E2E/WCAG Playwright
+node scripts/check_pwa_and_contracts.mjs
+python3 scripts/check_doc_drift.py
+npm --prefix tests/pwa-e2e test
 ```
 
 ---
@@ -199,8 +205,8 @@ O Capiba oferece quatro caminhos documentados em **[docs/operacao-e-deploy.md](d
 
 1. **VPS 100% Brasileira + Docker Compose + Caddy + Litestream S3 Nacional** (`./deploy/vps-br/setup.sh --domain capiba.org`) — same-origin com TLS automático, backup contínuo de ambos os bancos SQLite WAL e suporte a Canary/Blue-Green (`swap-traffic.sh`) e federação mTLS (`gen-mtls-certs.sh`).
 2. **Automação Declarativa OpenTofu (Magalu Cloud)** — módulos em `deploy/tofu/magalu-cloud/` + workflow `.github/workflows/infra-tofu.yml` com ambientes `dev`, `uat`, `pre-prod`, `prod`, `replica-ne` e `guardian` (todos `enabled = false` por padrão).
-3. **Kubernetes (Umbrella Helm Chart + k3s)** — `deploy/helm/capiba/` com subcharts `capiba-api`, `capiba-etl`, `capiba-backup` e teste ponta-a-ponta local via `./deploy/k3s/integration-test.sh`.
-4. **Backend PostgreSQL 16+ (Alta Escala MVCC)** — compile com `--features postgres` para separar `capiba_civic` e `capiba_identity` em bancos PostgreSQL dedicados.
+3. **Kubernetes (Umbrella Helm Chart + k3s)** — `deploy/helm/capiba/` com subcharts `capiba-api`, `capiba-etl`, `capiba-backup`, `RollingUpdate`/`PDB`, `ServiceMonitor`/`HPA`, `cert-manager`, Litestream duplo (`brasil` + `identity`) e teste ponta-a-ponta local via `./deploy/k3s/integration-test.sh`.
+4. **Backend PostgreSQL 16+ (Alta Escala MVCC)** — compile com `--features postgres` para separar `capiba_civic` e `capiba_identity` em bancos PostgreSQL dedicados com migrações versionadas e imagem OCI multi-arch assinada no GHCR.
 
 ---
 
@@ -209,7 +215,7 @@ O Capiba oferece quatro caminhos documentados em **[docs/operacao-e-deploy.md](d
 O Capiba opera como um **Comuns de Contrapoder Cívico** (*Civic Counterpower Commons*), formalizado em [docs/constituicao-e-modelo-de-negocio.md](docs/constituicao-e-modelo-de-negocio.md):
 
 - **4 Cláusulas Pétreas**: zero receita/patrocínio/governança B2G ou de contratadas auditáveis; zero extração ou monetização de dados ou atenção; zero paywall para contrapoder popular; e direito garantido de *fork* pacífico (`ForkLocalLineage`) com custódia arquivística contínua (`L24`).
-- **Sustentabilidade & Separação de Poderes**: associação civil/instituto sem fins lucrativos + Fundo Patrimonial (Lei nº 13.800/2019), teto de `<= 5%` por financiador, proibição de porta giratória, contabilidade aberta no `audit_ledger` e serviços **B2Counterpower**. O mantenedor jurídico é separado da custódia criptográfica (`FROST t-of-n` rotativo) e do núcleo matemático puro selado.
+- **Sustentabilidade & Separação de Poderes**: associação civil/instituto sem fins lucrativos + Fundo Patrimonial (Lei nº 13.800/2019), teto de `<= 5%` por financiador (com trava ativa no `audit_ledger` e geração de pacote forense PQC em bloqueios `>= 10%`), proibição de porta giratória, contabilidade aberta no `audit_ledger` e serviços **B2Counterpower**. O mantenedor jurídico é separado da custódia criptográfica (`FROST t-of-n` rotativo) e do núcleo matemático puro selado.
 - **Licença Híbrida**:
   - **`AGPL-3.0-only`** ([LICENSE-AGPL-3.0](LICENSE-AGPL-3.0)) em `crates/capiba-store/`, `crates/capiba-lakehouse/`, `crates/capiba-etl/`, `crates/capiba-federation/`, `crates/capiba-api/` e `web/` — bloqueia o fechamento comercial em nuvem (*GovTech*) ou a remoção das travas anti-captura.
   - **`MIT OR Apache-2.0`** ([LICENSE-APACHE-2.0](LICENSE-APACHE-2.0) e [NOTICE](NOTICE)) em `crates/capiba-stoch/`, `crates/capiba-core/` e `crates/capiba-wasm/` — garante auditabilidade máxima e reuso livre do núcleo puro `#![no_std]`/WASM (incluindo atribuição aos módulos internalizados do [stochology](https://github.com/0b3st4f3r4/stochology) em [NOTICE](NOTICE)).
