@@ -527,12 +527,234 @@ export function renderSolarArcSvg(solar) {
   `;
 }
 
-/* Native Safe Channel facade (zero-log ECDH P-256 + AES-GCM dead-drop over rotating super_bucket 0..7) */
+/* Native Safe Channel v2 facade (zero-log ECDH P-256 + HKDF-SHA256 + AES-GCM-256 + AAD + trial decryption) */
 const SAFE_CHANNEL_BORROWED_TTL_MS = 5 * 60 * 1000;
+export const SAFE_CHANNEL_VERSION = 2;
+export const SAFE_CHANNEL_PAD_STEPS = Object.freeze([128, 512, 1024, 2048, 4096]);
+const SAFE_CHANNEL_MAX_PAYLOAD_B64_LEN = 8192;
+const SAFE_CHANNEL_PBKDF2_MIN_ITERATIONS = 200_000;
+const SAFE_CHANNEL_EPK_RAW_LEN = 65;
+const SAFE_CHANNEL_IV_LEN = 12;
+const SAFE_CHANNEL_GCM_TAG_LEN = 16;
+
 const safeChannelVolatileState = {
   lastEnvelope: null,
   purgeTimerId: null
 };
+
+function requireWebCrypto() {
+  if (typeof crypto === "undefined" || !crypto.subtle) {
+    throw new Error("WebCrypto (HTTPS) obrigatório para o Canal Seguro Nativo v2.");
+  }
+  return crypto.subtle;
+}
+
+function concatBytes(...chunks) {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+}
+
+function bytesToBase64Url(bytes) {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlToBytes(b64Url) {
+  const clean = String(b64Url || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+  if (!clean || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
+    return null;
+  }
+  const padLen = (4 - (clean.length % 4)) % 4;
+  try {
+    const binary = atob(clean + "=".repeat(padLen));
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeSuperBucket(bucket) {
+  const n = Math.trunc(Number(bucket));
+  if (!Number.isFinite(n) || n < 0 || n > 7) {
+    throw new Error(`superBucket inválido (${bucket}): deve estar entre 0 e 7.`);
+  }
+  return n;
+}
+
+function normalizeDayEpoch(dayEpoch) {
+  const n = Math.trunc(Number(dayEpoch));
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error(`dayEpoch inválido (${dayEpoch}): deve ser inteiro não negativo.`);
+  }
+  return n;
+}
+
+function selectSafeChannelPadLen(requiredLen, minPadBytes = 128) {
+  if (requiredLen > 4096) {
+    throw new Error(`Mensagem excede limite máximo do Canal Seguro (${requiredLen} > 4096 B).`);
+  }
+  const floor = Math.max(128, Math.min(4096, Number(minPadBytes) || 128), requiredLen);
+  for (const step of SAFE_CHANNEL_PAD_STEPS) {
+    if (step >= floor) return step;
+  }
+  throw new Error(`Tamanho acolchoado excede o teto de 4096 B (${floor} B).`);
+}
+
+function buildSafeChannelHkdfInfo(superBucket, dayEpoch) {
+  return new TextEncoder().encode(`capiba:safe-channel:v2|${superBucket}|${dayEpoch}`);
+}
+
+function buildSafeChannelAad(version, epkRaw, superBucket, dayEpoch) {
+  return concatBytes(
+    new Uint8Array([version & 0xff]),
+    epkRaw,
+    new TextEncoder().encode(`${superBucket}|${dayEpoch}`)
+  );
+}
+
+function extractRawP256PublicKeyFromJwk(jwk) {
+  if (!jwk || typeof jwk !== "object" || !jwk.x || !jwk.y) {
+    throw new Error("Chave pública P-256 JWK inválida (ausência de coordenadas x/y).");
+  }
+  const x = base64UrlToBytes(jwk.x);
+  const y = base64UrlToBytes(jwk.y);
+  if (!x || !y || x.length !== 32 || y.length !== 32) {
+    throw new Error("Coordenadas x/y da chave P-256 devem ter exatamente 32 bytes.");
+  }
+  const raw = new Uint8Array(SAFE_CHANNEL_EPK_RAW_LEN);
+  raw[0] = 0x04;
+  raw.set(x, 1);
+  raw.set(y, 33);
+  return raw;
+}
+
+async function resolveRecipientPublicKey(recipientPub) {
+  const subtle = requireWebCrypto();
+  if (recipientPub instanceof Uint8Array || recipientPub instanceof ArrayBuffer) {
+    const raw = recipientPub instanceof Uint8Array ? recipientPub : new Uint8Array(recipientPub);
+    if (raw.length !== SAFE_CHANNEL_EPK_RAW_LEN || raw[0] !== 0x04) {
+      throw new Error("Chave pública P-256 bruta deve ter 65 bytes não comprimidos (0x04 || X || Y).");
+    }
+    const key = await subtle.importKey("raw", raw, { name: "ECDH", namedCurve: "P-256" }, true, []);
+    return { key, raw: new Uint8Array(raw) };
+  }
+  if (typeof recipientPub === "string") {
+    const raw = base64UrlToBytes(recipientPub);
+    if (!raw || raw.length !== SAFE_CHANNEL_EPK_RAW_LEN || raw[0] !== 0x04) {
+      throw new Error("Chave pública P-256 Base64url inválida.");
+    }
+    const key = await subtle.importKey("raw", raw, { name: "ECDH", namedCurve: "P-256" }, true, []);
+    return { key, raw };
+  }
+  if (typeof CryptoKey !== "undefined" && recipientPub instanceof CryptoKey) {
+    const raw = new Uint8Array(await subtle.exportKey("raw", recipientPub));
+    if (raw.length !== SAFE_CHANNEL_EPK_RAW_LEN || raw[0] !== 0x04) {
+      throw new Error("Chave pública CryptoKey P-256 inválida.");
+    }
+    return { key: recipientPub, raw };
+  }
+  if (recipientPub && typeof recipientPub === "object" && recipientPub.kty === "EC") {
+    const raw = extractRawP256PublicKeyFromJwk(recipientPub);
+    const key = await subtle.importKey("jwk", recipientPub, { name: "ECDH", namedCurve: "P-256" }, true, []);
+    return { key, raw };
+  }
+  throw new Error("Formato de chave pública ECDH P-256 não suportado.");
+}
+
+async function resolveRecipientPrivateAndPublicRaw(recipientPrivateKey, recipientPublicKey = null) {
+  const subtle = requireWebCrypto();
+  let privInput = recipientPrivateKey;
+  let pubInput = recipientPublicKey;
+  if (privInput && typeof privInput === "object" && privInput.privateKey) {
+    pubInput = pubInput || privInput.publicKey || null;
+    privInput = privInput.privateKey;
+  }
+
+  let privateKey;
+  let recipientPkRaw = null;
+  if (typeof CryptoKey !== "undefined" && privInput instanceof CryptoKey) {
+    privateKey = privInput;
+    if (pubInput) {
+      recipientPkRaw = (await resolveRecipientPublicKey(pubInput)).raw;
+    } else if (privInput.extractable) {
+      const jwk = await subtle.exportKey("jwk", privInput);
+      recipientPkRaw = extractRawP256PublicKeyFromJwk(jwk);
+    } else {
+      throw new Error("Informe recipientPublicKey quando recipientPrivateKey não for exportável.");
+    }
+  } else if (privInput && typeof privInput === "object" && privInput.kty === "EC" && privInput.d) {
+    recipientPkRaw = pubInput
+      ? (await resolveRecipientPublicKey(pubInput)).raw
+      : extractRawP256PublicKeyFromJwk(privInput);
+    privateKey = await subtle.importKey("jwk", privInput, { name: "ECDH", namedCurve: "P-256" }, false, [
+      "deriveBits"
+    ]);
+  } else {
+    throw new Error("Chave privada ECDH P-256 inválida para decifragem do Canal Seguro.");
+  }
+  return { privateKey, recipientPkRaw };
+}
+
+async function deriveSafeChannelAesKey(sharedBits, epkRaw, recipientPkRaw, superBucket, dayEpoch, usage) {
+  const subtle = requireWebCrypto();
+  const ikm = await subtle.importKey("raw", sharedBits, "HKDF", false, ["deriveKey"]);
+  const salt = concatBytes(epkRaw, recipientPkRaw);
+  const info = buildSafeChannelHkdfInfo(superBucket, dayEpoch);
+  return subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt, info },
+    ikm,
+    { name: "AES-GCM", length: 256 },
+    false,
+    [usage]
+  );
+}
+
+/* GF(256) arithmetic (AES polynomial x^8 + x^4 + x^3 + x + 1 = 0x11b) for Shamir 2-of-3 over 32B */
+function gf256Mul(a, b) {
+  let x = a & 0xff;
+  let y = b & 0xff;
+  let res = 0;
+  for (let i = 0; i < 8; i += 1) {
+    if (y & 1) res ^= x;
+    const hi = x & 0x80;
+    x = (x << 1) & 0xff;
+    if (hi) x ^= 0x1b;
+    y >>= 1;
+  }
+  return res;
+}
+
+function gf256Pow(base, exp) {
+  let result = 1;
+  let b = base & 0xff;
+  let e = exp;
+  while (e > 0) {
+    if (e & 1) result = gf256Mul(result, b);
+    b = gf256Mul(b, b);
+    e >>= 1;
+  }
+  return result;
+}
+
+function gf256Inv(a) {
+  if ((a & 0xff) === 0) throw new Error("Divisão por zero em GF(256).");
+  return gf256Pow(a, 254);
+}
 
 export function wipeSafeChannelMemory() {
   if (safeChannelVolatileState.purgeTimerId !== null && typeof clearTimeout === "function") {
@@ -554,42 +776,61 @@ export function scheduleBorrowedDeviceAutoPurge(ttlMs = SAFE_CHANNEL_BORROWED_TT
   return clamped;
 }
 
-export async function computeSafeChannelSuperBucket(recipientSeed, dayEpoch = Math.floor(Date.now() / 86_400_000)) {
-  const raw = new TextEncoder().encode(`${String(recipientSeed || "").trim()}:${Math.trunc(dayEpoch)}`);
-  if (typeof crypto !== "undefined" && crypto.subtle) {
-    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", raw));
-    return Number(digest[0] % 8);
-  }
-  let acc = 0;
-  for (let i = 0; i < raw.length; i += 1) acc = (acc + raw[i]) & 0x7fffffff;
-  return acc % 8;
+export async function computeSafeChannelSuperBucket(
+  recipientSeed,
+  dayEpoch = Math.floor(Date.now() / 86_400_000)
+) {
+  const subtle = requireWebCrypto();
+  const normDayEpoch = normalizeDayEpoch(dayEpoch);
+  const raw = new TextEncoder().encode(`${String(recipientSeed || "").trim()}:${normDayEpoch}`);
+  const digest = new Uint8Array(await subtle.digest("SHA-256", raw));
+  return Number(digest[0] & 0x07);
 }
 
-export async function encryptSafeChannelEnvelope(plaintext, recipientEcdhPublicKeyJwk, { minPadBytes = 128 } = {}) {
-  if (typeof crypto === "undefined" || !crypto.subtle) {
-    throw new Error("WebCrypto indisponível neste navegador para cifragem do Canal Seguro.");
+export async function encryptSafeChannelEnvelope(
+  plaintext,
+  recipientEcdhPublicKey,
+  {
+    superBucket = 0,
+    dayEpoch = Math.floor(Date.now() / 86_400_000),
+    minPadBytes = 128
+  } = {}
+) {
+  const subtle = requireWebCrypto();
+  const normBucket = normalizeSuperBucket(superBucket);
+  const normDayEpoch = normalizeDayEpoch(dayEpoch);
+  const msgBytes =
+    plaintext instanceof Uint8Array
+      ? plaintext
+      : new TextEncoder().encode(String(plaintext ?? ""));
+  if (msgBytes.length + 2 > 4096) {
+    throw new Error(
+      `Mensagem excede limite máximo de 4094 bytes úteis no Canal Seguro (${msgBytes.length} bytes).`
+    );
   }
-  const peerPub = await crypto.subtle.importKey(
-    "jwk",
-    recipientEcdhPublicKeyJwk,
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    []
-  );
-  const ephemeral = await crypto.subtle.generateKey(
+
+  const targetLen = selectSafeChannelPadLen(msgBytes.length + 2, minPadBytes);
+  const { key: peerPub, raw: recipientPkRaw } = await resolveRecipientPublicKey(recipientEcdhPublicKey);
+  const ephemeral = await subtle.generateKey(
     { name: "ECDH", namedCurve: "P-256" },
     true,
-    ["deriveKey"]
+    ["deriveBits"]
   );
-  const aesKey = await crypto.subtle.deriveKey(
+  const epkRaw = new Uint8Array(await subtle.exportKey("raw", ephemeral.publicKey));
+  const sharedBits = await subtle.deriveBits(
     { name: "ECDH", public: peerPub },
     ephemeral.privateKey,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt"]
+    256
   );
-  const msgBytes = new TextEncoder().encode(String(plaintext || ""));
-  const targetLen = Math.max(128, Math.min(4096, Number(minPadBytes) || 128), msgBytes.length + 2);
+  const aesKey = await deriveSafeChannelAesKey(
+    sharedBits,
+    epkRaw,
+    recipientPkRaw,
+    normBucket,
+    normDayEpoch,
+    "encrypt"
+  );
+
   const padded = new Uint8Array(targetLen);
   padded[0] = (msgBytes.length >> 8) & 0xff;
   padded[1] = msgBytes.length & 0xff;
@@ -597,16 +838,244 @@ export async function encryptSafeChannelEnvelope(plaintext, recipientEcdhPublicK
   if (targetLen > msgBytes.length + 2) {
     crypto.getRandomValues(padded.subarray(msgBytes.length + 2));
   }
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, padded));
-  const ephemPub = await crypto.subtle.exportKey("jwk", ephemeral.publicKey);
-  const wireObj = { epk: ephemPub, iv: Array.from(iv), ct: Array.from(cipher) };
-  const payloadB64 = btoa(unescape(encodeURIComponent(JSON.stringify(wireObj))));
-  safeChannelVolatileState.lastEnvelope = { payloadB64, paddedLen: targetLen };
-  return { payload_b64: payloadB64, padded_len: targetLen };
+
+  const iv = crypto.getRandomValues(new Uint8Array(SAFE_CHANNEL_IV_LEN));
+  const aad = buildSafeChannelAad(SAFE_CHANNEL_VERSION, epkRaw, normBucket, normDayEpoch);
+  const cipher = new Uint8Array(
+    await subtle.encrypt(
+      { name: "AES-GCM", iv, additionalData: aad, tagLength: SAFE_CHANNEL_GCM_TAG_LEN * 8 },
+      aesKey,
+      padded
+    )
+  );
+
+  const envelopeBytes = concatBytes(new Uint8Array([SAFE_CHANNEL_VERSION]), epkRaw, iv, cipher);
+  const payloadB64Url = bytesToBase64Url(envelopeBytes);
+  if (payloadB64Url.length > SAFE_CHANNEL_MAX_PAYLOAD_B64_LEN) {
+    throw new Error("Envelope binário excedeu o limite máximo de 8192 bytes Base64url.");
+  }
+
+  safeChannelVolatileState.lastEnvelope = {
+    version: SAFE_CHANNEL_VERSION,
+    payloadB64: payloadB64Url,
+    paddedLen: targetLen
+  };
+  return {
+    version: SAFE_CHANNEL_VERSION,
+    super_bucket: normBucket,
+    day_epoch: normDayEpoch,
+    payload_b64: payloadB64Url,
+    padded_len: targetLen
+  };
+}
+
+export async function decryptSafeChannelEnvelope(
+  payloadB64Url,
+  recipientPrivateKey,
+  {
+    superBucket = 0,
+    dayEpoch = Math.floor(Date.now() / 86_400_000),
+    recipientPublicKey = null
+  } = {}
+) {
+  const subtle = requireWebCrypto();
+  const normBucket = normalizeSuperBucket(superBucket);
+  const normDayEpoch = normalizeDayEpoch(dayEpoch);
+  const bytes = base64UrlToBytes(payloadB64Url);
+  const minEnvelopeLen =
+    1 + SAFE_CHANNEL_EPK_RAW_LEN + SAFE_CHANNEL_IV_LEN + 2 + SAFE_CHANNEL_GCM_TAG_LEN;
+  if (!bytes || bytes.length < minEnvelopeLen) {
+    return null;
+  }
+
+  const version = bytes[0];
+  if (version !== SAFE_CHANNEL_VERSION) {
+    return null;
+  }
+  const epkRaw = bytes.subarray(1, 1 + SAFE_CHANNEL_EPK_RAW_LEN);
+  if (epkRaw[0] !== 0x04) {
+    return null;
+  }
+  const iv = bytes.subarray(
+    1 + SAFE_CHANNEL_EPK_RAW_LEN,
+    1 + SAFE_CHANNEL_EPK_RAW_LEN + SAFE_CHANNEL_IV_LEN
+  );
+  const ctWithTag = bytes.subarray(1 + SAFE_CHANNEL_EPK_RAW_LEN + SAFE_CHANNEL_IV_LEN);
+
+  const { privateKey, recipientPkRaw } = await resolveRecipientPrivateAndPublicRaw(
+    recipientPrivateKey,
+    recipientPublicKey
+  );
+
+  let epkPub;
+  try {
+    epkPub = await subtle.importKey("raw", epkRaw, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  } catch {
+    return null;
+  }
+
+  let plainBuf;
+  try {
+    const sharedBits = await subtle.deriveBits({ name: "ECDH", public: epkPub }, privateKey, 256);
+    const aesKey = await deriveSafeChannelAesKey(
+      sharedBits,
+      epkRaw,
+      recipientPkRaw,
+      normBucket,
+      normDayEpoch,
+      "decrypt"
+    );
+    const aad = buildSafeChannelAad(version, epkRaw, normBucket, normDayEpoch);
+    plainBuf = await subtle.decrypt(
+      { name: "AES-GCM", iv, additionalData: aad, tagLength: SAFE_CHANNEL_GCM_TAG_LEN * 8 },
+      aesKey,
+      ctWithTag
+    );
+  } catch (err) {
+    if (err?.name === "OperationError" || err?.name === "DataError") {
+      return null;
+    }
+    throw err;
+  }
+
+  const plain = new Uint8Array(plainBuf);
+  if (plain.length < 2 || plain.length > 4096 || !SAFE_CHANNEL_PAD_STEPS.includes(plain.length)) {
+    return null;
+  }
+  const msgLen = (plain[0] << 8) | plain[1];
+  if (msgLen + 2 > plain.length) {
+    return null;
+  }
+  return new TextDecoder().decode(plain.subarray(2, 2 + msgLen));
+}
+
+export async function deriveSafeChannelPassphraseKey(
+  words6,
+  pin,
+  { salt = null, iterations = 210_000 } = {}
+) {
+  const subtle = requireWebCrypto();
+  const wordList = Array.isArray(words6)
+    ? words6.map((w) => String(w || "").trim().toLowerCase()).filter(Boolean)
+    : String(words6 || "")
+        .trim()
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean);
+  if (wordList.length < 6) {
+    throw new Error("A frase de recuperação do Canal Seguro requer 6 palavras válidas.");
+  }
+  const normPin = String(pin ?? "").trim();
+  if (!normPin) {
+    throw new Error("Informe um PIN numérico/alfanumérico para derivação da chave de recuperação.");
+  }
+  const effIterations = Math.max(SAFE_CHANNEL_PBKDF2_MIN_ITERATIONS, Math.trunc(Number(iterations) || 0));
+
+  let saltBytes;
+  if (salt instanceof Uint8Array) {
+    saltBytes = salt;
+  } else if (typeof salt === "string" && salt.trim()) {
+    saltBytes = base64UrlToBytes(salt) || new TextEncoder().encode(salt.trim());
+  } else {
+    const saltSeed = new TextEncoder().encode(
+      `capiba:safe-channel:pbkdf2-salt:v2|${wordList.slice(0, 6).join("|")}`
+    );
+    saltBytes = new Uint8Array(await subtle.digest("SHA-256", saltSeed));
+  }
+
+  const passMaterial = new TextEncoder().encode(
+    `capiba:safe-channel:passphrase:v2|${wordList.slice(0, 6).join(" ")}|${normPin}`
+  );
+  const baseKey = await subtle.importKey("raw", passMaterial, "PBKDF2", false, ["deriveBits"]);
+  const derivedBits = await subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: saltBytes, iterations: effIterations },
+    baseKey,
+    256
+  );
+  const keyBytes = new Uint8Array(derivedBits);
+  return {
+    keyBytes,
+    keyB64Url: bytesToBase64Url(keyBytes),
+    saltB64Url: bytesToBase64Url(saltBytes),
+    iterations: effIterations
+  };
+}
+
+export function splitSafeChannelSecret2of3(secret32) {
+  if (typeof crypto === "undefined" || typeof crypto.getRandomValues !== "function") {
+    throw new Error("CSPRNG (crypto.getRandomValues) obrigatório para divisão 2-de-3.");
+  }
+  const secretBytes =
+    secret32 instanceof Uint8Array ? secret32 : base64UrlToBytes(secret32);
+  if (!secretBytes || secretBytes.length !== 32) {
+    throw new Error("O segredo para divisão 2-de-3 deve ter exatamente 32 bytes.");
+  }
+  const slope = crypto.getRandomValues(new Uint8Array(32));
+  const shares = [1, 2, 3].map((x) => {
+    const raw = new Uint8Array(33);
+    raw[0] = x;
+    for (let i = 0; i < 32; i += 1) {
+      raw[i + 1] = secretBytes[i] ^ gf256Mul(slope[i], x);
+    }
+    return {
+      index: x,
+      shareBytes: raw,
+      shareB64Url: bytesToBase64Url(raw)
+    };
+  });
+  slope.fill(0);
+  return shares;
+}
+
+function parseRecoveryShare(shareInput) {
+  let raw = null;
+  if (shareInput instanceof Uint8Array) {
+    raw = shareInput;
+  } else if (typeof shareInput === "string") {
+    raw = base64UrlToBytes(shareInput);
+  } else if (shareInput && typeof shareInput === "object") {
+    if (shareInput.shareBytes instanceof Uint8Array) {
+      raw = shareInput.shareBytes;
+    } else if (typeof shareInput.shareB64Url === "string") {
+      raw = base64UrlToBytes(shareInput.shareB64Url);
+    }
+  }
+  if (!raw || raw.length !== 33 || raw[0] < 1 || raw[0] > 3) {
+    throw new Error("Fragmento 2-de-3 inválido (esperado 33 bytes com índice 1..3).");
+  }
+  return { x: raw[0], y: raw.subarray(1) };
+}
+
+export function recoverSafeChannelSecret2of3(shareA, shareB) {
+  const a = parseRecoveryShare(shareA);
+  const b = parseRecoveryShare(shareB);
+  if (a.x === b.x) {
+    throw new Error("A recuperação 2-de-3 exige dois fragmentos distintos.");
+  }
+  const denomInv = gf256Inv(a.x ^ b.x);
+  const l1 = gf256Mul(b.x, denomInv);
+  const l2 = gf256Mul(a.x, denomInv);
+  const secretBytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) {
+    secretBytes[i] = gf256Mul(a.y[i], l1) ^ gf256Mul(b.y[i], l2);
+  }
+  return {
+    secretBytes,
+    secretB64Url: bytesToBase64Url(secretBytes)
+  };
 }
 
 export async function sendSafeChannelMessage(packet, { borrowedDevice = true, baseUrl = "" } = {}) {
+  if (!packet || typeof packet !== "object") {
+    throw new Error("Pacote do Canal Seguro ausente.");
+  }
+  const payloadStr = String(packet.payload_b64 || "").trim();
+  if (!payloadStr || payloadStr.length > SAFE_CHANNEL_MAX_PAYLOAD_B64_LEN) {
+    throw new Error("payload_b64 inválido ou acima do teto do Canal Seguro (8192 B).");
+  }
+  if (packet.padded_len != null && (Number(packet.padded_len) < 128 || Number(packet.padded_len) > 4096)) {
+    throw new Error("padded_len fora da faixa segura (128..4096 B).");
+  }
   const resp = await fetch(`${baseUrl}/api/safe-channel/messages`, {
     method: "POST",
     cache: "no-store",
@@ -621,11 +1090,16 @@ export async function sendSafeChannelMessage(packet, { borrowedDevice = true, ba
   return resp.json();
 }
 
-export async function pollSafeChannelFeed(bucket, { afterSeq = 0, limit = 16, baseUrl = "" } = {}) {
+export async function pollSafeChannelFeed(
+  bucket,
+  { afterBucketSeq = null, afterSeq = 0, limit = 16, baseUrl = "" } = {}
+) {
+  const normBucket = normalizeSuperBucket(bucket);
+  const cursor = Math.max(0, Math.trunc(Number(afterBucketSeq ?? afterSeq) || 0));
   const qs = new URLSearchParams({
-    bucket: String(bucket),
-    after_seq: String(Math.max(0, Number(afterSeq) || 0)),
-    limit: String(Math.min(64, Math.max(1, Number(limit) || 16)))
+    bucket: String(normBucket),
+    after_seq: String(cursor),
+    limit: String(Math.min(64, Math.max(1, Math.trunc(Number(limit) || 16))))
   });
   const resp = await fetch(`${baseUrl}/api/safe-channel/feed?${qs.toString()}`, {
     method: "GET",
@@ -634,4 +1108,42 @@ export async function pollSafeChannelFeed(bucket, { afterSeq = 0, limit = 16, ba
   });
   if (!resp.ok) throw new Error(`Falha ao ler Canal Seguro (HTTP ${resp.status}).`);
   return resp.json();
+}
+
+export async function trialDecryptSafeChannelFeed(
+  feed,
+  recipientPrivateKey,
+  { superBucket = null, dayEpoch = null, recipientPublicKey = null } = {}
+) {
+  const entries = Array.isArray(feed) ? feed : Array.isArray(feed?.entries) ? feed.entries : [];
+  const defaultBucket =
+    superBucket !== null && superBucket !== undefined
+      ? superBucket
+      : feed?.super_bucket ?? 0;
+  const fallbackDayEpoch =
+    dayEpoch !== null && dayEpoch !== undefined
+      ? dayEpoch
+      : Math.floor(Date.now() / 86_400_000);
+  const decrypted = [];
+  for (const entry of entries) {
+    if (!entry || !entry.payload_b64) continue;
+    const entryBucket = entry.super_bucket ?? defaultBucket;
+    const entryDayEpoch = entry.day_epoch ?? fallbackDayEpoch;
+    const plaintext = await decryptSafeChannelEnvelope(entry.payload_b64, recipientPrivateKey, {
+      superBucket: entryBucket,
+      dayEpoch: entryDayEpoch,
+      recipientPublicKey
+    });
+    if (plaintext !== null) {
+      const bSeq = entry.bucket_seq ?? entry.seq ?? null;
+      decrypted.push({
+        seq: bSeq,
+        bucket_seq: bSeq,
+        super_bucket: Number(entryBucket),
+        day_epoch: Number(entryDayEpoch),
+        plaintext
+      });
+    }
+  }
+  return decrypted;
 }

@@ -15,33 +15,41 @@ import { apiRequest, createSlotSignal } from "./api.js";
 import { formatSignalCount, getSignalTerm } from "./uf-theme.js";
 import { decodeLevel1PackedByte } from "./wasm-verifier.js";
 import { renderMethodologyBadgeHtml } from "./methodology.js";
+import { isPlainGuideActive } from "./accessibility.js";
 
-function structuralFramingLabel(framing) {
+function structuralFramingLabel(framing, plainGuide = isPlainGuideActive()) {
   switch (framing) {
     case "structural_scarcity":
-      return "Escassez estrutural dominante (v_struct ≥ v_op)";
+      return plainGuide
+        ? "Falta de estrutura predominante (recursos e rede)"
+        : "Escassez estrutural dominante (v_struct ≥ v_op)";
     case "operational_gap":
-      return "Lacuna operacional / execução LOA (v_op dominante)";
+      return plainGuide
+        ? "Falha de atendimento e execução predominante"
+        : "Lacuna operacional / execução LOA (v_op dominante)";
     case "balanced":
-      return "Carga estrutural e operacional equilibradas";
+      return plainGuide
+        ? "Falta de estrutura e falha de atendimento equilibradas"
+        : "Carga estrutural e operacional equilibradas";
     default:
-      return framing ? String(framing) : "Carga estrutural em apuração";
+      return framing ? String(framing) : plainGuide ? "Diagnóstico estrutural em apuração" : "Carga estrutural em apuração";
   }
 }
 
 function structuralLoadSealBadge(load) {
+  const plainGuide = isPlainGuideActive();
   const framing = load?.framing || "unknown";
-  const label = load?.label || structuralFramingLabel(framing);
+  const label = load?.label || structuralFramingLabel(framing, plainGuide);
   const framingShort = (() => {
     switch (framing) {
       case "structural_scarcity":
-        return "Escassez estrutural (v_struct ≥ v_op)";
+        return plainGuide ? "Falta de estrutura" : "Escassez estrutural (v_struct ≥ v_op)";
       case "operational_gap":
-        return "Lacuna operacional (v_op)";
+        return plainGuide ? "Falha de atendimento" : "Lacuna operacional (v_op)";
       case "balanced":
-        return "Carga equilibrada";
+        return plainGuide ? "Equilibrado" : "Carga equilibrada";
       case "unknown":
-        return "Sem enquadramento estrutural";
+        return plainGuide ? "Em apuração" : "Sem enquadramento estrutural";
       default:
         return String(framing);
     }
@@ -267,14 +275,15 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
     const ppmToPctText = (ppm) =>
       ppm !== null && ppm !== undefined ? `${(Number(ppm) / 10000).toFixed(1)}%` : "—";
 
+    const plainGuide = isPlainGuideActive();
     const bindingAxisLabel = (axis) => {
       switch (axis) {
         case "vital":
-          return "Eixo Vital (S_vital)";
+          return plainGuide ? "Vida e Saúde" : "Eixo Vital (S_vital)";
         case "epistemic":
-          return "Eixo Epistêmico (S_epi)";
+          return plainGuide ? "Educação e Memória" : "Eixo Epistêmico (S_epi)";
         case "governance":
-          return "Eixo Governança (S_gov)";
+          return plainGuide ? "Governo e Contas" : "Eixo Governança (S_gov)";
         case "resolution_confirmed":
           return "Resolução Confirmada";
         case "sla_compliance":
@@ -325,8 +334,8 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
         ? `${oi.audited_metrics_count ?? 0} auditadas · ${oi.not_audited_sources_count ?? 0} pendentes`
         : "Não auditado");
     const level1FramingText = d1?.structural_framing
-      ? structuralFramingLabel(d1.structural_framing)
-      : structuralFramingLabel(load?.framing);
+      ? structuralFramingLabel(d1.structural_framing, plainGuide)
+      : structuralFramingLabel(load?.framing, plainGuide);
 
     const level1AlertsHtml = (() => {
       const pills = [];
@@ -344,7 +353,9 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
         );
       }
       if (level1BlindSpot) {
-        pills.push(`<span class="badge badge-gold">Ponto Cego Epistêmico</span>`);
+        pills.push(
+          `<span class="badge badge-gold">${plainGuide ? "Área com risco de subnotificação" : "Ponto Cego Epistêmico"}</span>`
+        );
       }
       if (!pills.length) {
         const isOfficialIndexEntity = entityType === "territory" || entityType === "authority";
@@ -371,7 +382,9 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
       rep.response_integrity_ppm !== null && rep.response_integrity_ppm !== undefined;
     const decision2ACoddNotice =
       !hasInstitutionalResponse && Number(rep.eligible_signals || 0) > 0
-        ? `<span class="badge badge-gold" title="Decisão 2-A: sem resposta oficial auditável, o teto permanece em Boundary.">Decisão 2-A (Codd A-mark): teto limitado a Boundary até resposta oficial auditável</span>`
+        ? plainGuide
+          ? `<span class="badge badge-gold" title="Sem resposta oficial verificável, a situação permanece em alerta.">Sem resposta oficial verificável: situação mantida em alerta</span>`
+          : `<span class="badge badge-gold" title="Decisão 2-A: sem resposta oficial auditável, o teto permanece em Boundary.">Decisão 2-A (Codd A-mark): teto limitado a Boundary até resposta oficial auditável</span>`
         : "";
     const integrityVerdictLabel = hasInstitutionalResponse
       ? rep.axis_verdicts?.response_integrity || "—"
@@ -407,9 +420,9 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
         : [];
       return `
         <div class="axis-list" style="margin-top:0.55rem;">
-          ${renderAxisBar("Eixo Vital (S_vital · Mortalidade, Saneamento & CNES)", sVitalPct, official.binding_axis === "vital", "Não auditado")}
-          ${renderAxisBar("Eixo Epistêmico (S_epi · IDEB, Alfabetização & Escolas)", sEpiPct, official.binding_axis === "epistemic", "Não auditado")}
-          ${renderAxisBar("Eixo Governança (S_gov · LOA, PNCP & Cultura pós-opacidade)", sGovPct, official.binding_axis === "governance", "Não auditado")}
+          ${renderAxisBar(plainGuide ? "Vida e Saúde (Mortalidade, Saneamento & Postos)" : "Eixo Vital (S_vital · Mortalidade, Saneamento & CNES)", sVitalPct, official.binding_axis === "vital", "Não auditado")}
+          ${renderAxisBar(plainGuide ? "Educação e Memória (IDEB, Alfabetização & Escolas)" : "Eixo Epistêmico (S_epi · IDEB, Alfabetização & Escolas)", sEpiPct, official.binding_axis === "epistemic", "Não auditado")}
+          ${renderAxisBar(plainGuide ? "Governo e Contas (Orçamento, Contratos & Cultura)" : "Eixo Governança (S_gov · LOA, PNCP & Cultura pós-opacidade)", sGovPct, official.binding_axis === "governance", "Não auditado")}
         </div>
         <div class="chip-list" style="margin-top:0.35rem;">
           ${
@@ -454,8 +467,11 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
     };
 
     const blindSpot = oi?.epistemic_blind_spot;
-    const blindSpotMengLabel =
-      blindSpot?.meng_abs_bias_ppm == null
+    const blindSpotMengLabel = plainGuide
+      ? blindSpot?.meng_abs_bias_ppm == null
+        ? "Risco de subnotificação: sem relatos suficientes (0 sinais)"
+        : `Risco de subnotificação: -${escapeHtml(ppmToPctText(blindSpot.meng_abs_bias_ppm))}`
+      : blindSpot?.meng_abs_bias_ppm == null
         ? "Viés Meng: não estimável (0 sinais)"
         : `Viés Meng: -${escapeHtml(ppmToPctText(blindSpot.meng_abs_bias_ppm))}`;
     const blindSpotHtml =
@@ -491,7 +507,11 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
             <div class="item-meta">${escapeHtml(formatSignalCount(rep.total_signals))} · ${escapeHtml(rep.confirmed_resolutions)} confirmado(s) em campo</div>
           </div>
           <div class="index-card ${oi.opacity_alert || oi.critical_vital_alert ? "opacity-alert" : ""}">
-            <h4 class="index-card-title">2. Resultado &amp; Transparência Oficial (Dobra Leontief 3 Eixos)</h4>
+            <h4 class="index-card-title">${
+              plainGuide
+                ? `2. Resultado &amp; Transparência Oficial (Pior Gargalo Real) <button type="button" class="glossary-btn" data-glossary-term="piso-leontief" aria-label="Explicar Pior Gargalo Real (Dobra Leontief)">?</button>`
+                : "2. Resultado &amp; Transparência Oficial (Dobra Leontief 3 Eixos)"
+            }</h4>
             <div class="chip-list" style="margin-top:0.25rem;">
               <span class="badge ${outcomeBadgeClass(oi)}">${escapeHtml(oi.verdict_label)}</span>
               <span class="badge badge-muted">${escapeHtml(level1CoddCoverage)}</span>
@@ -530,43 +550,51 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
         </div>
       </div>
 
-      <section class="level1-cue-panel" aria-label="Nível 1 — Leitura Rápida (<=10 bits/s)">
+      <section class="level1-cue-panel" aria-label="${plainGuide ? "Resumo rápido do perfil" : "Nível 1 — Leitura Rápida (<=10 bits/s)"}">
         <div class="level1-cue-header">
-          <strong>Nível 1 · 1 Olhar (&le;10 bits/s)</strong>
+          <strong>${plainGuide ? "Resumo em 1 Olhar" : "Nível 1 · 1 Olhar (&le;10 bits/s)"}</strong>
           <div class="chip-list u-m-0">
             <span class="badge ${decodedCue ? "badge-primary" : "badge-muted"}">
               ${
                 decodedCue
-                  ? `WASM Paridade · 8 bits/cue · ${escapeHtml(decodedCue.regime)} (${escapeHtml(decodedCue.binding_axis)})`
-                  : "Decisão Síncrona"
+                  ? plainGuide
+                    ? `Leitura verificada · ${escapeHtml(decodedCue.regime)} (${escapeHtml(decodedCue.binding_axis)})`
+                    : `WASM Paridade · 8 bits/cue · ${escapeHtml(decodedCue.regime)} (${escapeHtml(decodedCue.binding_axis)})`
+                  : plainGuide
+                    ? "Leitura imediata"
+                    : "Decisão Síncrona"
               }
             </span>
           </div>
         </div>
         <div class="level1-cue-grid">
           <div class="level1-cue-item">
-            <span class="level1-cue-label">Regime / Veredicto</span>
+            <span class="level1-cue-label">${plainGuide ? "Situação Atual" : "Regime / Veredicto"}</span>
             <strong class="level1-cue-value">
               <span class="badge ${level1RegimeBadgeClass}">${escapeHtml(level1RegimeLabel)}</span>
             </strong>
           </div>
           <div class="level1-cue-item">
-            <span class="level1-cue-label">Eixo Limitante</span>
-            <strong class="level1-cue-value">${formatMathHtml(level1BindingAxis)}</strong>
+            <span class="level1-cue-label">${plainGuide ? "Pior Gargalo Real" : "Eixo Limitante"}</span>
+            <strong class="level1-cue-value">${plainGuide ? escapeHtml(level1BindingAxis) : formatMathHtml(level1BindingAxis)}</strong>
           </div>
           <div class="level1-cue-item">
             <span class="level1-cue-label">Alerta Vital / Opacidade Real</span>
             <div class="level1-cue-value">${level1AlertsHtml}</div>
           </div>
           <div class="level1-cue-item">
-            <span class="level1-cue-label">Cobertura Codd</span>
+            <span class="level1-cue-label">${plainGuide ? "Cobertura de Dados Oficiais" : "Cobertura Codd"}</span>
             <strong class="level1-cue-value">${escapeHtml(level1CoddCoverage)}</strong>
           </div>
           <div class="level1-cue-item level1-cue-item--wide">
-            <span class="level1-cue-label">${formatMathHtml("Enquadramento v_struct × v_op")}</span>
+            <span class="level1-cue-label">${plainGuide ? "Falta de estrutura × falha de atendimento" : formatMathHtml("Enquadramento v_struct × v_op")}</span>
             <strong class="level1-cue-value">
-              ${formatMathHtml(level1FramingText)}
-              <span class="mono level1-cue-sub">(${formatMathHtml("v_struct:")} ${escapeHtml(ppmToPctText(load?.v_struct_ppm))} · ${formatMathHtml("v_op:")} ${escapeHtml(ppmToPctText(load?.v_op_ppm))})</span>
+              ${plainGuide ? escapeHtml(level1FramingText) : formatMathHtml(level1FramingText)}
+              <span class="mono level1-cue-sub">(${
+                plainGuide
+                  ? `Falta de estrutura: ${escapeHtml(ppmToPctText(load?.v_struct_ppm))} · Falha de atendimento: ${escapeHtml(ppmToPctText(load?.v_op_ppm))}`
+                  : `${formatMathHtml("v_struct:")} ${escapeHtml(ppmToPctText(load?.v_struct_ppm))} · ${formatMathHtml("v_op:")} ${escapeHtml(ppmToPctText(load?.v_op_ppm))}`
+              })</span>
             </strong>
           </div>
         </div>
@@ -574,14 +602,18 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
 
       <details class="level2-drilldown">
         <summary class="level2-drilldown-summary">
-          <span>Nível 2 — Auditoria Forense Completa</span>
-          <span class="badge badge-muted">Eixos 4D · Proveniência Codd · Contratos · Chamados (${escapeHtml(signals.length)})</span>
+          <span>${plainGuide ? "Detalhamento Completo &amp; Evidências" : "Nível 2 — Auditoria Forense Completa"}</span>
+          <span class="badge badge-muted">${plainGuide ? "Indicadores · Dados oficiais · Contratos · Chamados" : "Eixos 4D · Proveniência Codd · Contratos · Chamados"} (${escapeHtml(signals.length)})</span>
         </summary>
         <div class="level2-drilldown-body">
           ${dualIndicesHtml}
 
           <div class="section-block">
-            <h3>Observabilidade 4D Anti-Sombra (Piso Leontief + Eixos Independentes + Δ Temporal)</h3>
+            <h3>${
+              plainGuide
+                ? "Acompanhamento Completo (Pior Gargalo Real + Evolução no Tempo)"
+                : "Observabilidade 4D Anti-Sombra (Piso Leontief + Eixos Independentes + Δ Temporal)"
+            }</h3>
             <div class="chip-list" style="margin-top:0;margin-bottom:0.5rem;">
               ${rep.shadow_masking_risk ? `<span class="badge badge-danger">Alerta de Zona de Sombra: outros eixos degradam acima do piso</span>` : `<span class="badge badge-primary">Sem mascaramento por zona de sombra</span>`}
               ${rep.rapid_degradation_alert ? `<span class="badge badge-danger">Alerta de Queda Rápida (Δ &le; -15 p.p.)</span>` : ""}
@@ -701,12 +733,16 @@ export async function loadReputationProfile(entityType, entityId, { scrollIntoVi
           }
 
           <div class="section-block">
-            <h3>${formatMathHtml("Contexto de Carga Estrutural (Omissão vs Subfinanciamento · v_struct × v_op)")}</h3>
+            <h3>${
+              plainGuide
+                ? "Falta de estrutura × falha de atendimento (Omissão vs Subfinanciamento)"
+                : formatMathHtml("Contexto de Carga Estrutural (Omissão vs Subfinanciamento · v_struct × v_op)")
+            }</h3>
             <div class="chip-list" style="margin-top:0;margin-bottom:0.35rem;">
               <span class="badge ${loadBadgeClass(load.level)}">${escapeHtml(load.label)}</span>
-              <span class="badge badge-muted">${formatMathHtml(structuralFramingLabel(load.framing))}</span>
-              <span class="badge badge-primary">${formatMathHtml("v_struct:")} ${escapeHtml(ppmToPctText(load.v_struct_ppm))}</span>
-              <span class="badge badge-gold">${formatMathHtml("v_op:")} ${escapeHtml(ppmToPctText(load.v_op_ppm))}</span>
+              <span class="badge badge-muted">${plainGuide ? escapeHtml(structuralFramingLabel(load.framing, true)) : formatMathHtml(structuralFramingLabel(load.framing, false))}</span>
+              <span class="badge badge-primary">${plainGuide ? "Falta de estrutura:" : formatMathHtml("v_struct:")} ${escapeHtml(ppmToPctText(load.v_struct_ppm))}</span>
+              <span class="badge badge-gold">${plainGuide ? "Falha de atendimento:" : formatMathHtml("v_op:")} ${escapeHtml(ppmToPctText(load.v_op_ppm))}</span>
             </div>
             <p class="item-meta" style="margin-top:0.35rem;">${escapeHtml(load.explanation)}</p>
           </div>

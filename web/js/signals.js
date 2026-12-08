@@ -32,21 +32,34 @@ import {
 import { formatSignalCount, getSignalTerm } from "./uf-theme.js";
 import { getCorroborationLabel } from "./regional-voice.js";
 import { renderMethodologyBadgeHtml } from "./methodology.js";
+import { isPlainGuideActive } from "./accessibility.js";
+
+const UNHOUSED_PUBLIC_ANCHOR_VALUE = "__unhoused_public_anchor__";
+const UNHOUSED_PUBLIC_ANCHOR_OPTION = `<option value="${UNHOUSED_PUBLIC_ANCHOR_VALUE}" data-domain="assistencia_social" data-anchor-kind="unhoused_public">Rede de Acolhimento / Espaço Público Central (Centro POP / CRAS / Abrigo)</option>`;
 
 export async function populateSignalFacilities(territoryId, preselectFacilityId = "") {
   const select = $("#signal-facility");
   if (!select) return;
+  const isUnhoused = state.citizen?.housing_status === "unhoused_vulnerability";
   if (!territoryId) {
-    select.innerHTML = `<option value="">Nenhum equipamento específico</option>`;
+    select.innerHTML =
+      `<option value="">Nenhum equipamento específico</option>` +
+      UNHOUSED_PUBLIC_ANCHOR_OPTION;
+    if (isUnhoused && !preselectFacilityId) {
+      select.value = UNHOUSED_PUBLIC_ANCHOR_VALUE;
+    }
     return;
   }
   try {
     const facilities = await apiRequest(`/api/facilities?territory_id=${encodeURIComponent(territoryId)}`, {
       signal: createSlotSignal("facilities")
     });
+    const list = Array.isArray(facilities) ? facilities : [];
+    const includeUnhousedAnchor = isUnhoused || list.length === 0;
     select.innerHTML =
       `<option value="">Nenhum equipamento específico</option>` +
-      facilities
+      (includeUnhousedAnchor ? UNHOUSED_PUBLIC_ANCHOR_OPTION : "") +
+      list
         .map(
           (f) =>
             `<option value="${escapeHtml(f.id)}" data-domain="${escapeHtml(f.policy_domain_code || "")}">${escapeHtml(f.name)} (${escapeHtml(FACILITY_TYPE_LABELS[f.facility_type] || f.facility_type)} · ${escapeHtml(SPHERE_LABELS[f.managing_sphere] || f.managing_sphere)})</option>`
@@ -54,10 +67,22 @@ export async function populateSignalFacilities(territoryId, preselectFacilityId 
         .join("");
     if (preselectFacilityId) {
       select.value = preselectFacilityId;
+    } else if (isUnhoused) {
+      const refFac = state.citizen?.reference_facility_id;
+      if (refFac && list.some((f) => f.id === refFac)) {
+        select.value = refFac;
+      } else {
+        select.value = UNHOUSED_PUBLIC_ANCHOR_VALUE;
+      }
     }
   } catch (err) {
     if (err?.kind === "aborted") return;
-    select.innerHTML = `<option value="">Nenhum equipamento específico</option>`;
+    select.innerHTML =
+      `<option value="">Nenhum equipamento específico</option>` +
+      UNHOUSED_PUBLIC_ANCHOR_OPTION;
+    if (isUnhoused && !preselectFacilityId) {
+      select.value = UNHOUSED_PUBLIC_ANCHOR_VALUE;
+    }
   }
 }
 
@@ -74,8 +99,11 @@ export async function prefillSignalForm({ territoryId, facilityId = "", domainCo
 
 export function collectSignalFormPayload() {
   const territory_id = $("#signal-territory").value;
-  const facility_id = $("#signal-facility").value || null;
-  const policy_domain_code = $("#signal-domain").value || null;
+  const rawFacilityValue = $("#signal-facility").value || "";
+  const isUnhousedAnchor = rawFacilityValue === UNHOUSED_PUBLIC_ANCHOR_VALUE;
+  const facility_id = !rawFacilityValue || isUnhousedAnchor ? null : rawFacilityValue;
+  const policy_domain_code =
+    $("#signal-domain").value || (isUnhousedAnchor ? "assistencia_social" : null);
   const demand_nature = $("#signal-nature").value;
   const federative_sphere = $("#signal-sphere").value || null;
   const severityInput = document.querySelector('input[name="severity"]:checked');
@@ -109,7 +137,10 @@ export async function handlePreviewRouting() {
     return;
   }
 
-  previewEl.innerHTML = `<p class="empty-state">Calculando Matriz 3D RACI e Top-3 TSE…</p>`;
+  const plainGuide = isPlainGuideActive();
+  previewEl.innerHTML = `<p class="empty-state">${
+    plainGuide ? "Identificando órgãos responsáveis…" : "Calculando Matriz 3D RACI e Top-3 TSE…"
+  }</p>`;
 
   try {
     const res = await apiRequest("/api/signals/preview-routing", {
@@ -330,7 +361,7 @@ export async function handleSubmitSignal(event) {
         <p class="item-meta"><strong>Dica de reescrita estrutural:</strong> para relatar carência coletiva da rede pública, descreva falta de equipe, estrutura ou insumos no equipamento (UBS, Escola, CRAS, CREAS, Centro POP, Conselho Tutelar ou Defensoria) sem nomes, documentos ou relatos de casos individuais.</p>
         <div class="emergency-actions">
           <a class="btn btn-danger btn-sm" href="tel:100">Ligar Disque 100 (Direitos Humanos)</a>
-          <a class="btn btn-secondary btn-sm" href="tel:190">Risco físico imediato: 190 (não use como canal padrão de relato cívico)</a>
+          <a class="btn btn-secondary btn-sm" href="tel:190">Em risco físico imediato, ligue 190 — se envolver abuso de agente armado local, acione Disque 100 ou Defensoria</a>
         </div>
       `;
     } else if (!err.status || err.status === 503) {
@@ -387,7 +418,8 @@ export async function loadSimilarSignals() {
   }
   const params = new URLSearchParams({ territory_id, limit: "4" });
   const domain = $("#signal-domain")?.value;
-  const facility = $("#signal-facility")?.value;
+  const rawFacility = $("#signal-facility")?.value;
+  const facility = rawFacility && rawFacility !== UNHOUSED_PUBLIC_ANCHOR_VALUE ? rawFacility : "";
   if (domain) params.set("policy_domain_code", domain);
   if (facility) params.set("facility_id", facility);
 

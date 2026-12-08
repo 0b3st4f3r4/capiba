@@ -8,6 +8,7 @@ import { apiRequest, createSlotSignal } from "./api.js";
 import { escapeHtml, formatMathHtml, formatNumber, normalizeSearchText as normalizeSearch } from "./format.js";
 import { applyHeroBiomeAndSolar } from "./city-hero-bank.js";
 import { applyRegionalMicrocopy } from "./regional-voice.js";
+import { isPlainGuideActive } from "./accessibility.js";
 import {
   UF_FALLBACK_COORDS,
   classifyBrazilBiome,
@@ -298,6 +299,11 @@ function buildOfflineFallbackWiki(municipality, dossier = null, provenance = nul
     autoridades_ativas: (dossier?.authorities || []).length,
     oscs_cadastradas: (dossier?.community_orgs || []).length
   };
+  const smallCellSuppressed = Boolean(
+    dossier?.small_cell_suppressed ||
+      dossier?.coercion_protection?.small_cell_protection_active ||
+      (Array.isArray(dossier?.signals) && dossier.signals.some((s) => Boolean(s?.small_cell_suppressed)))
+  );
 
   return {
     requested_territory_id: dossier?.territory?.id || municipality?.id || "",
@@ -312,6 +318,7 @@ function buildOfflineFallbackWiki(municipality, dossier = null, provenance = nul
     wikidata_qid: null,
     timezone: tz,
     cache_status: "offline-pwa-fallback",
+    small_cell_suppressed: smallCellSuppressed,
     generated_at: now.toISOString(),
     surfaces: {
       vital: {
@@ -500,9 +507,31 @@ export function applyWikiToCityHero(wiki) {
   atmoBar.hidden = false;
 }
 
+const SENSITIVE_MEMORY_METRIC_RE = /(signal|relato|denuncia|incidente|alerta|ocorrencia|corroboracao|conflito)/i;
+
+function sanitizeInstitutionalMetrics(metricsObj, smallCellProtected) {
+  const out = {};
+  for (const [key, val] of Object.entries(metricsObj || {})) {
+    if (key === "small_cell_suppressed" || key === "small_cell_protection_active") {
+      continue;
+    }
+    if (smallCellProtected && SENSITIVE_MEMORY_METRIC_RE.test(key) && typeof val === "number") {
+      out[key] = val >= 10 ? val : val >= 5 ? "≥ 5 (faixa segura)" : "Protegido (sigilo local)";
+      continue;
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
 function renderMetricsStrip(metricsObj) {
   const entries = Object.entries(metricsObj || {}).filter(
-    ([key, val]) => !DOSSIER_DUPLICATE_METRIC_KEYS.has(key) && val !== null && val !== undefined
+    ([key, val]) =>
+      key !== "small_cell_suppressed" &&
+      key !== "small_cell_protection_active" &&
+      !DOSSIER_DUPLICATE_METRIC_KEYS.has(key) &&
+      val !== null &&
+      val !== undefined
   );
   if (entries.length === 0) {
     return "";
@@ -514,7 +543,7 @@ function renderMetricsStrip(metricsObj) {
           ([key, val]) => `
         <div class="wiki-metric-cell">
           <span class="wiki-metric-label">${escapeHtml(WIKI_METRIC_LABELS[key] || key)}</span>
-          <strong class="wiki-metric-val">${escapeHtml(formatMetricVal(key, val))}</strong>
+          <strong class="wiki-metric-val">${escapeHtml(typeof val === "string" ? val : formatMetricVal(key, val))}</strong>
         </div>
       `
         )
@@ -724,17 +753,21 @@ function renderSpeciesArticle(vital) {
   `;
 }
 
-function renderSurfaceImplicationsBox(surfaceKey, title, implications, metricsObj) {
+function renderSurfaceImplicationsBox(surfaceKey, title, implications, metricsObj, extraBannerHtml = "") {
+  const plainGuide = isPlainGuideActive();
   const searchBlob = normalizeSearch(`${title} ${(implications || []).join(" ")}`);
   return `
     <article class="wiki-article wiki-article--synthesis" data-wiki-surface="${escapeHtml(surfaceKey)}" data-wiki-search="${escapeHtml(searchBlob)}">
       <div class="wiki-article-head">
         <div>
-          <span class="wiki-article-kicker">Integração Estocológica · Piso de Leontief</span>
+          <span class="wiki-article-kicker">${
+            plainGuide ? "Síntese do Território · Pior Gargalo Real" : "Integração Estocológica · Piso de Leontief"
+          }</span>
           <h4 class="wiki-article-title">${escapeHtml(title)}</h4>
         </div>
         <span class="badge badge-primary">Não-compensável</span>
       </div>
+      ${extraBannerHtml}
       <ul class="wiki-highlights">
         ${(implications || []).map((imp) => `<li>${formatMathHtml(imp)}</li>`).join("")}
       </ul>
@@ -785,15 +818,34 @@ function applyWikiFilters(root) {
   }
 }
 
-function renderCityWikiMarkup(wiki) {
+function renderCityWikiMarkup(wiki, { dossier = null } = {}) {
   const host = $("#city-wiki-section");
   if (!host || !wiki) return;
 
+  const plainGuide = isPlainGuideActive();
   const vital = wiki.surfaces.vital;
   const epi = wiki.surfaces.epistemic;
   const gov = wiki.surfaces.governance;
   const tz = wiki.timezone;
   const coords = wiki.coordinates || [0, 0];
+  const smallCellProtected = Boolean(
+    wiki.small_cell_suppressed ||
+      gov?.small_cell_suppressed ||
+      gov?.institutional_metrics?.small_cell_suppressed ||
+      dossier?.small_cell_suppressed ||
+      dossier?.coercion_protection?.small_cell_protection_active ||
+      (Array.isArray(dossier?.signals) && dossier.signals.some((s) => Boolean(s?.small_cell_suppressed)))
+  );
+  const institutionalMemoryBannerHtml = smallCellProtected
+    ? `<div class="eca-banner u-mt-xs" role="note" data-small-cell-protected="true">
+        <strong>Memória institucional sob proteção local:</strong>
+        registros sensíveis permanecem agregados ou suprimidos (sigilo local para evitar identificação de moradores) e seguem encaminhados aos órgãos de proteção.
+      </div>`
+    : "";
+  const safeGovernanceMetrics = {
+    ...(gov.economic_and_fiscal_metrics || {}),
+    ...sanitizeInstitutionalMetrics(gov.institutional_metrics || {}, smallCellProtected)
+  };
 
   const activeSolar = currentSolarDateOverride
     ? computeSolarEphemeris(coords[0], coords[1], tz.utc_offset_minutes, currentSolarDateOverride, new Date())
@@ -878,7 +930,9 @@ function renderCityWikiMarkup(wiki) {
           <h2 class="city-wiki-title">${escapeHtml(wiki.city_name)} (${escapeHtml(wiki.uf)}) — Atlas &amp; Wiki das 3 Superfícies</h2>
           <p class="city-wiki-lead">${escapeHtml(wiki.lead_summary)}</p>
           <div class="alert alert-info u-mt-xs" role="note">
-            <strong>Enciclopédia contextual:</strong> textos da Wikipédia/Wikidata não entram no cálculo de notas, alertas nem no encaminhamento RACI.
+            <strong>Enciclopédia contextual:</strong> textos da Wikipédia/Wikidata não entram no cálculo de notas, alertas nem no ${
+              plainGuide ? "encaminhamento aos órgãos responsáveis" : "encaminhamento RACI"
+            }.
             <span class="item-meta">Subnotificação oficial esperada em territórios sem ouvidoria ativa ou com bloqueio de acesso.</span>
           </div>
         </div>
@@ -996,7 +1050,8 @@ function renderCityWikiMarkup(wiki) {
           "governance",
           "Como economia, cultura cívica e instituições definem a Superfície de Governança",
           gov.surface_implications,
-          { ...(gov.economic_and_fiscal_metrics || {}), ...(gov.institutional_metrics || {}) }
+          safeGovernanceMetrics,
+          institutionalMemoryBannerHtml
         )}
       </section>
 
@@ -1127,7 +1182,7 @@ export async function loadCityWiki(municipality, dossier = null, provenance = nu
     currentWikiData = fallbackWiki;
     state.cityWiki = fallbackWiki;
     applyWikiToCityHero(fallbackWiki);
-    if (host) renderCityWikiMarkup(fallbackWiki);
+    if (host) renderCityWikiMarkup(fallbackWiki, { dossier });
     return;
   }
 
@@ -1149,7 +1204,7 @@ export async function loadCityWiki(municipality, dossier = null, provenance = nu
     currentWikiData = wiki;
     state.cityWiki = wiki;
     applyWikiToCityHero(wiki);
-    if (host) renderCityWikiMarkup(wiki);
+    if (host) renderCityWikiMarkup(wiki, { dossier });
   } catch (err) {
     if (err?.kind === "aborted" || err?.name === "AbortError" || seq !== wikiRequestSeq) {
       return;
@@ -1158,7 +1213,7 @@ export async function loadCityWiki(municipality, dossier = null, provenance = nu
       currentWikiData = fallbackWiki;
       state.cityWiki = fallbackWiki;
       applyWikiToCityHero(fallbackWiki);
-      if (host) renderCityWikiMarkup(fallbackWiki);
+      if (host) renderCityWikiMarkup(fallbackWiki, { dossier });
     }
   }
 }

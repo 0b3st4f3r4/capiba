@@ -5,6 +5,42 @@ import { escapeHtml, formatBrl, formatMathHtml, formatNumber } from "./format.js
 import { apiRequest, fetchRegionDrilldown, fetchRegionRollup, fetchRegions } from "./api.js";
 import { formatSignalCount } from "./uf-theme.js";
 import { renderMethodologyBadgeHtml } from "./methodology.js";
+import { isPlainGuideActive } from "./accessibility.js";
+
+const UF_TO_MACROREGION = Object.freeze({
+  AC: { id: "ter_reg_macro_n", name: "Região Norte" },
+  AM: { id: "ter_reg_macro_n", name: "Região Norte" },
+  AP: { id: "ter_reg_macro_n", name: "Região Norte" },
+  PA: { id: "ter_reg_macro_n", name: "Região Norte" },
+  RO: { id: "ter_reg_macro_n", name: "Região Norte" },
+  RR: { id: "ter_reg_macro_n", name: "Região Norte" },
+  TO: { id: "ter_reg_macro_n", name: "Região Norte" },
+  AL: { id: "ter_reg_macro_ne", name: "Região Nordeste" },
+  BA: { id: "ter_reg_macro_ne", name: "Região Nordeste" },
+  CE: { id: "ter_reg_macro_ne", name: "Região Nordeste" },
+  MA: { id: "ter_reg_macro_ne", name: "Região Nordeste" },
+  PB: { id: "ter_reg_macro_ne", name: "Região Nordeste" },
+  PE: { id: "ter_reg_macro_ne", name: "Região Nordeste" },
+  PI: { id: "ter_reg_macro_ne", name: "Região Nordeste" },
+  RN: { id: "ter_reg_macro_ne", name: "Região Nordeste" },
+  SE: { id: "ter_reg_macro_ne", name: "Região Nordeste" },
+  ES: { id: "ter_reg_macro_se", name: "Região Sudeste" },
+  MG: { id: "ter_reg_macro_se", name: "Região Sudeste" },
+  RJ: { id: "ter_reg_macro_se", name: "Região Sudeste" },
+  SP: { id: "ter_reg_macro_se", name: "Região Sudeste" },
+  PR: { id: "ter_reg_macro_s", name: "Região Sul" },
+  RS: { id: "ter_reg_macro_s", name: "Região Sul" },
+  SC: { id: "ter_reg_macro_s", name: "Região Sul" },
+  DF: { id: "ter_reg_macro_co", name: "Região Centro-Oeste" },
+  GO: { id: "ter_reg_macro_co", name: "Região Centro-Oeste" },
+  MS: { id: "ter_reg_macro_co", name: "Região Centro-Oeste" },
+  MT: { id: "ter_reg_macro_co", name: "Região Centro-Oeste" }
+});
+
+export function getMacroregionForUf(uf) {
+  const code = String(uf || "").trim().toUpperCase();
+  return UF_TO_MACROREGION[code] || null;
+}
 
 const BRAZIL_UF_TILE_GRID = [
   { uf: "RR", col: 2, row: 0 },
@@ -92,7 +128,12 @@ function updateBrazilUfMapSelection(mapEl, selectedUf) {
 
 function selectOverviewUf(mapEl, uf) {
   if (!uf) return;
+  const changed = state.selectedOverviewUf !== uf;
   state.selectedOverviewUf = uf;
+  if (changed) {
+    state.activeRegionRollup = null;
+    state.regionalBreadcrumb = [];
+  }
   updateBrazilUfMapSelection(mapEl, uf);
   renderSelectedUfDetail(uf, latestUfByCode.get(uf));
 }
@@ -228,14 +269,23 @@ export function renderSelectedUfDetail(uf, info) {
           : `n=${escapeHtml(summary.measured_municipalities ?? 0)}`;
       let weightedStr = "Não ingerido";
       if (summary.population_weighted_mean !== null && summary.population_weighted_mean !== undefined) {
+        const plainGuide = isPlainGuideActive();
         const deffParts = [];
         if (summary.kish_effective_n !== null && summary.kish_effective_n !== undefined) {
-          deffParts.push(`n_eff=${summary.kish_effective_n}`);
+          deffParts.push(
+            plainGuide
+              ? `amostra efetiva=${summary.kish_effective_n}`
+              : `n_eff=${summary.kish_effective_n}`
+          );
         }
         if (summary.kish_deff_ppm !== null && summary.kish_deff_ppm !== undefined) {
           const deffX = (Number(summary.kish_deff_ppm) / 1_000_000).toFixed(2);
           const concNote = Number(summary.kish_deff_ppm) >= 2_000_000 ? " · concentrado" : "";
-          deffParts.push(`deff=${deffX}×${concNote}`);
+          deffParts.push(
+            plainGuide
+              ? `concentração=${deffX}×${concNote}`
+              : `deff=${deffX}×${concNote}`
+          );
         }
         const kishSuffix = deffParts.length > 0 ? `, ${deffParts.join(" · ")}` : "";
         weightedStr = `${fmtFn(summary.population_weighted_mean)} (n=${escapeHtml(summary.population_weighted_n ?? 0)}${kishSuffix})`;
@@ -315,6 +365,23 @@ export function renderSelectedUfDetail(uf, info) {
       </div>
     </div>
   `;
+
+  detailEl.querySelectorAll(".js-regional-scale-crumb").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const regionId = btn.dataset.regionId;
+      if (!regionId) return;
+      btn.disabled = true;
+      const res = await loadRegionalScaleOverview(regionId, {
+        meshId: state.regionalMeshId || "ibge_macro_5"
+      });
+      if (res && res.rollup) {
+        renderSelectedUfDetail(uf, info);
+      } else {
+        btn.disabled = false;
+        showToast("Consolidado regional ainda não sincronizado para esta escala.");
+      }
+    });
+  });
 
   detailEl.querySelectorAll(".js-switch-uf-city").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -604,32 +671,83 @@ export async function handleCompareMunicipalities() {
   }
 }
 
-export function renderRegionalScaleBreadcrumbHtml(rollup = state.activeRegionRollup, breadcrumb = state.regionalBreadcrumb) {
-  const chain = Array.isArray(breadcrumb) && breadcrumb.length
-    ? breadcrumb
-    : [
-        { id: "ter_br", level: "country", name: "Brasil" },
-        ...(state.selectedOverviewUf
-          ? [{ id: `ter_uf_${String(state.selectedOverviewUf).toLowerCase()}`, level: "state", name: state.selectedOverviewUf }]
-          : []),
-        ...(state.activeMunicipality
-          ? [{ id: state.activeMunicipality.id, level: "municipality", name: state.activeMunicipality.name }]
-          : [])
-      ];
+export function renderRegionalScaleBreadcrumbHtml(
+  rollup = state.activeRegionRollup,
+  breadcrumb = state.regionalBreadcrumb
+) {
+  const plainGuide = isPlainGuideActive();
+  const selectedUf = String(state.selectedOverviewUf || state.activeMunicipality?.uf || "").toUpperCase();
+  const macro = getMacroregionForUf(selectedUf);
+  const chain =
+    Array.isArray(breadcrumb) && breadcrumb.length
+      ? breadcrumb
+      : [
+          { id: "br", level: "country", name: "Brasil" },
+          ...(macro ? [{ id: macro.id, level: "macroregion", name: macro.name }] : []),
+          ...(selectedUf
+            ? [{ id: `br-${selectedUf.toLowerCase()}`, level: "state", name: selectedUf }]
+            : []),
+          ...(state.activeMunicipality &&
+          (!selectedUf || String(state.activeMunicipality.uf || "").toUpperCase() === selectedUf)
+            ? [
+                {
+                  id: state.activeMunicipality.id,
+                  level: "municipality",
+                  name: state.activeMunicipality.name
+                }
+              ]
+            : [])
+        ];
+
+  const activeRegionId = rollup?.territory_id || "";
   const crumbsHtml = chain
     .map((node) => {
       const lvl = TERRITORY_LEVEL_LABELS[node.level] || node.level || "Escala";
+      const isClickable = node.level !== "municipality" && Boolean(node.id);
+      const isActive = Boolean(activeRegionId && node.id === activeRegionId);
+      if (isClickable) {
+        return `<button type="button" class="chip js-regional-scale-crumb${isActive ? " active" : ""}" data-region-id="${escapeHtml(node.id)}" data-region-level="${escapeHtml(node.level)}" aria-pressed="${isActive ? "true" : "false"}" title="Carregar consolidado regional de ${escapeHtml(node.name || node.id)}">${escapeHtml(lvl)}: ${escapeHtml(node.name || node.id)}</button>`;
+      }
       return `<span class="badge badge-muted">${escapeHtml(lvl)}: ${escapeHtml(node.name || node.id)}</span>`;
     })
-    .join(" <span aria-hidden=\"true\">›</span> ");
+    .join(' <span aria-hidden="true">›</span> ');
+
   const provBadge = rollup?.is_provisional
-    ? `<span class="badge badge-accent" title="Agregação direta das folhas sem quórum FROST t-de-n">Provisório · sem consenso FROST</span>`
+    ? plainGuide
+      ? `<span class="badge badge-accent" title="Agregação direta dos municípios ainda sem consolidação federada">Consolidado local provisório</span>`
+      : `<span class="badge badge-accent" title="Agregação direta das folhas sem quórum FROST t-de-n">Provisório · sem consenso FROST</span>`
     : rollup
-      ? `<span class="badge badge-success">Consolidado FROST</span>`
+      ? plainGuide
+        ? `<span class="badge badge-success">Consolidado verificado</span>`
+        : `<span class="badge badge-success">Consolidado FROST</span>`
       : "";
+
+  const rollupSummaryHtml = rollup
+    ? (() => {
+        const covPct =
+          rollup.coverage_ppm !== null && rollup.coverage_ppm !== undefined
+            ? `${(Number(rollup.coverage_ppm) / 10000).toFixed(1)}%`
+            : "—";
+        const leavesLabel =
+          rollup.measured_leaves !== undefined && rollup.eligible_leaves !== undefined
+            ? `${escapeHtml(rollup.measured_leaves)}/${escapeHtml(rollup.eligible_leaves)} municípios`
+            : "";
+        return `
+          <div class="item-meta u-mt-xs">
+            <strong>${escapeHtml(rollup.territory_name || rollup.territory_id)}</strong>
+            ${leavesLabel ? ` · ${leavesLabel}` : ""} ·
+            Cobertura: <strong>${escapeHtml(covPct)}</strong>
+          </div>
+        `;
+      })()
+    : macro
+      ? `<div class="item-meta u-mt-xs">Clique em <strong>${escapeHtml(macro.name)}</strong> ou outra escala acima para carregar o consolidado regional.</div>`
+      : "";
+
   return `
     <div class="regional-scale-breadcrumb u-mt-xs" aria-label="Escala micro-ao-macro">
       ${crumbsHtml} ${provBadge}
+      ${rollupSummaryHtml}
     </div>
   `;
 }
@@ -640,10 +758,23 @@ export async function loadRegionalScaleOverview(regionId, { meshId = state.regio
     const rollup = regionId ? await fetchRegionRollup(regionId, { meshId }) : null;
     const drill = regionId ? await fetchRegionDrilldown(regionId, { meshId }) : null;
     state.activeRegionRollup = rollup;
-    state.regionalBreadcrumb = [
-      { id: "ter_br", level: "country", name: "Brasil" },
-      ...(rollup ? [{ id: rollup.territory_id, level: rollup.territory_level, name: rollup.territory_name }] : [])
-    ];
+    const selectedUf = String(state.selectedOverviewUf || state.activeMunicipality?.uf || "").toUpperCase();
+    const macro = getMacroregionForUf(selectedUf);
+    const trail = [{ id: "br", level: "country", name: "Brasil" }];
+    if (macro) {
+      trail.push({ id: macro.id, level: "macroregion", name: macro.name });
+    }
+    if (selectedUf) {
+      trail.push({ id: `br-${selectedUf.toLowerCase()}`, level: "state", name: selectedUf });
+    }
+    if (rollup && !trail.some((n) => n.id === rollup.territory_id)) {
+      trail.push({
+        id: rollup.territory_id,
+        level: rollup.territory_level,
+        name: rollup.territory_name
+      });
+    }
+    state.regionalBreadcrumb = trail;
     return { regions, rollup, drill };
   } catch {
     return null;
@@ -653,4 +784,9 @@ export async function loadRegionalScaleOverview(regionId, { meshId = state.regio
 export function bindMapBrEvents() {
   $("#btn-refresh-states-overview")?.addEventListener("click", loadStatesOverview);
   $("#btn-run-compare")?.addEventListener("click", handleCompareMunicipalities);
+  document.addEventListener("capiba:prefs-changed", () => {
+    if (state.selectedOverviewUf && $("#brazil-uf-detail")) {
+      renderSelectedUfDetail(state.selectedOverviewUf, latestUfByCode.get(state.selectedOverviewUf));
+    }
+  });
 }

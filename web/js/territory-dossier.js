@@ -33,6 +33,10 @@ import { loadCityWiki } from "./city-wiki.js";
 import { renderMethodologyBadgeHtml } from "./methodology.js";
 import { decodeLevel1PackedByte, wasmDiagnoseTrajectory } from "./wasm-verifier.js";
 import { renderCityHeroStage } from "./territory-map.js";
+import { isPlainGuideActive } from "./accessibility.js";
+
+const PLAIN_SMALL_CELL_SUMMARY =
+  "Relato protegido por sigilo local para evitar identificação de moradores — já encaminhado aos órgãos de proteção.";
 
 export async function loadTerritoryDossier(territoryId) {
   const card = $("#territory-dossier-card");
@@ -174,25 +178,32 @@ export async function loadTerritoryDossier(territoryId) {
           </ul>`
         : `<p class="empty-state">Nenhuma organização popular cadastrada neste território.</p>`;
 
+    const plainGuide = isPlainGuideActive();
     const signalsHtml =
       dossier.signals && dossier.signals.length > 0
         ? `<ul class="item-list">
             ${dossier.signals
               .map(
-                (sig) => `
+                (sig) => {
+                  const displaySummary =
+                    plainGuide && sig.small_cell_suppressed
+                      ? PLAIN_SMALL_CELL_SUMMARY
+                      : sig.summary;
+                  return `
               <li class="item-row item-row--interactive">
                 <button type="button" class="item-row-btn js-open-signal" data-signal-id="${escapeHtml(sig.id)}">
                   <div class="item-head">
                     <strong class="mono">${escapeHtml(sig.protocol_code)}</strong>
                     <span class="badge ${tierBadgeClass(sig.trust_tier)}">${escapeHtml(TIER_LABELS[sig.trust_tier] || sig.trust_tier)}</span>
                   </div>
-                  <div class="u-mt-xs">${escapeHtml(sig.summary)}</div>
+                  <div class="u-mt-xs">${escapeHtml(displaySummary)}</div>
                   <div class="item-meta">
                     ${escapeHtml(formatAlgedonicPriority(sig.algedonic_score))} · Estágio ${escapeHtml(sig.current_escalation_stage)} · Corroborações: ${escapeHtml(sig.citizen_corroborations)} cidadãos / ${escapeHtml(sig.org_corroborations)} OSCs
                   </div>
                 </button>
               </li>
-            `
+            `;
+                }
               )
               .join("")}
           </ul>`
@@ -275,7 +286,9 @@ export async function loadTerritoryDossier(territoryId) {
         );
       }
       if (repD1?.blind_spot_warning) {
-        pills.push(`<span class="badge badge-gold">Ponto Cego Epistêmico</span>`);
+        pills.push(
+          `<span class="badge badge-gold">${plainGuide ? "Área com risco de subnotificação" : "Ponto Cego Epistêmico"}</span>`
+        );
       }
       if (!pills.length) {
         if (!repOi || Number(repOi.audited_metrics_count || 0) === 0) {
@@ -289,33 +302,40 @@ export async function loadTerritoryDossier(territoryId) {
       return pills.join(" ");
     })();
 
-    const repMengLabel =
-      repBlind?.meng_abs_bias_ppm == null
+    const repMengLabel = plainGuide
+      ? repBlind?.meng_abs_bias_ppm == null
+        ? "Risco de subnotificação: sem relatos suficientes (0 sinais)"
+        : `Risco de subnotificação: -${escapeHtml(ppmToPctStr(repBlind.meng_abs_bias_ppm))}`
+      : repBlind?.meng_abs_bias_ppm == null
         ? "Viés Meng: não estimável (0 sinais)"
         : `Viés Meng: -${escapeHtml(ppmToPctStr(repBlind.meng_abs_bias_ppm))}`;
 
     const level1DossierHtml = repD1
       ? `
-        <section class="level1-cue-panel" aria-label="Nível 1 — Leitura Rápida do Território (<=10 bits/s)">
+        <section class="level1-cue-panel" aria-label="${plainGuide ? "Resumo rápido do território" : "Nível 1 — Leitura Rápida do Território (<=10 bits/s)"}">
           <div class="level1-cue-header">
-            <strong>Nível 1 · 1 Olhar (&le;10 bits/s)</strong>
+            <strong>${plainGuide ? "Resumo em 1 Olhar" : "Nível 1 · 1 Olhar (&le;10 bits/s)"}</strong>
             <span class="badge badge-muted">
               ${
                 decodedCue
-                  ? `8 bits/cue · ${escapeHtml(decodedCue.regime)} · Eixo ${escapeHtml(decodedCue.binding_axis)}`
-                  : "Decisão Síncrona"
+                  ? plainGuide
+                    ? `Leitura rápida · ${escapeHtml(decodedCue.regime)} · Gargalo ${escapeHtml(decodedCue.binding_axis)}`
+                    : `8 bits/cue · ${escapeHtml(decodedCue.regime)} · Eixo ${escapeHtml(decodedCue.binding_axis)}`
+                  : plainGuide
+                    ? "Leitura imediata"
+                    : "Decisão Síncrona"
               }
             </span>
           </div>
           <div class="level1-cue-grid">
             <div class="level1-cue-item">
-              <span class="level1-cue-label">Regime / Veredicto</span>
+              <span class="level1-cue-label">${plainGuide ? "Situação Atual" : "Regime / Veredicto"}</span>
               <strong class="level1-cue-value">
                 <span class="badge ${repData ? verdictBadgeClass(repData.verdict) : "badge-muted"}">${escapeHtml(repD1.regime_label || repData?.verdict_label || "Em apuração")}</span>
               </strong>
             </div>
             <div class="level1-cue-item">
-              <span class="level1-cue-label">Eixo Limitante</span>
+              <span class="level1-cue-label">${plainGuide ? "Pior Gargalo Real" : "Eixo Limitante"}</span>
               <strong class="level1-cue-value">${escapeHtml(repD1.binding_axis || repOi?.binding_axis || "Sem gargalo ativo")}</strong>
             </div>
             <div class="level1-cue-item">
@@ -323,7 +343,7 @@ export async function loadTerritoryDossier(territoryId) {
               <div class="level1-cue-value">${repAlertsHtml}</div>
             </div>
             <div class="level1-cue-item">
-              <span class="level1-cue-label">Cobertura Codd</span>
+              <span class="level1-cue-label">${plainGuide ? "Cobertura de Dados Oficiais" : "Cobertura Codd"}</span>
               <strong class="level1-cue-value">${escapeHtml(repD1.codd_coverage_label || "Não auditado")}</strong>
             </div>
           </div>
@@ -375,18 +395,30 @@ export async function loadTerritoryDossier(territoryId) {
           const anchorLabel = fmtIdebAnchorBasis(ind.ideb_anchor_basis);
           return `
         <div class="section-block">
-          <h3>Superfícies Não-Compensáveis (Dobra Leontief) &amp; Carga Estrutural</h3>
+          <h3>${
+            plainGuide
+              ? `Pior Gargalo Real &amp; Capacidade da Rede <button type="button" class="glossary-btn" data-glossary-term="piso-leontief" aria-label="Explicar Pior Gargalo Real (Dobra Leontief)">?</button>`
+              : "Superfícies Não-Compensáveis (Dobra Leontief) &amp; Carga Estrutural"
+          }</h3>
           <div class="chip-list" style="margin-top:0;margin-bottom:0.35rem;">
             <span class="badge ${outcomeBadgeClass(repOi)}">${escapeHtml(repOi.verdict_label)}</span>
-            <span class="badge badge-muted">Codd: ${escapeHtml(repOi.audited_metrics_count ?? 0)} auditada(s) · ${escapeHtml(repOi.not_audited_sources_count ?? 0)} pendente(s)</span>
-            ${repOi.critical_vital_alert ? `<span class="badge badge-danger">${formatMathHtml("Alerta Vital Crítico (S_vital)")}</span>` : ""}
+            <span class="badge badge-muted">${plainGuide ? "Dados oficiais:" : "Codd:"} ${escapeHtml(repOi.audited_metrics_count ?? 0)} auditada(s) · ${escapeHtml(repOi.not_audited_sources_count ?? 0)} pendente(s)</span>
+            ${repOi.critical_vital_alert ? `<span class="badge badge-danger">${plainGuide ? "Alerta Crítico de Vida e Saúde" : formatMathHtml("Alerta Vital Crítico (S_vital)")}</span>` : ""}
             ${repOi.opacity_alert ? `<span class="badge badge-danger">Alerta de Opacidade (-${escapeHtml(repOi.opacity_penalty_pct)} p.p.)</span>` : ""}
-            ${repOi.binding_axis_inconclusive ? `<span class="badge badge-gold">Eixo limitante inconclusivo (${escapeHtml(overlapped.join(", ") || "sobreposição")})</span>` : ""}
+            ${repOi.binding_axis_inconclusive ? `<span class="badge badge-gold">${plainGuide ? "Gargalo principal em empate" : "Eixo limitante inconclusivo"} (${escapeHtml(overlapped.join(", ") || "sobreposição")})</span>` : ""}
             ${breached.length ? `<span class="badge badge-danger">Pisos violados: ${escapeHtml(breached.join(", "))}</span>` : ""}
             ${anchorLabel ? `<span class="badge badge-muted">Âncora IDEB: ${escapeHtml(anchorLabel)}</span>` : ""}
             ${ind.loa_budget_basis === "dca_committed" ? `<span class="badge badge-gold">Pago / Empenhado (base DCA — LOA indisponível)</span>` : ""}
             ${truncated.length ? `<span class="badge badge-danger">Fonte(s) truncada(s): ${escapeHtml(truncated.join(", "))}</span>` : ""}
-            ${repLoad ? `<span class="badge ${loadBadgeClass(repLoad.level)}">${escapeHtml(repLoad.label)} · ${formatMathHtml(`v_struct ${ppmToPctStr(repLoad.v_struct_ppm)} × v_op ${ppmToPctStr(repLoad.v_op_ppm)}`)}</span>` : ""}
+            ${
+              repLoad
+                ? `<span class="badge ${loadBadgeClass(repLoad.level)}">${escapeHtml(repLoad.label)} · ${
+                    plainGuide
+                      ? `Falta de estrutura ${escapeHtml(ppmToPctStr(repLoad.v_struct_ppm))} × falha de atendimento ${escapeHtml(ppmToPctStr(repLoad.v_op_ppm))}`
+                      : formatMathHtml(`v_struct ${ppmToPctStr(repLoad.v_struct_ppm)} × v_op ${ppmToPctStr(repLoad.v_op_ppm)}`)
+                  }</span>`
+                : ""
+            }
           </div>
           <div class="item-meta u-text-muted" style="margin-bottom:0.5rem;">
             Taxa descritiva (não comparativa): <strong>${repOi.final_score_pct !== null && repOi.final_score_pct !== undefined ? `${escapeHtml(repOi.final_score_pct)}%` : "Não auditado"}</strong>
@@ -395,9 +427,9 @@ export async function loadTerritoryDossier(territoryId) {
             ${` · Equipamentos CNES/Escolas: ${escapeHtml(formatNumber(ind.cnes_facilities_n ?? 0))}/${escapeHtml(formatNumber(ind.school_facilities_n ?? 0))}`}
           </div>
           <div class="axis-list">
-            ${renderAxisBar("Eixo Vital (S_vital · Mortalidade, Saneamento & CNES)", repOi.s_vital_pct, repOi.binding_axis === "vital", "Não auditado")}
-            ${renderAxisBar("Eixo Epistêmico (S_epi · IDEB, Alfabetização & Escolas)", repOi.s_epi_pct, repOi.binding_axis === "epistemic", "Não auditado")}
-            ${renderAxisBar("Eixo Governança (S_gov · LOA, PNCP & Cultura pós-opacidade)", repOi.s_gov_pct, repOi.binding_axis === "governance", "Não auditado")}
+            ${renderAxisBar(plainGuide ? "Vida e Saúde (Mortalidade, Saneamento & Postos)" : "Eixo Vital (S_vital · Mortalidade, Saneamento & CNES)", repOi.s_vital_pct, repOi.binding_axis === "vital", "Não auditado")}
+            ${renderAxisBar(plainGuide ? "Educação e Memória (IDEB, Alfabetização & Escolas)" : "Eixo Epistêmico (S_epi · IDEB, Alfabetização & Escolas)", repOi.s_epi_pct, repOi.binding_axis === "epistemic", "Não auditado")}
+            ${renderAxisBar(plainGuide ? "Governo e Contas (Orçamento, Contratos & Cultura)" : "Eixo Governança (S_gov · LOA, PNCP & Cultura pós-opacidade)", repOi.s_gov_pct, repOi.binding_axis === "governance", "Não auditado")}
             ${
               ind.official_provenance_coverage_pct != null
                 ? `<div class="item-meta" style="margin-top:0.25rem;">Proveniência Oficial (eixo epistêmico de cobertura — não altera nota escolar): <strong>${escapeHtml(formatNumber(ind.official_provenance_coverage_pct))}%</strong></div>`

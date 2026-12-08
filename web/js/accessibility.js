@@ -256,17 +256,45 @@ export function toggleA11yDock() {
   return opening;
 }
 
-function collectReadableText() {
-  const selected = window.getSelection?.()?.toString().trim();
-  if (selected) {
+const DECORATIVE_BUTTON_TEXT_RE = /^[?×✕✖•·…‹›«»+\-−–—\s]*$/;
+
+export function isPlainGuideActive() {
+  if (typeof document === "undefined") return true;
+  return document.documentElement?.dataset?.plainGuide === "on";
+}
+
+export function collectReadableText(rootOverride = null) {
+  const selected = typeof window !== "undefined" ? window.getSelection?.()?.toString().trim() : "";
+  if (!rootOverride && selected) {
     return selected.replace(/\s+/g, " ").slice(0, MAX_TTS_CHARS);
   }
-  const activePanel = document.querySelector(".tab-panel:not([hidden])") || $("#main-content");
+  const activePanel =
+    rootOverride || document.querySelector(".tab-panel:not([hidden])") || $("#main-content");
   if (!activePanel) return "";
   const clone = activePanel.cloneNode(true);
   clone
-    .querySelectorAll("[hidden], [aria-hidden='true'], svg, script, style, select, option, button, input, textarea")
+    .querySelectorAll(
+      "[hidden], [aria-hidden='true'], svg, script, style, select, option, input, textarea, .glossary-btn, [data-tts-ignore='true']"
+    )
     .forEach((el) => el.remove());
+
+  clone.querySelectorAll("button").forEach((btn) => {
+    const visibleText = (btn.textContent || "").replace(/\s+/g, " ").trim();
+    const ariaLabel = (btn.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+    const isDecorativeOnly = !visibleText || DECORATIVE_BUTTON_TEXT_RE.test(visibleText);
+    if (isDecorativeOnly) {
+      if (ariaLabel && !DECORATIVE_BUTTON_TEXT_RE.test(ariaLabel) && !/^explicar\b/i.test(ariaLabel)) {
+        btn.textContent = `${ariaLabel}. `;
+      } else {
+        btn.remove();
+      }
+      return;
+    }
+    if (!/[.!?:;]$/.test(visibleText)) {
+      btn.append(". ");
+    }
+  });
+
   clone
     .querySelectorAll("h1, h2, h3, h4, h5, h6, p, li, dt, dd, tr, article, section")
     .forEach((el) => {
