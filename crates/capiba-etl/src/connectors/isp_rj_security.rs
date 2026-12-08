@@ -329,7 +329,7 @@ pub async fn sync_isp_rj_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use std::io::Cursor;
 

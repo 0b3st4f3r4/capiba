@@ -22,13 +22,20 @@ use capiba_api::scheduler::{
     checkpoint_wal_on_shutdown_db, read_merkle_anchors, run_distributed_frost_ceremony_once_db,
     run_merkle_anchor_once_db, run_merkle_anchor_once_store,
 };
-use capiba_api::sync::{emit_outbox_event_db, run_s2_sync_cycle_with_store};
+use capiba_api::sync::emit_outbox_event_db;
+#[cfg(feature = "sqlite")]
+use capiba_api::sync::run_s2_sync_cycle_with_store;
 use capiba_api::{AppState, create_router};
-use capiba_federation::{GuardianNodeInfo, LockFreeMetrics};
+use capiba_federation::GuardianNodeInfo;
+#[cfg(feature = "sqlite")]
+use capiba_federation::LockFreeMetrics;
+#[cfg(feature = "sqlite")]
 use capiba_stoch::crdt::StoreCarryQueue;
 use capiba_store::env_file::EnvSource;
+#[cfg(feature = "sqlite")]
 use capiba_store::federation_sync_repo::{FederationOutboxEvent, FederationPeerRow};
 use capiba_store::pqc::HybridKeypair;
+#[cfg(feature = "sqlite")]
 use capiba_store::sql_db::SqlParam;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -292,89 +299,6 @@ async fn postgres_state_graph_scheduler_and_s2_sync_e2e() {
         h.abort();
     }
 
-    // 4. Sync S2: emit_outbox_event_db on Postgres + run_s2_sync_cycle_with_store pulling from live HTTP peer to Postgres
-    let peer_dir = tmp.join("peer_sqlite_a");
-    std::fs::create_dir_all(&peer_dir).expect("mkdir peer");
-    let peer_db_path = peer_dir.join("peer_a.db");
-    let peer_seed = "peer-sqlite-a-seed-v1";
-    let peer_env = make_env(&[
-        ("CAPIBA_NODE_ROLE", String::from("regional_s1")),
-        ("CAPIBA_NODE_ID", String::from("node-sqlite-peer-a")),
-        ("CAPIBA_DB_PATH", peer_db_path.display().to_string()),
-        ("CAPIBA_STATIC_DATA_DIR", peer_dir.join("static").display().to_string()),
-        ("CAPIBA_WEB_DIR", web_dir_path().display().to_string()),
-        ("CAPIBA_SALT", String::from("peer-salt")),
-        ("CAPIBA_SIGNING_SEED", String::from(peer_seed)),
-    ]);
-    let peer_state = AppState::from_env_source(&peer_env).expect("peer state");
-    {
-        let conn = capiba_store::db::open_connection(&peer_db_path).expect("open peer db");
-        conn.execute_batch(
-            "INSERT INTO territories (id, parent_id, level, name, created_at)
-             VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2026-01-01T00:00:00Z')
-             ON CONFLICT(id) DO NOTHING;
-             INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, active, created_at)
-             VALUES ('sec-educ-recife', 'Secretaria de Educação do Recife', 'executive', 'secretariat_or_ministry', 'municipal', 1, 15, 1, '2026-01-01T00:00:00Z')
-             ON CONFLICT(id) DO NOTHING;
-             INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
-             VALUES ('sec-educ-recife', 'br-pe-recife', 'primary')
-             ON CONFLICT(authority_unit_id, territory_id) DO NOTHING;
-             INSERT INTO competence_routing_rules (id, policy_domain_code, demand_nature, federative_sphere, target_unit_kind, target_scope_level, authority_unit_id, raci_role, activation_stage, include_top_k_legislators, notes)
-             VALUES ('r-pg-edu', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'secretariat_or_ministry', 'municipal', 'sec-educ-recife', 'primary_executor', 1, 0, 'Peer')
-             ON CONFLICT(id) DO NOTHING;",
-        )
-        .expect("seed peer");
-    }
-    let peer_outbox_ctx = peer_state.outbox_ctx();
-    let submitted = peer_state
-        .oltp
-        .submit_signal(
-            &capiba_store::algedonia_repo::SubmitSignalInput {
-                territory_id: String::from("br-pe-recife"),
-                facility_id: None,
-                policy_domain_code: Some(String::from("educacao")),
-                demand_nature: String::from("service_or_infrastructure_gap"),
-                federative_sphere: Some(String::from("municipal")),
-                severity: 4,
-                summary: String::from("Escola estadual sem merenda e sem água há 3 dias"),
-                reporter_pseudonym_hash: String::from("rep-s2-pg-1"),
-                location_verification_status: String::from("not_provided"),
-                external_protocol_channel: None,
-                external_protocol_code: None,
-                ..Default::default()
-            },
-            Some(&peer_outbox_ctx),
-        )
-        .await
-        .expect("peer submit signal");
-
-    let peer_ed_pk_hex = hex::encode(
-        ed25519_dalek::SigningKey::from_bytes(&peer_state.ed_signing_seed_bytes)
-            .verifying_key()
-            .to_bytes(),
-    );
-    let peer_app = create_router(peer_state);
-    let peer_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind peer");
-    let peer_addr = peer_listener.local_addr().expect("peer addr");
-    let peer_url = format!("http://{peer_addr}");
-    let peer_srv = tokio::spawn(async move {
-        let _ = axum::serve(peer_listener, peer_app).await;
-    });
-
-    state
-        .oltp
-        .upsert_federation_peer(&FederationPeerRow {
-            node_id: String::from("node-sqlite-peer-a"),
-            base_url: peer_url,
-            role: String::from("regional_s1"),
-            ed25519_pubkey_hex: peer_ed_pk_hex,
-            mtls_fingerprint: None,
-            status: String::from("active"),
-            last_seen_at: String::from("2026-01-01T00:00:00Z"),
-        })
-        .await
-        .expect("register peer in pg");
-
     let outbox_ev = emit_outbox_event_db(
         &db,
         &state.node_id,
@@ -388,43 +312,129 @@ async fn postgres_state_graph_scheduler_and_s2_sync_e2e() {
     .expect("emit_outbox_event_db pg");
     assert_eq!(outbox_ev.entity_id, "cap-pg-test-1");
 
-    let sync_metrics = Arc::new(LockFreeMetrics::new());
-    let mut dtn_queue: StoreCarryQueue<FederationOutboxEvent> =
-        StoreCarryQueue::new(64, 48).expect("queue");
-    let sync_stats = run_s2_sync_cycle_with_store(
-        &db,
-        Some(state.oltp.as_ref()),
-        &state.node_id,
-        state.ed_signing_seed_bytes,
-        &MtlsConfig::default(),
-        &sync_metrics,
-        &mut dtn_queue,
-    )
-    .await
-    .expect("s2 sync into pg");
-    assert!(sync_stats.pulled_events >= 1);
+    // 4. Sync S2: pull from live SQLite HTTP peer into Postgres (only when `sqlite` feature is enabled)
+    #[cfg(feature = "sqlite")]
+    {
+        let peer_dir = tmp.join("peer_sqlite_a");
+        std::fs::create_dir_all(&peer_dir).expect("mkdir peer");
+        let peer_db_path = peer_dir.join("peer_a.db");
+        let peer_seed = "peer-sqlite-a-seed-v1";
+        let peer_env = make_env(&[
+            ("CAPIBA_NODE_ROLE", String::from("regional_s1")),
+            ("CAPIBA_NODE_ID", String::from("node-sqlite-peer-a")),
+            ("CAPIBA_DB_PATH", peer_db_path.display().to_string()),
+            ("CAPIBA_STATIC_DATA_DIR", peer_dir.join("static").display().to_string()),
+            ("CAPIBA_WEB_DIR", web_dir_path().display().to_string()),
+            ("CAPIBA_SALT", String::from("peer-salt")),
+            ("CAPIBA_SIGNING_SEED", String::from(peer_seed)),
+        ]);
+        let peer_state = AppState::from_env_source(&peer_env).expect("peer state");
+        {
+            let conn = capiba_store::db::open_connection(&peer_db_path).expect("open peer db");
+            conn.execute_batch(
+                "INSERT INTO territories (id, parent_id, level, name, created_at)
+                 VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2026-01-01T00:00:00Z')
+                 ON CONFLICT(id) DO NOTHING;
+                 INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, active, created_at)
+                 VALUES ('sec-educ-recife', 'Secretaria de Educação do Recife', 'executive', 'secretariat_or_ministry', 'municipal', 1, 15, 1, '2026-01-01T00:00:00Z')
+                 ON CONFLICT(id) DO NOTHING;
+                 INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+                 VALUES ('sec-educ-recife', 'br-pe-recife', 'primary')
+                 ON CONFLICT(authority_unit_id, territory_id) DO NOTHING;
+                 INSERT INTO competence_routing_rules (id, policy_domain_code, demand_nature, federative_sphere, target_unit_kind, target_scope_level, authority_unit_id, raci_role, activation_stage, include_top_k_legislators, notes)
+                 VALUES ('r-pg-edu', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'secretariat_or_ministry', 'municipal', 'sec-educ-recife', 'primary_executor', 1, 0, 'Peer')
+                 ON CONFLICT(id) DO NOTHING;",
+            )
+            .expect("seed peer");
+        }
+        let peer_outbox_ctx = peer_state.outbox_ctx();
+        let submitted = peer_state
+            .oltp
+            .submit_signal(
+                &capiba_store::algedonia_repo::SubmitSignalInput {
+                    territory_id: String::from("br-pe-recife"),
+                    facility_id: None,
+                    policy_domain_code: Some(String::from("educacao")),
+                    demand_nature: String::from("service_or_infrastructure_gap"),
+                    federative_sphere: Some(String::from("municipal")),
+                    severity: 4,
+                    summary: String::from("Escola estadual sem merenda e sem água há 3 dias"),
+                    reporter_pseudonym_hash: String::from("rep-s2-pg-1"),
+                    location_verification_status: String::from("not_provided"),
+                    external_protocol_channel: None,
+                    external_protocol_code: None,
+                    ..Default::default()
+                },
+                Some(&peer_outbox_ctx),
+            )
+            .await
+            .expect("peer submit signal");
 
-    let synced_row = db
-        .query_opt_async(
-            "SELECT id, summary FROM algedonic_signals WHERE id = ?1",
-            &[SqlParam::from(submitted.signal_id.as_str())],
+        let peer_ed_pk_hex = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&peer_state.ed_signing_seed_bytes)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let peer_app = create_router(peer_state);
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind peer");
+        let peer_addr = peer_listener.local_addr().expect("peer addr");
+        let peer_url = format!("http://{peer_addr}");
+        let peer_srv = tokio::spawn(async move {
+            let _ = axum::serve(peer_listener, peer_app).await;
+        });
+
+        state
+            .oltp
+            .upsert_federation_peer(&FederationPeerRow {
+                node_id: String::from("node-sqlite-peer-a"),
+                base_url: peer_url,
+                role: String::from("regional_s1"),
+                ed25519_pubkey_hex: peer_ed_pk_hex,
+                mtls_fingerprint: None,
+                status: String::from("active"),
+                last_seen_at: String::from("2026-01-01T00:00:00Z"),
+            })
+            .await
+            .expect("register peer in pg");
+
+        let sync_metrics = Arc::new(LockFreeMetrics::new());
+        let mut dtn_queue: StoreCarryQueue<FederationOutboxEvent> =
+            StoreCarryQueue::new(64, 48).expect("queue");
+        let sync_stats = run_s2_sync_cycle_with_store(
+            &db,
+            Some(state.oltp.as_ref()),
+            &state.node_id,
+            state.ed_signing_seed_bytes,
+            &MtlsConfig::default(),
+            &sync_metrics,
+            &mut dtn_queue,
         )
         .await
-        .expect("query synced signal in pg")
-        .expect("synced signal present in pg");
-    assert!(synced_row.get_string(1).expect("summary").contains("merenda"));
+        .expect("s2 sync into pg");
+        assert!(sync_stats.pulled_events >= 1);
 
-    let cursor_row = db
-        .query_opt_async(
-            "SELECT last_applied_seq FROM federation_peer_cursors WHERE peer_node_id = ?1",
-            &[SqlParam::from("node-sqlite-peer-a")],
-        )
-        .await
-        .expect("query cursor in pg")
-        .expect("cursor present in pg");
-    assert!(cursor_row.get_i64(0).expect("seq") >= 1);
+        let synced_row = db
+            .query_opt_async(
+                "SELECT id, summary FROM algedonic_signals WHERE id = ?1",
+                &[SqlParam::from(submitted.signal_id.as_str())],
+            )
+            .await
+            .expect("query synced signal in pg")
+            .expect("synced signal present in pg");
+        assert!(synced_row.get_string(1).expect("summary").contains("merenda"));
 
-    peer_srv.abort();
+        let cursor_row = db
+            .query_opt_async(
+                "SELECT last_applied_seq FROM federation_peer_cursors WHERE peer_node_id = ?1",
+                &[SqlParam::from("node-sqlite-peer-a")],
+            )
+            .await
+            .expect("query cursor in pg")
+            .expect("cursor present in pg");
+        assert!(cursor_row.get_i64(0).expect("seq") >= 1);
+
+        peer_srv.abort();
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

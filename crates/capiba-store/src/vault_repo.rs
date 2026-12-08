@@ -3,22 +3,28 @@
 //! hybrid PQC receipt Ed25519+ML-DSA-65 + `audit_ledger` anchor), with ZERO PII and ZERO file contents.
 
 use capiba_core::sha256::sha256_hex;
+#[cfg(feature = "sqlite")]
 use chrono::{Duration, Utc};
 use rand::RngCore;
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "sqlite")]
 use serde_json::{Value, json};
+#[cfg(feature = "sqlite")]
 use uuid::Uuid;
 
 use crate::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use crate::ledger_repo::{
     LedgerCheckpointOut, append_event, canonical_json, list_pqc_key_epochs, utc_now_iso,
     verify_checkpoint_hybrid_sig_with_epochs,
 };
 use crate::pqc::{
-    HybridKeypair, HybridPublicKeyInfo, HybridSignatureEnvelope, consume_capability,
-    verify_ed25519_strict_hex, verify_with_key_epochs,
+    HybridPublicKeyInfo, HybridSignatureEnvelope, verify_ed25519_strict_hex,
 };
+#[cfg(feature = "sqlite")]
+use crate::pqc::{HybridKeypair, consume_capability, verify_with_key_epochs};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SealVaultInput {
@@ -173,6 +179,7 @@ pub(crate) fn vault_receipt_signing_message(seal_id: &str, receipt_sha256: &str)
 
 /// Cryptographically seals an evidence SHA-256 hash in the Anti-Retaliation Temporal Vault,
 /// consuming the anti-replay `nonce`, recording in `audit_ledger`, and issuing a bitemporal PQC receipt.
+#[cfg(feature = "sqlite")]
 pub fn seal_temporal_vault_evidence(
     conn: &mut Connection,
     kp: &HybridKeypair,
@@ -355,6 +362,7 @@ pub fn seal_temporal_vault_evidence(
     })
 }
 
+#[cfg(feature = "sqlite")]
 struct StoredVaultSealRow {
     id: String,
     evidence_sha256: String,
@@ -371,6 +379,7 @@ struct StoredVaultSealRow {
 /// Verifies the integrity of a Temporal Vault seal:
 /// recomputes the receipt SHA-256 hash, verifies the hybrid PQC signature (`ed25519+ml-dsa-65`),
 /// checks consistency against persisted columns, and confirms presence in `audit_ledger`.
+#[cfg(feature = "sqlite")]
 pub fn verify_temporal_vault_seal(
     conn: &Connection,
     kp: &HybridKeypair,
@@ -542,7 +551,7 @@ pub fn verify_temporal_vault_seal(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use crate::ledger_repo::create_signed_checkpoint;

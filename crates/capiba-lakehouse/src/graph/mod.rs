@@ -22,6 +22,7 @@ use capiba_core::cpf::normalize_pt_ascii;
 use capiba_core::sha256::sha256;
 use capiba_store::sql_db::CivicSqlDb;
 use chrono::{NaiveDate, Utc};
+#[cfg(feature = "sqlite")]
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -375,6 +376,7 @@ pub trait CivicGraphPort: Send + Sync {
         edges: &[FiscalGraphEdgeInput],
     ) -> LakehouseResult<GraphBuildStats>;
     fn rebuild_from_sql(&self, db: &CivicSqlDb) -> LakehouseResult<GraphBuildStats>;
+    #[cfg(feature = "sqlite")]
     fn rebuild_from_sqlite(&self, conn: &Connection) -> LakehouseResult<GraphBuildStats>;
     fn analyze_entity_neighborhood(
         &self,
@@ -845,6 +847,7 @@ impl CivicGraphPort for CsrCivicGraph {
         self.rebuild_with_query(|sql| db.query_rows(sql, &[]).map_err(LakehouseError::from))
     }
 
+    #[cfg(feature = "sqlite")]
     fn rebuild_from_sqlite(&self, conn: &Connection) -> LakehouseResult<GraphBuildStats> {
         self.rebuild_with_query(|sql| {
             CivicSqlDb::query_rows_on_sqlite(conn, sql, &[]).map_err(LakehouseError::from)

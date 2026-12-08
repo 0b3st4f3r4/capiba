@@ -223,34 +223,25 @@ pub async fn sync_tcm_ba_db(
         let mut hash_input = Vec::new();
         let ref_url = format!("{TCM_BA_API_BASE}/api/licitacao?entidades={ent_id}&ano={year}&mes=01");
 
-        for chunk in [1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].chunks(4) {
-            let mut futs = Vec::with_capacity(chunk.len());
-            for &m in chunk {
-                let u = format!(
-                    "{TCM_BA_API_BASE}/api/licitacao?entidades={ent_id}&ano={year}&mes={m:02}"
-                );
-                let c = client.clone();
-                futs.push(async move { get_bytes_with_retry(&c, &u, &[], 1).await });
-            }
-            if futs.len() == 4 {
-                let f3 = futs.pop().unwrap();
-                let f2 = futs.pop().unwrap();
-                let f1 = futs.pop().unwrap();
-                let f0 = futs.pop().unwrap();
-                let (r0, r1, r2, r3) = tokio::join!(f0, f1, f2, f3);
-                for res in [r0, r1, r2, r3] {
-                    if let Ok((st, bytes)) = res
-                        && (200..300).contains(&st)
-                        && let Some((c, v)) = parse_tcm_ba_licitacoes(&bytes)
-                    {
-                        any_http_ok = true;
-                        lic_cnt += c;
-                        lic_brl += v;
-                        hash_input.extend_from_slice(&bytes[..bytes.len().min(128)]);
-                    } else {
-                        failed_slices += 1;
-                    }
-                }
+        let month_futs = (1_u8..=12).map(|m| {
+            let u = format!(
+                "{TCM_BA_API_BASE}/api/licitacao?entidades={ent_id}&ano={year}&mes={m:02}"
+            );
+            let c = client.clone();
+            async move { get_bytes_with_retry(&c, &u, &[], 1).await }
+        });
+        let res_list = crate::common::run_bounded_join_set(month_futs, 4, "TCM-BA").await?;
+        for res in res_list {
+            if let Ok((st, bytes)) = res
+                && (200..300).contains(&st)
+                && let Some((c, v)) = parse_tcm_ba_licitacoes(&bytes)
+            {
+                any_http_ok = true;
+                lic_cnt += c;
+                lic_brl += v;
+                hash_input.extend_from_slice(&bytes[..bytes.len().min(128)]);
+            } else {
+                failed_slices += 1;
             }
         }
 

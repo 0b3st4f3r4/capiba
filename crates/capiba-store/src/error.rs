@@ -36,6 +36,7 @@ pub enum StoreError {
     #[error("{0}")]
     Conflict(String),
 
+    #[cfg(feature = "sqlite")]
     #[error("erro interno de banco de dados: {0}")]
     Db(#[from] rusqlite::Error),
 

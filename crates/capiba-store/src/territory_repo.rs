@@ -5,18 +5,28 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use capiba_core::civic_stoch::{ExilePhase, RehabLattice, RehabPolicy};
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_core::sha256::sha256;
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(feature = "sqlite")]
+use serde_json::json;
 
-use crate::algedonia_repo::{SignalSummaryOut, list_signals_page_filtered};
+use crate::algedonia_repo::SignalSummaryOut;
+#[cfg(feature = "sqlite")]
+use crate::algedonia_repo::list_signals_page_filtered;
 use crate::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use crate::ledger_repo::{append_event, utc_now_iso};
+#[cfg(feature = "sqlite")]
 use crate::routing_repo::{
     TERRITORY_ANCESTRY_SQL, TERRITORY_SUBTREE_SQL, get_territory_ancestry,
 };
-use crate::sql_db::{SqlExec, SqlParam, SqliteConnRef};
+use crate::sql_db::{SqlExec, SqlParam};
+#[cfg(feature = "sqlite")]
+use crate::sql_db::SqliteConnRef;
 
+#[cfg(feature = "sqlite")]
 fn parse_json_obj(raw: Option<String>) -> Value {
     raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
@@ -131,6 +141,7 @@ pub struct TerritoryDossierOut {
     pub data_resolution_note: Option<String>,
 }
 
+#[cfg(feature = "sqlite")]
 fn row_to_territory(r: &Row<'_>) -> rusqlite::Result<TerritoryOut> {
     Ok(TerritoryOut {
         id: r.get("id")?,
@@ -145,6 +156,7 @@ fn row_to_territory(r: &Row<'_>) -> rusqlite::Result<TerritoryOut> {
     })
 }
 
+#[cfg(feature = "sqlite")]
 fn row_to_facility(r: &Row<'_>) -> rusqlite::Result<PublicFacilityOut> {
     Ok(PublicFacilityOut {
         id: r.get("id")?,
@@ -162,6 +174,7 @@ fn row_to_facility(r: &Row<'_>) -> rusqlite::Result<PublicFacilityOut> {
     })
 }
 
+#[cfg(feature = "sqlite")]
 fn row_to_authority(r: &Row<'_>) -> rusqlite::Result<AuthorityUnitOut> {
     Ok(AuthorityUnitOut {
         id: r.get("id")?,
@@ -178,6 +191,7 @@ fn row_to_authority(r: &Row<'_>) -> rusqlite::Result<AuthorityUnitOut> {
     })
 }
 
+#[cfg(feature = "sqlite")]
 fn row_to_org(r: &Row<'_>) -> rusqlite::Result<CommunityOrgOut> {
     Ok(CommunityOrgOut {
         id: r.get("id")?,
@@ -191,6 +205,7 @@ fn row_to_org(r: &Row<'_>) -> rusqlite::Result<CommunityOrgOut> {
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_domains(conn: &Connection) -> StoreResult<Vec<PolicyDomainOut>> {
     let mut stmt = conn.prepare(
         "SELECT code, popular_label, loa_function_code, loa_subfunction_codes,
@@ -213,6 +228,7 @@ pub fn list_domains(conn: &Connection) -> StoreResult<Vec<PolicyDomainOut>> {
     Ok(rows)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_territories(
     conn: &Connection,
     level: Option<&str>,
@@ -241,6 +257,7 @@ pub fn list_territories(
     Ok(rows)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_territory_dossier(
     conn: &Connection,
     territory_id: &str,
@@ -248,6 +265,7 @@ pub fn get_territory_dossier(
     get_territory_dossier_with_anomalies(conn, territory_id, false)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_territory_dossier_with_anomalies(
     conn: &Connection,
     territory_id: &str,
@@ -404,6 +422,7 @@ pub fn get_territory_dossier_with_anomalies(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_facilities(
     conn: &Connection,
     territory_id: Option<&str>,
@@ -439,6 +458,7 @@ pub fn list_facilities(
     Ok(rows)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_authorities(
     conn: &Connection,
     branch: Option<&str>,
@@ -485,6 +505,7 @@ pub fn list_authorities(
     Ok(rows)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_community_orgs(
     conn: &Connection,
     territory_id: Option<&str>,
@@ -545,6 +566,7 @@ pub struct CatalogMunicipalityOut {
     pub active_territory_id: Option<String>,
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<MunicipalitySummaryOut>> {
     use std::collections::HashMap;
 
@@ -753,6 +775,7 @@ pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<Municipa
     Ok(out)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_territories_in_subtree(
     conn: &Connection,
     root_territory_id: &str,
@@ -779,6 +802,7 @@ pub fn count_municipalities_catalog_db(db: &impl SqlExec) -> StoreResult<i64> {
     row.get_i64(0)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn count_municipalities_catalog(conn: &Connection) -> StoreResult<i64> {
     count_municipalities_catalog_db(&SqliteConnRef(conn))
 }
@@ -827,6 +851,7 @@ pub fn upsert_catalog_entry_db(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 pub fn upsert_catalog_entry(
     conn: &Connection,
     ibge_code: &str,
@@ -851,6 +876,7 @@ pub fn upsert_catalog_entry(
     )
 }
 
+#[cfg(feature = "sqlite")]
 pub fn search_municipalities_catalog(
     conn: &Connection,
     query: Option<&str>,
@@ -1120,6 +1146,7 @@ pub fn upsert_data_provenance_with_meta_db(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 pub fn upsert_data_provenance(
     conn: &Connection,
     territory_id: &str,
@@ -1150,6 +1177,7 @@ pub fn upsert_data_provenance(
     )
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_territory_provenance(
     conn: &Connection,
     territory_id: &str,
@@ -1271,6 +1299,7 @@ pub fn is_synthetic_community_org(org_id: &str) -> bool {
     org_id.ends_with("-forum-cidadao") || org_id == "org-rpa4-pendente-demo"
 }
 
+#[cfg(feature = "sqlite")]
 pub fn ensure_verified_active_osc(conn: &Connection, org_id: &str) -> StoreResult<()> {
     if is_synthetic_community_org(org_id) {
         return Err(StoreError::BadRequest(String::from(
@@ -1412,6 +1441,7 @@ pub(crate) fn replay_rehab_logs(
     Ok((lattice, pharma_entered_at))
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn load_and_replay_rehab_lattice(
     conn: &Connection,
     org_id: &str,
@@ -1450,6 +1480,7 @@ pub(crate) fn load_and_replay_rehab_lattice(
     Ok((replayed, logs, vigil_ticks_i64.max(0) as u64, updated_at))
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn persist_rehab_lattice(
     conn: &Connection,
     org_id: &str,
@@ -1525,6 +1556,7 @@ pub(crate) fn to_osc_rehab_out(
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_osc_rehab_state(conn: &Connection, org_id: &str) -> StoreResult<OscRehabStateOut> {
     let policy = default_osc_rehab_policy();
     let (lattice, logs, vigil_ticks, updated_at) =
@@ -1539,6 +1571,7 @@ pub fn get_osc_rehab_state(conn: &Connection, org_id: &str) -> StoreResult<OscRe
     ))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn endorse_real_osc(
     conn: &mut Connection,
     org_id: &str,
@@ -1576,6 +1609,7 @@ pub fn endorse_real_osc(
     Ok(to_osc_rehab_out(org_id, &lattice, vigil_ticks, now_str, None))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn vote_osc_quarantine(
     conn: &mut Connection,
     org_id: &str,
@@ -1586,6 +1620,7 @@ pub fn vote_osc_quarantine(
     vote_osc_quarantine_with_nullifier(conn, org_id, voter_org_id, fraud_digest_hex, policy, None)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn vote_osc_quarantine_with_nullifier(
     conn: &mut Connection,
     org_id: &str,
@@ -1667,6 +1702,7 @@ pub fn vote_osc_quarantine_with_nullifier(
     ))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn vote_osc_rehab_advance(
     conn: &mut Connection,
     org_id: &str,
@@ -1677,6 +1713,7 @@ pub fn vote_osc_rehab_advance(
     vote_osc_rehab_advance_with_nullifier(conn, org_id, voter_org_id, vigil_ticks, policy, None)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn vote_osc_rehab_advance_with_nullifier(
     conn: &mut Connection,
     org_id: &str,
@@ -1779,6 +1816,7 @@ pub struct TopMandateOut {
 /// Lists Top-K most-voted mandates in a territory (climbing ancestry
 /// up to municipality level if needed, ordered by `nominal_votes DESC`).
 /// Returns `Vec::new()` when TSE voting data has not been ingested yet.
+#[cfg(feature = "sqlite")]
 pub fn list_top_territory_mandates(
     conn: &Connection,
     territory_id: &str,
@@ -1788,6 +1826,7 @@ pub fn list_top_territory_mandates(
 }
 
 /// Lists Top-K most-voted mandates, optionally filtering by `m.status` (`active|ended|all`, `DEC-023`).
+#[cfg(feature = "sqlite")]
 pub fn list_top_territory_mandates_with_status(
     conn: &Connection,
     territory_id: &str,
@@ -2152,6 +2191,7 @@ pub(crate) fn finalize_sub_municipal_dossier_indicators(
     }
 }
 
+#[cfg(feature = "sqlite")]
 fn load_inherited_municipality_indicators(
     conn: &Connection,
     territory_id: &str,
@@ -2201,6 +2241,7 @@ fn load_inherited_municipality_indicators(
     Ok(rows)
 }
 
+#[cfg(feature = "sqlite")]
 fn append_aggregated_descendant_indicators(
     conn: &Connection,
     territory_id: &str,
@@ -2376,6 +2417,7 @@ pub(crate) fn assemble_contracted_subjects_out(
 /// Lists all public contracts (via `public_contracts.territory_id` or `contract_target_territories`)
 /// and regulated concessions (`municipality_concessions`) covering `territory_id` or its ancestry,
 /// organized into the 4 Phase 2 accountability buckets with locked domain & sphere metadata.
+#[cfg(feature = "sqlite")]
 pub fn list_contracted_subjects_for_territory(
     conn: &Connection,
     territory_id: &str,
@@ -2646,7 +2688,7 @@ pub fn list_contracted_subjects_for_territory(
     Ok(assemble_contracted_subjects_out(territory_id, domain_filter, items))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use crate::db::{init_schema, open_connection};

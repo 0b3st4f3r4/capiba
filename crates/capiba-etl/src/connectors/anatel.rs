@@ -804,7 +804,7 @@ pub async fn sync_anatel_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use std::io::Write;

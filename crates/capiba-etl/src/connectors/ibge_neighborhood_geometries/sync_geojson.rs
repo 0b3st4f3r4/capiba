@@ -1,21 +1,33 @@
 //! National batch GeoJSON & territory synchronization from IBGE Censo 2022 GPKGs.
 
+#[cfg(feature = "sqlite")]
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+#[cfg(feature = "sqlite")]
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use capiba_store::sql_db::CivicSqlDb;
+#[cfg(feature = "sqlite")]
+use capiba_store::sql_db::SqlParam;
+#[cfg(feature = "sqlite")]
 use capiba_store::territory_repo::upsert_data_provenance_db;
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "sqlite")]
 use serde_json::{Value, json};
 
+#[cfg(feature = "sqlite")]
 use crate::common::hash::sha256_file;
+#[cfg(feature = "sqlite")]
 use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
 
+#[cfg(feature = "sqlite")]
 use super::geometry::{SIMPLIFY_EPSILON_DEG, decode_gpkg_geometry, simplify_and_centroid};
+#[cfg(feature = "sqlite")]
 use super::gpkg::{
     GpkgLayerKind, ParsedDivisionRow, discover_and_cache_uf_gpkg, inspect_gpkg_schema,
     optional_cast_expr, read_divisions_from_uf_gpkg, read_setores_from_uf_gpkg,
@@ -23,6 +35,7 @@ use super::gpkg::{
 };
 
 pub const IBGE_BAIRROS_GPKG_URL: &str = "https://geoftp.ibge.gov.br/organizacao_do_territorio/malhas_territoriais/malhas_de_setores_censitarios__divisoes_intramunicipais/censo_2022/bairros/gpkg/BR/BR_bairros_CD2022.gpkg";
+#[cfg(feature = "sqlite")]
 const IBGE_BAIRROS_GPKG_FILENAME: &str = "BR_bairros_CD2022.gpkg";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +50,7 @@ pub struct IbgeBairrosGeoJsonReport {
     pub detail: String,
 }
 
+#[cfg(feature = "sqlite")]
 struct NeighborhoodIndex {
     mun_by_ibge: HashMap<String, String>,
     existing_by_code: HashMap<String, String>,
@@ -47,6 +61,7 @@ struct NeighborhoodIndex {
     district_by_mun_norm: HashMap<(String, String), String>,
 }
 
+#[cfg(feature = "sqlite")]
 impl NeighborhoodIndex {
     fn load(db: &CivicSqlDb) -> StoreResult<Self> {
         let mut mun_by_ibge = HashMap::new();
@@ -142,6 +157,7 @@ impl NeighborhoodIndex {
     }
 }
 
+#[cfg(feature = "sqlite")]
 struct SyncCounters {
     parsed: usize,
     upserted: usize,
@@ -149,16 +165,19 @@ struct SyncCounters {
     files_written: usize,
 }
 
+#[cfg(feature = "sqlite")]
 struct IngestedBairros {
     features_by_mun: BTreeMap<String, Vec<Value>>,
     covered_muns: HashSet<String>,
 }
 
+#[cfg(feature = "sqlite")]
 struct RuralTractOutput {
     features_by_covered_mun: HashMap<String, Vec<Value>>,
     count_by_mun: HashMap<String, i64>,
 }
 
+#[cfg(feature = "sqlite")]
 struct UfSyncContext<'a> {
     db: &'a CivicSqlDb,
     uf: &'a str,
@@ -166,11 +185,13 @@ struct UfSyncContext<'a> {
     now: &'a str,
 }
 
+#[cfg(feature = "sqlite")]
 fn write_mun_geojson(mun_geo_dir: &Path, mun_tid: &str, fc: &Value) -> StoreResult<()> {
     let out_path = mun_geo_dir.join(format!("{mun_tid}.geojson"));
     write_geojson_atomic(&out_path, fc).map_err(StoreError::BadRequest)
 }
 
+#[cfg(feature = "sqlite")]
 async fn ensure_bairros_gpkg_cached(
     gpkg_path: &Path,
     online: bool,
@@ -191,6 +212,7 @@ async fn ensure_bairros_gpkg_cached(
     Ok(Some(hash))
 }
 
+#[cfg(feature = "sqlite")]
 fn ingest_bairros_from_gpkg(
     db: &CivicSqlDb,
     gpkg: &Connection,
@@ -412,6 +434,7 @@ fn ingest_bairros_from_gpkg(
     })
 }
 
+#[cfg(feature = "sqlite")]
 fn upsert_uf_best_divisions(
     ctx: &UfSyncContext<'_>,
     best_for_mun: &BTreeMap<String, (GpkgLayerKind, String, String, Vec<ParsedDivisionRow>)>,
@@ -542,6 +565,7 @@ fn upsert_uf_best_divisions(
     })
 }
 
+#[cfg(feature = "sqlite")]
 fn upsert_uf_census_tracts(
     ctx: &UfSyncContext<'_>,
     index: &NeighborhoodIndex,
@@ -697,6 +721,7 @@ fn upsert_uf_census_tracts(
     })
 }
 
+#[cfg(feature = "sqlite")]
 fn consolidate_covered_multilayer_geojsons(
     ctx: &UfSyncContext<'_>,
     index: &NeighborhoodIndex,
@@ -831,6 +856,7 @@ fn consolidate_covered_multilayer_geojsons(
 /// Downloads (with cache at `data/raw/ibge/BR_bairros_CD2022.gpkg`) and generates official
 /// per-municipality GeoJSON files in `static_dir/municipalities/{mun_id}.geojson`, updating
 /// real neighborhood centroids and Axis E provenance in SQLite.
+#[cfg(feature = "sqlite")]
 pub async fn sync_ibge_bairros_geojson(
     db_path: &Path,
     static_dir: &Path,
@@ -841,7 +867,20 @@ pub async fn sync_ibge_bairros_geojson(
     sync_ibge_bairros_geojson_db(&db, static_dir, raw_cache_dir, online).await
 }
 
+#[cfg(not(feature = "sqlite"))]
+pub async fn sync_ibge_bairros_geojson_db(
+    _db: &CivicSqlDb,
+    _static_dir: &Path,
+    _raw_cache_dir: &Path,
+    _online: bool,
+) -> StoreResult<IbgeBairrosGeoJsonReport> {
+    Err(StoreError::BadRequest(String::from(
+        "Sincronização de GeoPackage IBGE (.gpkg) requer compilação com `--features sqlite`.",
+    )))
+}
+
 /// Backend-agnostic (`&CivicSqlDb`: SQLite or Postgres) version of `sync_ibge_bairros_geojson`.
+#[cfg(feature = "sqlite")]
 pub async fn sync_ibge_bairros_geojson_db(
     db: &CivicSqlDb,
     static_dir: &Path,

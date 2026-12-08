@@ -725,7 +725,7 @@ pub async fn run_identity_conformance_suite(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use crate::db::{init_identity_schema, init_schema, open_connection, open_identity_connection};

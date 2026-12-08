@@ -6,10 +6,13 @@ use std::fs;
 use std::path::Path;
 
 use capiba_core::sha256::{Sha256, hex_encode};
+#[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
+#[cfg(feature = "sqlite")]
+use capiba_store::sql_db::SqliteConnRef;
 use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -94,6 +97,7 @@ pub(crate) fn ensure_federal_houses_db(tx: &impl SqlExec, now: &str) -> StoreRes
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 #[allow(dead_code)]
 pub(crate) fn ensure_federal_houses(tx: &Connection, now: &str) -> StoreResult<()> {
     ensure_federal_houses_db(&SqliteConnRef(tx), now)
@@ -103,6 +107,7 @@ pub(crate) fn ensure_federal_houses(tx: &Connection, now: &str) -> StoreResult<(
 /// Sincroniza os 513 Deputados Federais reais em exercício (57ª Legislatura, eleitos no ciclo 2022)
 /// diretamente da API Oficial da Câmara dos Deputados (`dadosabertos.camara.leg.br`), com cache local
 /// em `raw_cache_dir/camara_deputados_leg57.json` e validação estrita de e-mails `.camara.leg.br`.
+#[cfg(feature = "sqlite")]
 pub async fn sync_camara_deputies_2022(
     db_path: &Path,
     raw_cache_dir: &Path,
@@ -580,7 +585,7 @@ pub async fn sync_camara_deputies_2022_db(
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::db::open_connection;

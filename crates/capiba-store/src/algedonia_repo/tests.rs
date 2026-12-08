@@ -50,6 +50,7 @@
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn p0_mediated_accepts_policy_council_rejects_regulatory_and_sets_embargo_168h() {
         use super::{
@@ -184,6 +185,7 @@
         assert!(prot_detail.signal.protective_embargo_until.is_some());
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn phase2_contract_subject_dual_quorum_suppression_and_cooptation_bypass() {
         use super::{

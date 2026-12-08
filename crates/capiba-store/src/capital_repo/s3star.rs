@@ -3,20 +3,29 @@
 use std::collections::BTreeSet;
 
 use capiba_core::civic_stoch::{
-    EquivocationCertificate, ExilePhase, SignedWitness, WitnessOutcome, cross_witness_reconcile,
+    ExilePhase, SignedWitness, WitnessOutcome, cross_witness_reconcile,
 };
+#[cfg(feature = "sqlite")]
+use capiba_core::civic_stoch::EquivocationCertificate;
 use capiba_core::privacy::sanitize_signal_text;
 use capiba_core::reputation::SCALE;
 use capiba_core::sha256::{sha256, sha256_hex};
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "sqlite")]
 use serde_json::{Value, json};
+#[cfg(feature = "sqlite")]
 use uuid::Uuid;
 
+#[cfg(feature = "sqlite")]
 use super::extract_audit_baseline_and_consumed_from_ledger;
 use crate::error::{StoreError, StoreResult};
-use crate::ledger_repo::{LedgerEntryOut, append_event, canonical_json, utc_now_iso};
+use crate::ledger_repo::LedgerEntryOut;
+#[cfg(feature = "sqlite")]
+use crate::ledger_repo::{append_event, canonical_json, utc_now_iso};
 use crate::pqc::verify_ed25519_strict_hex;
+#[cfg(feature = "sqlite")]
 use crate::territory_repo::ensure_verified_active_osc;
 
 pub const S3STAR_CITIZEN_QUORUM: usize = 2;
@@ -109,6 +118,7 @@ pub fn s3star_audit_message(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 pub(crate) fn persist_equivocation_certificate(
     conn: &Connection,
     entity_type: &str,
@@ -190,6 +200,7 @@ pub(crate) fn persist_equivocation_certificate(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_equivocation_certificates(
     conn: &Connection,
     entity_type: Option<&str>,
@@ -358,6 +369,7 @@ pub(crate) fn reconcile_batch_s3star_witnesses(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 fn seal_s3star_field_audit_tx(
     tx: &Connection,
     territory_id: &str,
@@ -652,6 +664,7 @@ pub(crate) fn validate_s3star_input(
     ))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn record_s3star_field_audit(
     conn: &mut Connection,
     input: &RecordFieldAuditInput,
@@ -742,6 +755,7 @@ pub fn record_s3star_field_audit(
 /// persisted in `s3star_witness_attestations` and reconciled via `cross_witness_reconcile`.
 /// Upon reaching `>= S3STAR_CITIZEN_QUORUM` (2) distinct valid witnesses, seals in
 /// `field_audits_s3star` and records `delta_status_zero: true` in `audit_ledger`.
+#[cfg(feature = "sqlite")]
 pub fn record_s3star_field_audit_or_quorum(
     conn: &mut Connection,
     input: &RecordFieldAuditInput,

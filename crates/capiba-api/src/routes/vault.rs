@@ -237,7 +237,7 @@ pub async fn verify_vault_handler(
     Ok(Json(out))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use axum::http::StatusCode;

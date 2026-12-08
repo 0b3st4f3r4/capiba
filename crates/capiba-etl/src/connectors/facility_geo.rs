@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
+#[cfg(feature = "sqlite")]
 use capiba_store::db::{Connection, OpenFlags};
 use capiba_store::error::StoreResult;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
@@ -18,9 +19,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
-use crate::connectors::ibge_neighborhood_geometries::{
-    DecodedGeometry, IBGE_BAIRROS_GPKG_URL, decode_gpkg_geometry,
-};
+use crate::connectors::ibge_neighborhood_geometries::IBGE_BAIRROS_GPKG_URL;
+#[cfg(feature = "sqlite")]
+use crate::connectors::ibge_neighborhood_geometries::{DecodedGeometry, decode_gpkg_geometry};
+#[cfg(not(feature = "sqlite"))]
+use crate::connectors::ibge_neighborhood_geometries::DecodedGeometry;
 
 #[derive(Debug, Clone, Copy)]
 pub struct GeoBbox {
@@ -302,6 +305,7 @@ struct TerritoryIndex {
     /// `territory_id -> (level, root_municipality_id)`
     sub_mun_meta: HashMap<String, (String, String)>,
     /// `(mun_id, ibge_code_or_suffix) -> territory_id`
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
     by_code: HashMap<String, String>,
 }
 
@@ -442,10 +446,22 @@ fn load_geojson_polygons(
     (files_read, polys_added)
 }
 
+#[cfg(feature = "sqlite")]
 fn is_safe_ident(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+#[cfg(not(feature = "sqlite"))]
+fn load_gpkg_polygons(
+    _raw_dir: &Path,
+    _idx: &TerritoryIndex,
+    _by_mun: &mut HashMap<String, Vec<SubMunicipalPolygon>>,
+    _loaded_ids: &mut HashSet<String>,
+) -> (usize, usize) {
+    (0, 0)
+}
+
+#[cfg(feature = "sqlite")]
 fn load_gpkg_polygons(
     raw_dir: &Path,
     idx: &TerritoryIndex,
@@ -748,7 +764,7 @@ pub async fn sync_facility_geo_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::db::open_connection;

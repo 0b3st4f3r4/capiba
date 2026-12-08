@@ -324,7 +324,7 @@ pub async fn sync_ibge_censo_extras_db(
     Ok(rep)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use std::path::Path;

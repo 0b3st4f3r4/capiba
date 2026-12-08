@@ -3,16 +3,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use capiba_core::capital::{
-    ContractAuditInput, HIGH_VALUE_SILENCE_CENTS, ObservabilityStatus, PaidDisbursementState,
-    effective_high_value_silence_cents, evaluate_contract_audit_with_reopen,
+    ContractAuditInput, PaidDisbursementState, evaluate_contract_audit_with_reopen,
 };
+#[cfg(feature = "sqlite")]
+use capiba_core::capital::{
+    HIGH_VALUE_SILENCE_CENTS, ObservabilityStatus, effective_high_value_silence_cents,
+};
+#[cfg(feature = "sqlite")]
 use capiba_core::reputation::SCALE;
 use capiba_core::sha256::sha256_hex;
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, Row, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use crate::routing_repo::TERRITORY_SUBTREE_SQL;
 use crate::territory_repo::TerritoryIndicatorOut;
 
@@ -553,6 +559,7 @@ pub(crate) fn assemble_contract_audit_out(
     }
 }
 
+#[cfg(feature = "sqlite")]
 fn parse_raw_contract_row(r: &Row<'_>) -> rusqlite::Result<RawContractRow> {
     Ok(RawContractRow {
         id: r.get("id")?,
@@ -577,6 +584,7 @@ fn parse_raw_contract_row(r: &Row<'_>) -> rusqlite::Result<RawContractRow> {
     })
 }
 
+#[cfg(feature = "sqlite")]
 fn resolve_territory_silence_threshold(
     conn: &Connection,
     territory_id: &str,
@@ -645,6 +653,7 @@ fn resolve_territory_silence_threshold(
     Ok((threshold, basis, budget_basis))
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn resolve_municipality_territory_id(conn: &Connection, territory_id: &str) -> StoreResult<String> {
     let mut cur = String::from(territory_id);
     for _ in 0..5 {
@@ -669,6 +678,7 @@ pub(super) fn resolve_municipality_territory_id(conn: &Connection, territory_id:
     Ok(String::from(territory_id))
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn load_contract_tail_quantiles_sqlite(
     conn: &Connection,
     territory_id: &str,
@@ -732,6 +742,7 @@ pub(crate) fn load_contract_tail_quantiles_sqlite(
     Ok(select_primary_tail_quantiles(&by_year))
 }
 
+#[cfg(feature = "sqlite")]
 fn evaluate_raw_contract_with_threshold(
     conn: &Connection,
     raw: RawContractRow,
@@ -859,6 +870,7 @@ fn evaluate_raw_contract_with_threshold(
     ))
 }
 
+#[cfg(feature = "sqlite")]
 fn evaluate_raw_contract(conn: &Connection, raw: RawContractRow) -> StoreResult<ContractAuditOut> {
     let (threshold, basis, budget_basis) = resolve_territory_silence_threshold(conn, &raw.territory_id)?;
     let tail_quantiles = load_contract_tail_quantiles_sqlite(conn, &raw.territory_id)?;
@@ -872,6 +884,7 @@ fn evaluate_raw_contract(conn: &Connection, raw: RawContractRow) -> StoreResult<
     )
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_contracts_with_audit(
     conn: &Connection,
     contractor_id: Option<&str>,
@@ -889,6 +902,7 @@ pub fn list_contracts_with_audit(
     )
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_contracts_with_audit_scoped(
     conn: &Connection,
     contractor_id: Option<&str>,
@@ -969,6 +983,7 @@ pub fn list_contracts_with_audit_scoped(
     Ok(out)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_silent_high_value_audit_queue(
     conn: &Connection,
     min_value_cents: Option<i64>,
@@ -977,6 +992,7 @@ pub fn get_silent_high_value_audit_queue(
     get_silent_high_value_audit_queue_scoped(conn, min_value_cents, None, limit)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_silent_high_value_audit_queue_scoped(
     conn: &Connection,
     min_value_cents: Option<i64>,
@@ -1029,10 +1045,14 @@ mod tests;
 
 pub use s3star::{
     CitizenAuditWitness, EquivocationCertificateOut, FieldAuditQuorumOut,
-    RecordFieldAuditInput, S3STAR_CITIZEN_QUORUM, list_equivocation_certificates,
-    record_s3star_field_audit, record_s3star_field_audit_or_quorum, s3star_action_scope,
+    RecordFieldAuditInput, S3STAR_CITIZEN_QUORUM, s3star_action_scope,
     s3star_audit_message, s3star_subject_key,
 };
+#[cfg(feature = "sqlite")]
+pub use s3star::{
+    list_equivocation_certificates, record_s3star_field_audit, record_s3star_field_audit_or_quorum,
+};
+#[cfg(feature = "sqlite")]
 pub(crate) use s3star::persist_equivocation_certificate;
 #[cfg(feature = "postgres")]
 pub(crate) use s3star::{
@@ -1040,6 +1060,7 @@ pub(crate) use s3star::{
     validate_s3star_input,
 };
 
+#[cfg(feature = "sqlite")]
 pub fn get_loa_execution(
     conn: &Connection,
     territory_id: Option<&str>,
@@ -1118,6 +1139,7 @@ pub fn get_loa_execution(
     Ok(rows)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_signal_capital_context(
     conn: &Connection,
     signal_id: &str,
@@ -1214,6 +1236,7 @@ pub struct ParliamentaryAmendmentOut {
     pub source_name: String,
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_parliamentary_amendments(
     conn: &Connection,
     territory_id: Option<&str>,
@@ -1437,6 +1460,7 @@ pub(crate) fn build_qsa_risk_alerts(
 /// 1. `shared_partner_across_contractors`: same person/hash appearing in the QSA of 2+ public contractors.
 /// 2. `potential_mandate_homonymy_review`: exact normalized name match between a QSA partner
 ///    and a mandate holder in `mandates` — flagged explicitly for documentary verification (homonymy).
+#[cfg(feature = "sqlite")]
 pub fn evaluate_qsa_risk_alerts(
     conn: &Connection,
     territory_id: Option<&str>,
@@ -1693,6 +1717,7 @@ pub(crate) fn normalize_fiscal_edge_input(
 }
 
 /// Persists or updates a `fiscal_flow_edges` edge in SQLite.
+#[cfg(feature = "sqlite")]
 pub fn upsert_fiscal_flow_edge(
     conn: &Connection,
     input: &FiscalFlowEdgeInput,
@@ -1767,6 +1792,7 @@ pub fn upsert_fiscal_flow_edge(
 
 /// Lists `fiscal_flow_edges` covering `territory_id` (via subtree or direct match), optionally filtered
 /// by `fiscal_year` and `edge_kind`.
+#[cfg(feature = "sqlite")]
 pub fn list_fiscal_flow_edges(
     conn: &Connection,
     territory_id: &str,
@@ -1866,6 +1892,7 @@ pub fn list_fiscal_flow_edges(
 }
 
 /// Computes the deterministic fiscal-flow summary and `hub_capture_ratio_ppm` for a territory.
+#[cfg(feature = "sqlite")]
 pub fn summarize_fiscal_flow_edges(
     conn: &Connection,
     territory_id: &str,

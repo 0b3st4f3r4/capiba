@@ -605,7 +605,7 @@ pub async fn sync_atlas_s2id_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use std::io::Cursor;
 

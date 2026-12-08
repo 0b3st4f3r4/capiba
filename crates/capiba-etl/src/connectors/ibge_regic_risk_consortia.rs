@@ -557,7 +557,7 @@ pub(crate) fn parse_regic_municipalities_full_reader<R: std::io::Read + std::io:
 }
 
 /// Streams REGIC 2018 municipality hierarchy table and joins city-level health metrics by `codcid`.
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 pub(crate) fn parse_regic_municipalities_reader<R: std::io::Read + std::io::Seek>(
     reader: R,
     cities: &BTreeMap<String, RegicCityMetrics>,
@@ -698,7 +698,7 @@ fn persist_flag_module_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 pub(crate) fn persist_regic_2018_db(
     db: &CivicSqlDb,
     municipality_by_ibge: &HashMap<String, String>,
@@ -1400,7 +1400,7 @@ pub(crate) async fn sync_ibge_regic_risk_consortia_with_raw_dir_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::db::{init_schema, open_connection};

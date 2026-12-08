@@ -2,14 +2,22 @@
 
 use std::collections::HashSet;
 
+#[cfg(feature = "sqlite")]
 use capiba_core::privacy::sanitize_signal_text;
+#[cfg(feature = "sqlite")]
 use chrono::{Duration, Utc};
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "sqlite")]
 use serde_json::json;
+#[cfg(feature = "sqlite")]
 use uuid::Uuid;
 
-use crate::error::{StoreError, StoreResult};
+use crate::error::StoreResult;
+#[cfg(feature = "sqlite")]
+use crate::error::StoreError;
+#[cfg(feature = "sqlite")]
 use crate::ledger_repo::{LedgerEntryOut, append_event, utc_now_iso};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,6 +384,7 @@ pub fn encode_sql_id_list(ids: &[String]) -> StoreResult<String> {
     Ok(serde_json::to_string(ids)?)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_territory_ancestry(conn: &Connection, territory_id: &str) -> StoreResult<Vec<String>> {
     let mut stmt = conn.prepare(
         "WITH RECURSIVE ancestry(id, parent_id, depth) AS (
@@ -398,6 +407,7 @@ pub fn get_territory_ancestry(conn: &Connection, territory_id: &str) -> StoreRes
     Ok(ids)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_territory_descendants(conn: &Connection, territory_id: &str) -> StoreResult<Vec<String>> {
     let mut stmt = conn.prepare(
         "WITH RECURSIVE subtree(id, depth) AS (
@@ -413,6 +423,7 @@ pub fn get_territory_descendants(conn: &Connection, territory_id: &str) -> Store
     Ok(ids)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn infer_dimensions_from_facility(
     conn: &Connection,
     facility_id: Option<&str>,
@@ -459,6 +470,7 @@ pub fn infer_dimensions_from_facility(
     Ok((domain, sphere, managing_auth_id))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn select_top_k_legislators_for_territory(
     conn: &Connection,
     ancestry_ids: &[String],
@@ -543,6 +555,7 @@ pub fn select_top_k_legislators_for_territory(
     Ok(Vec::new())
 }
 
+#[cfg(feature = "sqlite")]
 pub fn select_legislative_committees_for_territory(
     conn: &Connection,
     ancestry_ids: &[String],
@@ -622,6 +635,7 @@ pub fn select_legislative_committees_for_territory(
     Ok(Vec::new())
 }
 
+#[cfg(feature = "sqlite")]
 #[derive(Clone)]
 struct UnitRow {
     id: String,
@@ -640,6 +654,7 @@ pub(crate) fn unit_matches_domain(unit_domains: Option<&str>, target_domain: &st
     raw.split(',').any(|part| part.trim() == target_domain)
 }
 
+#[cfg(feature = "sqlite")]
 fn find_matching_units_in_ancestry(
     conn: &Connection,
     ancestry_ids: &[String],
@@ -701,6 +716,7 @@ fn find_matching_units_in_ancestry(
     Ok(Vec::new())
 }
 
+#[cfg(feature = "sqlite")]
 fn authority_covers_ancestry(
     conn: &Connection,
     authority_unit_id: &str,
@@ -725,6 +741,7 @@ fn authority_covers_ancestry(
     Ok(found.is_some())
 }
 
+#[cfg(feature = "sqlite")]
 fn resolve_municipality_uf_ibge(
     conn: &Connection,
     ancestry_ids: &[String],
@@ -754,6 +771,7 @@ fn resolve_municipality_uf_ibge(
     Ok((uf, ibge))
 }
 
+#[cfg(feature = "sqlite")]
 fn load_unit_row_sqlite(conn: &Connection, unit_id: &str) -> StoreResult<Option<UnitRow>> {
     conn.query_row(
         "SELECT id, name, branch, unit_kind, can_receive_direct_dispatch, policy_domain_code, institution_taxonomy_code
@@ -775,6 +793,7 @@ fn load_unit_row_sqlite(conn: &Connection, unit_id: &str) -> StoreResult<Option<
     .map_err(StoreError::from)
 }
 
+#[cfg(feature = "sqlite")]
 fn check_regulatory_inertia_sqlite(
     conn: &Connection,
     ancestry_ids: &[String],
@@ -818,6 +837,7 @@ fn check_regulatory_inertia_sqlite(
     Ok(overdue_60d > 0)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn resolve_matrix_targets(
     conn: &Connection,
     territory_id: &str,
@@ -1241,6 +1261,7 @@ pub fn resolve_matrix_targets(
     Ok(resolved)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn add_co_responsible_authority(
     conn: &Connection,
     signal_id: &str,
@@ -1352,7 +1373,7 @@ pub fn add_co_responsible_authority(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

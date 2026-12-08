@@ -1,26 +1,55 @@
 # syntax=docker/dockerfile:1.7
 
 # -----------------------------------------------------------------------------
-# Stage 1: Rust Builder (Edition 2024 — rust:1-bookworm matches Debian 12 glibc)
+# Stage 1: Chef base (Rust 1.100.1 matching rust-toolchain.toml, Edition 2024,
+# Debian 12 Bookworm matching runtime glibc)
 # -----------------------------------------------------------------------------
-FROM rust:1-bookworm AS builder
+FROM lukemathwalker/cargo-chef:latest-rust-1.100.1-bookworm AS chef
 
 WORKDIR /build
 
-# Copy workspace manifests, crates, and SQL schema (embedded via include_str!)
+# -----------------------------------------------------------------------------
+# Stage 2: Planner (computes dependency recipe.json from manifests + lockfile)
+# -----------------------------------------------------------------------------
+FROM chef AS planner
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo chef prepare --recipe-path recipe.json
+
+# -----------------------------------------------------------------------------
+# Stage 3: Rust Builder (cooks dependencies before copying full sources)
+# -----------------------------------------------------------------------------
+FROM chef AS builder
+
+# Default builds both SQLite (+ Litestream) and PostgreSQL backends for 100%
+# backward compatibility. Override for PG-only images once sqlite is optional:
+#   --build-arg CARGO_FEATURE_FLAGS="--no-default-features --features postgres"
+ARG CARGO_FEATURE_FLAGS="--features postgres"
+
+COPY --from=planner /build/recipe.json recipe.json
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    cargo chef cook --release --locked ${CARGO_FEATURE_FLAGS} --bin capiba-api --bin capiba-etl --recipe-path recipe.json
+
+# Copy full workspace manifests, sources, and SQL schemas (embedded via include_str!)
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY sql ./sql
 
-RUN cargo build --release --locked --features postgres --bin capiba-api --bin capiba-etl
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    cargo build --release --locked ${CARGO_FEATURE_FLAGS} --bin capiba-api --bin capiba-etl
 
 # -----------------------------------------------------------------------------
-# Stage 2: Official Litestream static binary (multi-arch, optional at runtime)
+# Stage 4: Official Litestream static binary (multi-arch, optional at runtime)
 # -----------------------------------------------------------------------------
 FROM litestream/litestream:0.3 AS litestream
 
 # -----------------------------------------------------------------------------
-# Stage 3: Minimal non-root Debian runtime
+# Stage 5: Minimal non-root Debian runtime
 # -----------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 

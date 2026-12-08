@@ -1101,7 +1101,7 @@ pub fn sync_class_ii_jurisdiction_meshes_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::db::{init_schema, open_connection};

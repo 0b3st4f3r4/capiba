@@ -9,17 +9,18 @@ description = "National multi-source open-data ETL across 6 Axes for all 5,571 B
 workspace = true
 
 [features]
-default = []
+default = ["sqlite"]
+sqlite = ["dep:rusqlite", "capiba-store/sqlite", "capiba-lakehouse/sqlite"]
 postgres = ["capiba-store/postgres", "capiba-lakehouse/postgres"]
 
 [dependencies]
 capiba-core = { path = "../capiba-core" }
-capiba-lakehouse = { path = "../capiba-lakehouse", features = ["iceberg-arrow", "mvt-pmtiles"] }
-capiba-store = { path = "../capiba-store" }
+capiba-lakehouse = { path = "../capiba-lakehouse", default-features = false, features = ["local-fs", "geo", "graph", "vector", "iceberg-arrow", "mvt-pmtiles"] }
+capiba-store = { path = "../capiba-store", default-features = false }
 chrono.workspace = true
 hex.workspace = true
 reqwest.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

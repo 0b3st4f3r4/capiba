@@ -1,32 +1,50 @@
 //! Algedonic state transitions, authority responses, community attestations, escalation, and SLA sweeps.
 
+#[cfg(feature = "sqlite")]
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(feature = "sqlite")]
 use capiba_core::algedonia::{
     AlgedoniaConfig, RESPONSE_REVIEW_SLA_DAYS,
     evaluate_mediated_halt_eligibility,
 };
+#[cfg(feature = "sqlite")]
 use capiba_core::civic_stoch::{
     ExilePhase, SignedWitness, WitnessOutcome, cross_witness_reconcile,
 };
+#[cfg(feature = "sqlite")]
 use capiba_core::privacy::sanitize_signal_text;
+#[cfg(feature = "sqlite")]
 use capiba_core::reputation::SCALE;
-use capiba_core::sha256::{sha256, sha256_hex};
+#[cfg(feature = "sqlite")]
+use capiba_core::sha256::sha256;
+use capiba_core::sha256::sha256_hex;
+#[cfg(feature = "sqlite")]
 use chrono::{Duration, Utc};
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "sqlite")]
 use serde_json::json;
+#[cfg(feature = "sqlite")]
 use uuid::Uuid;
 
+#[cfg(feature = "sqlite")]
 use super::{
     COMMUNITY_QUORUM_THRESHOLD, SignalTransitionAction, assess_signal_vital_halt,
     ensure_valid_transition, load_signal_institutional_claims_sqlite, witness_issuer_bytes,
 };
+#[cfg(feature = "sqlite")]
 use crate::capital_repo::persist_equivocation_certificate;
 use crate::error::{StoreError, StoreResult};
-use crate::ledger_repo::{LedgerEntryOut, append_event, utc_now_iso};
+use crate::ledger_repo::LedgerEntryOut;
+#[cfg(feature = "sqlite")]
+use crate::ledger_repo::{append_event, utc_now_iso};
+#[cfg(feature = "sqlite")]
 use crate::pqc::verify_ed25519_strict_hex;
+#[cfg(feature = "sqlite")]
 use crate::routing_repo::TERRITORY_SUBTREE_SQL;
+#[cfg(feature = "sqlite")]
 use crate::territory_repo::ensure_verified_active_osc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +54,7 @@ pub struct OverdueReviewSweepOut {
 }
 
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn activate_escalation_stage(
     conn: &Connection,
     signal_id: &str,
@@ -85,6 +104,7 @@ pub fn validate_substantive_evidence_hash(
     Ok(Some(norm))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn record_authority_response(
     conn: &mut Connection,
     signal_id: &str,
@@ -229,6 +249,7 @@ pub fn record_authority_response(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 fn apply_community_contest(
     tx: &Connection,
     signal_id: &str,
@@ -329,6 +350,7 @@ fn apply_community_contest(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 fn apply_community_resolution_confirm(
     tx: &Connection,
     signal_id: &str,
@@ -417,6 +439,7 @@ fn apply_community_resolution_confirm(
     )
 }
 
+#[cfg(feature = "sqlite")]
 pub fn contest_authority_response(
     conn: &mut Connection,
     signal_id: &str,
@@ -489,6 +512,7 @@ pub fn contest_authority_response(
     Ok(entry)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn escalate_overdue_signal(
     conn: &mut Connection,
     signal_id: &str,
@@ -635,6 +659,7 @@ pub fn escalate_overdue_signal(
     Ok(entry)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn confirm_community_resolution(
     conn: &mut Connection,
     signal_id: &str,
@@ -759,6 +784,7 @@ pub fn community_attestation_message(
 /// Upon reaching `>= 3` valid independent (non-author) keys, transitions the signal
 /// and records `delta_status_zero: true` in `audit_ledger`. If the same key attests
 /// conflicting actions for the same signal, emits an `EquivocationCertificate`.
+#[cfg(feature = "sqlite")]
 pub fn submit_community_attestation(
     conn: &mut Connection,
     input: &CommunityAttestationInput,
@@ -1075,6 +1101,7 @@ pub fn submit_community_attestation(
 }
 
 
+#[cfg(feature = "sqlite")]
 pub fn sweep_overdue_response_reviews(
     conn: &mut Connection,
     territory_id: Option<&str>,

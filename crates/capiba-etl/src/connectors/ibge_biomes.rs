@@ -366,7 +366,7 @@ pub async fn sync_ibge_biomas_db(
     sync_ibge_biomas_with_cache_db(db, Path::new("data/raw"), uf_filter, online).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

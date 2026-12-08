@@ -491,6 +491,7 @@ async fn fetch_oscs_ipea_api_for_mun(
 
 /// Sincroniza OSCs reais com CNPJ do Mapa das OSCs / IPEA (`public_facilities` `facility_type = 'osc'`
 /// + pré-cadastro auditável `pending` em `community_orgs`), com cache streaming em `data/raw/oscs/`.
+#[cfg(feature = "sqlite")]
 pub async fn sync_oscs_ipea(
     db_path: &Path,
     raw_cache_dir: &Path,
@@ -890,7 +891,7 @@ pub fn classify_community_org_type(name: &str) -> &'static str {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use rusqlite::OptionalExtension;
 

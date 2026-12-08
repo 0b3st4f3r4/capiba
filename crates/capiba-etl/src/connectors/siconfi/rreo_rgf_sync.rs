@@ -172,8 +172,11 @@ async fn fetch_siconfi_rreo_year_with_client(
             _ => None,
         };
 
-        let ref_period = rows[0].reference_period.clone();
-        let is_prov = rows[0].is_provisional;
+        let Some(first_row) = rows.first() else {
+            continue;
+        };
+        let ref_period = first_row.reference_period.clone();
+        let is_prov = first_row.is_provisional;
         let cnt = rows.len();
         return OfficialFetchOutcome::Ingested {
             items: RreoYearBundle {
@@ -422,9 +425,11 @@ async fn fetch_municipality_rreo_rgf_bundle(
         .map(|dt| format!("; source_published_at={dt}"))
         .unwrap_or_default();
 
-    let rreo_out = if !rreo_bundles.is_empty() {
-        let latest = rreo_bundles.iter().max_by_key(|b| b.rows[0].fiscal_year).unwrap();
-        let latest_yr = latest.rows[0].fiscal_year;
+    let rreo_out = if let Some(latest) = rreo_bundles
+        .iter()
+        .max_by_key(|b| b.rows.first().map_or(0, |r| r.fiscal_year))
+    {
+        let latest_yr = latest.rows.first().map_or(0, |r| r.fiscal_year);
         let total_rows: usize = rreo_bundles.iter().map(|b| b.rows.len()).sum();
         OfficialFetchOutcome::Ingested {
             reference_year: Some(latest_yr),
@@ -451,8 +456,7 @@ async fn fetch_municipality_rreo_rgf_bundle(
         }
     };
 
-    let rgf_out = if !rgf_list.is_empty() {
-        let latest = rgf_list.iter().max_by_key(|m| m.fiscal_year).unwrap();
+    let rgf_out = if let Some(latest) = rgf_list.iter().max_by_key(|m| m.fiscal_year) {
         let latest_yr = latest.fiscal_year;
         let cnt = rgf_list.len();
         OfficialFetchOutcome::Ingested {
@@ -530,42 +534,17 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
     let client = if online { build_http_client(25).ok() } else { None };
 
     for chunk in selected.chunks(4) {
-        let mut results = Vec::with_capacity(chunk.len());
-        for (tid, ibge) in chunk {
-            results.push(fetch_municipality_rreo_rgf_bundle(
+        let futs = chunk.iter().map(|(tid, ibge)| {
+            fetch_municipality_rreo_rgf_bundle(
                 tid.clone(),
                 ibge.clone(),
                 target_years.clone(),
                 current_year,
                 client.clone(),
-            ));
-        }
-
-        let batch_outcomes = match results.len() {
-            0 => Vec::new(),
-            1 => vec![results.pop().unwrap().await],
-            2 => {
-                let f1 = results.pop().unwrap();
-                let f0 = results.pop().unwrap();
-                let (r0, r1) = tokio::join!(f0, f1);
-                vec![r0, r1]
-            }
-            3 => {
-                let f2 = results.pop().unwrap();
-                let f1 = results.pop().unwrap();
-                let f0 = results.pop().unwrap();
-                let (r0, r1, r2) = tokio::join!(f0, f1, f2);
-                vec![r0, r1, r2]
-            }
-            _ => {
-                let f3 = results.pop().unwrap();
-                let f2 = results.pop().unwrap();
-                let f1 = results.pop().unwrap();
-                let f0 = results.pop().unwrap();
-                let (r0, r1, r2, r3) = tokio::join!(f0, f1, f2, f3);
-                vec![r0, r1, r2, r3]
-            }
-        };
+            )
+        });
+        let batch_outcomes =
+            crate::common::run_bounded_join_set(futs, 4, "SICONFI RREO/RGF").await?;
 
         let now = utc_now_iso();
         db.in_transaction(|tx| {
@@ -623,8 +602,13 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                                 )?;
                         }
                         report.rreo_municipalities_ingested += 1;
-                        let latest = items.iter().max_by_key(|b| b.rows[0].fiscal_year).unwrap();
-                        (Some(latest.reference_period.as_str()), latest.is_provisional)
+                        let latest = items
+                            .iter()
+                            .max_by_key(|b| b.rows.first().map_or(0, |r| r.fiscal_year));
+                        (
+                            latest.map(|l| l.reference_period.as_str()),
+                            latest.is_some_and(|l| l.is_provisional),
+                        )
                     }
                     OfficialFetchOutcome::Inapplicable { .. } => {
                         report.rreo_municipalities_inapplicable += 1;
@@ -678,8 +662,11 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                             }
                         }
                         report.rgf_municipalities_ingested += 1;
-                        let latest = items.iter().max_by_key(|m| m.fiscal_year).unwrap();
-                        (Some(latest.reference_period.as_str()), latest.is_provisional)
+                        let latest = items.iter().max_by_key(|m| m.fiscal_year);
+                        (
+                            latest.map(|l| l.reference_period.as_str()),
+                            latest.is_some_and(|l| l.is_provisional),
+                        )
                     }
                     _ => (None, false),
                 };

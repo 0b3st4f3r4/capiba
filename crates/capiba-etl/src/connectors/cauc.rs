@@ -541,7 +541,7 @@ pub(crate) async fn sync_cauc_with_raw_dir_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

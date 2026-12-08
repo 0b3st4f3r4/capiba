@@ -198,7 +198,7 @@ impl CustodyKvBackend for SqlCustodyBackend {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_federation::{CustodyLedger, ceremony_attempt_key};

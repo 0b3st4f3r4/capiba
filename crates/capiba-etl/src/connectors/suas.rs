@@ -633,6 +633,7 @@ async fn fetch_cadsuas_uf_live_with_endpoints(
 /// Sincroniza equipamentos públicos reais do SUAS (CRAS, CREAS, CREAS Regional e Centro POP)
 /// via MDS CadSUAS oficial (`http://aplicacoes.mds.gov.br/cadsuas/`) ou dump CSV Censo SUAS em
 /// `data/raw/suas/`.
+#[cfg(feature = "sqlite")]
 pub async fn sync_suas_mds(
     db_path: &Path,
     raw_cache_dir: &Path,
@@ -1039,7 +1040,7 @@ pub async fn sync_suas_mds_db(
 
 
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::db::open_connection;

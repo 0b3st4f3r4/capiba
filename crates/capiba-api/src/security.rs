@@ -20,20 +20,25 @@ use capiba_store::auth_repo::{
     TerritorialEligibilityPass, current_epoch_day,
     verify_territorial_eligibility_pass_against_trusted,
 };
+#[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
 use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
-use capiba_store::pqc::{
-    HybridKeypair, HybridPublicKeyInfo, consume_capability, verify_ed25519_strict_hex,
-};
+#[cfg(feature = "sqlite")]
+use capiba_store::pqc::consume_capability;
+#[cfg(feature = "sqlite")]
+use capiba_store::pqc::{HybridKeypair, HybridPublicKeyInfo};
+use capiba_store::pqc::verify_ed25519_strict_hex;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use reqwest::Url;
 use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
+#[cfg(feature = "sqlite")]
+use crate::state::require_citizen_sync;
 use crate::state::{
     AppState, DEFAULT_DEV_IDENTITY_PEPPER, DEFAULT_DEV_SALT, DEFAULT_DEV_SIGNING_SEED, NodeRole,
-    extract_session_token, require_citizen_async, require_citizen_sync,
+    extract_session_token, require_citizen_async,
 };
 
 pub const CSP_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'";
@@ -563,6 +568,7 @@ pub fn has_operator_headers(headers: &HeaderMap) -> bool {
 
 /// Verifies PQC ephemeral territorial pass (local key or trusted IdPs), `epoch_day` (+/-1) window,
 /// target territory, strict Ed25519 signature, and consumes nonce in `consumed_capabilities` (anti-replay).
+#[cfg(feature = "sqlite")]
 #[allow(clippy::too_many_arguments)]
 pub fn verify_and_consume_ephemeral_pass(
     pub_conn: &Connection,
@@ -726,6 +732,7 @@ pub async fn verify_and_consume_ephemeral_pass_async(
 
 /// Verifies operator Ed25519 signature (`x-capiba-operator-pubkey` + `x-capiba-operator-sig`)
 /// against `operator_pubkeys_hex` and consumes anti-replay nonce.
+#[cfg(feature = "sqlite")]
 pub fn verify_operator_headers(
     pub_conn: &Connection,
     headers: &HeaderMap,
@@ -791,6 +798,7 @@ pub fn verify_operator_headers(
 }
 
 /// Authorizes an admin/curation call requiring a signed operator or authenticated citizen session.
+#[cfg(feature = "sqlite")]
 #[allow(clippy::too_many_arguments)]
 pub fn authorize_operator_or_citizen(
     id_conn: &Connection,

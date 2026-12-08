@@ -10,7 +10,7 @@ mod falabr_lai;
 mod falabr_ombudsman;
 mod querido_diario;
 mod querido_diario_gazettes;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests;
 
 use std::collections::{HashMap, HashSet};
@@ -27,9 +27,13 @@ pub(crate) use falabr_lai::{
 pub use falabr_ombudsman::{FalabrOuvidoriasReport, sync_falabr_ouvidorias_db};
 #[allow(unused_imports)]
 pub(crate) use falabr_ombudsman::{
-    FalabrMunYearAgg, persist_falabr_aggregations_db, persist_falabr_aggregations_with_scope_db,
-    stream_parse_falabr_csv, stream_parse_falabr_csv_with_adherence,
+    FalabrMunYearAgg, persist_falabr_aggregations_with_scope_db,
     stream_parse_falabr_csv_with_adherence_and_unattributed,
+};
+#[cfg(all(test, feature = "sqlite"))]
+pub(crate) use falabr_ombudsman::{
+    persist_falabr_aggregations_db, stream_parse_falabr_csv,
+    stream_parse_falabr_csv_with_adherence,
 };
 pub use querido_diario::{QueridoDiarioSyncReport, sync_querido_diario_db};
 #[allow(unused_imports)]

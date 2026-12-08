@@ -1,23 +1,30 @@
 //! Unlinkable ephemeral territorial eligibility passes (PQC-signed) and Email 2FA OTP challenges.
 
+#[cfg(feature = "sqlite")]
 use capiba_core::cpf::{mask_email, normalize_and_validate_email};
-use capiba_core::sha256::{ct_eq, hmac_sha256_hex};
-use chrono::{DateTime, Duration, Utc};
+use capiba_core::sha256::hmac_sha256_hex;
+#[cfg(feature = "sqlite")]
+use capiba_core::sha256::ct_eq;
+use chrono::Utc;
+#[cfg(feature = "sqlite")]
+use chrono::{DateTime, Duration};
 use ed25519_dalek::VerifyingKey as EdVerifyingKey;
 use rand::RngCore;
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "sqlite")]
 use uuid::Uuid;
 
+#[cfg(feature = "sqlite")]
 use super::{
     CitizenAccount, EMAIL_OTP_MAX_ATTEMPTS, EMAIL_OTP_RESEND_COOLDOWN_SECS, EMAIL_OTP_TTL_SECS,
     MAX_DAILY_ELIGIBILITY_PASSES, check_territory_eligibility, row_to_account,
 };
 use crate::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use crate::ledger_repo::utc_now_iso;
-use crate::pqc::{
-    HybridKeypair, HybridPublicKeyInfo, HybridSignatureEnvelope, verify_with_public_key,
-};
+use crate::pqc::{HybridKeypair, HybridPublicKeyInfo, HybridSignatureEnvelope, verify_with_public_key};
 
 /// Unlinkable ephemeral territorial eligibility pass (zero PII, zero account_id).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +95,7 @@ pub fn normalize_action_scope(raw: Option<&str>) -> StoreResult<Option<String>> 
 
 /// Issues a PQC-signed ephemeral pass attesting territorial eligibility without linking
 /// `ephemeral_pubkey_hex` to `account_id` in any table (daily quota blinded solely by `(account_id, epoch_day)`).
+#[cfg(feature = "sqlite")]
 pub fn issue_territorial_eligibility_pass(
     id_conn: &Connection,
     pub_conn: &Connection,
@@ -110,6 +118,7 @@ pub fn issue_territorial_eligibility_pass(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 pub fn issue_territorial_eligibility_pass_scoped(
     id_conn: &Connection,
     pub_conn: &Connection,
@@ -134,6 +143,7 @@ pub fn issue_territorial_eligibility_pass_scoped(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 pub fn issue_territorial_eligibility_pass_scoped_with_pepper(
     id_conn: &Connection,
     pub_conn: &Connection,
@@ -346,6 +356,7 @@ pub(crate) fn compute_otp_hash(challenge_id: &str, code: &str, secret_salt: &str
     hmac_sha256_hex(secret_salt.as_bytes(), msg.as_bytes())
 }
 
+#[cfg(feature = "sqlite")]
 pub fn create_email_2fa_challenge(
     id_conn: &Connection,
     account_id: &str,
@@ -404,6 +415,7 @@ pub fn create_email_2fa_challenge(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn resend_email_2fa_challenge(
     id_conn: &Connection,
     challenge_id: &str,
@@ -463,6 +475,7 @@ pub fn resend_email_2fa_challenge(
     Ok((account, created))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn verify_email_2fa_challenge(
     id_conn: &Connection,
     challenge_id: &str,

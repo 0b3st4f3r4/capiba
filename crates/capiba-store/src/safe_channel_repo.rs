@@ -235,7 +235,7 @@ pub fn fetch_dead_drop_feed_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use crate::sql_db::CivicSqlDb;

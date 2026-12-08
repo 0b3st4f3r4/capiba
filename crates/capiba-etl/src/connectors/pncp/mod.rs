@@ -5,7 +5,7 @@ mod parse;
 mod persist;
 mod transport;
 mod windows;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests;
 
 pub const PNCP_CONTRACTS_BASE: &str = "https://pncp.gov.br/api/consulta/v1/contratos";
@@ -37,9 +37,11 @@ pub(super) const QSA_POLITE_DELAY_MS: u64 = 350;
 
 pub use parse::{RealPncpContract, classify_policy_domain, parse_pncp_contracts_payload};
 pub use persist::{
-    PncpQsaSyncReport, persist_city_pncp_contracts, persist_city_pncp_contracts_db,
-    sync_pncp_and_qsa, sync_pncp_and_qsa_db, sync_pncp_and_qsa_with_limit_db,
+    PncpQsaSyncReport, persist_city_pncp_contracts_db, sync_pncp_and_qsa_db,
+    sync_pncp_and_qsa_with_limit_db,
 };
+#[cfg(feature = "sqlite")]
+pub use persist::{persist_city_pncp_contracts, sync_pncp_and_qsa};
 pub use transport::{
     compute_429_backoff_ms, fetch_city_pncp_contracts, fetch_city_pncp_contracts_with_pop,
     parse_retry_after_ms,

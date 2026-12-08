@@ -6,6 +6,7 @@
 use capiba_core::sha256::sha256_hex;
 #[cfg(feature = "postgres")]
 use deadpool_postgres::GenericClient;
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, params};
 
 use crate::error::StoreResult;
@@ -18,6 +19,7 @@ pub const MIGRATION_0004_VERSION: &str = "0004_phase2_fiscal_regulators_concessi
 pub const MIGRATION_0004_DESCRIPTION: &str = "Phase 2: authority_units taxonomy/scopes, contractors cnpj_root_8, signal target_subject_kind & 6 new civic tables";
 
 /// Records an applied migration checksum into SQLite's `schema_migrations` table (idempotent).
+#[cfg(feature = "sqlite")]
 pub fn record_sqlite_migration(
     conn: &Connection,
     version: &str,
@@ -93,7 +95,7 @@ pub async fn run_pg_serialized_migration(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use crate::db::{init_identity_schema, init_schema, open_connection, open_identity_connection};
     use std::path::Path;

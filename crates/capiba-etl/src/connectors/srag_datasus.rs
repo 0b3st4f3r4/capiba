@@ -531,7 +531,7 @@ pub async fn sync_srag_datasus_db(
     persist_srag_years_db(db, &parsed_years, &scoped_tids, &eff_years)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

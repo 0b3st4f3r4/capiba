@@ -7,11 +7,15 @@
 //! transactions ([`SqlTx`]), and a deterministic translator from `?1, ?2, ...` placeholders to
 //! `$1, $2, ...` preserving string literals `'...'`, identifiers `"..."`, and SQL comments.
 
+#[cfg(feature = "sqlite")]
 use std::path::Path;
+#[cfg(feature = "sqlite")]
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, ToSql as RusqliteToSql, types::ToSqlOutput, types::ValueRef};
 
+#[cfg(feature = "sqlite")]
 use crate::db::{init_schema as init_sqlite_schema, open_connection, open_readonly_connection};
 use crate::error::{StoreError, StoreResult};
 
@@ -179,6 +183,7 @@ impl<T: Into<SqlParam>> From<Option<T>> for SqlParam {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl RusqliteToSql for SqlParam {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         let out = match self {
@@ -416,6 +421,7 @@ impl SqlRow {
         self.columns.iter().map(|(n, _)| n.as_str()).collect()
     }
 
+    #[cfg(feature = "sqlite")]
     pub fn from_rusqlite_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let col_count = row.as_ref().column_count();
         let mut columns = Vec::with_capacity(col_count);
@@ -769,11 +775,13 @@ fn parse_dollar_tag(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
     None
 }
 
+#[cfg(feature = "sqlite")]
 fn sqlite_execute_conn(conn: &Connection, sql: &str, params: &[SqlParam]) -> StoreResult<u64> {
     let changed = conn.execute(sql, rusqlite::params_from_iter(params.iter()))?;
     Ok(u64::try_from(changed).unwrap_or(0))
 }
 
+#[cfg(feature = "sqlite")]
 fn sqlite_query_conn(
     conn: &Connection,
     sql: &str,
@@ -791,6 +799,7 @@ fn sqlite_query_conn(
 
 /// Active transaction handle in [`CivicSqlDb::in_transaction`].
 pub enum SqlTx<'a> {
+    #[cfg(feature = "sqlite")]
     Sqlite {
         tx: &'a rusqlite::Transaction<'a>,
         read_only: bool,
@@ -806,6 +815,7 @@ impl SqlTx<'_> {
     #[must_use]
     pub fn is_postgres(&self) -> bool {
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { .. } => false,
             #[cfg(feature = "postgres")]
             Self::Postgres { .. } => true,
@@ -814,6 +824,7 @@ impl SqlTx<'_> {
 
     pub fn execute(&self, sql: &str, params: &[SqlParam]) -> StoreResult<u64> {
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { tx, read_only } => {
                 if *read_only {
                     return Err(read_only_err());
@@ -838,6 +849,7 @@ impl SqlTx<'_> {
 
     pub fn query_rows(&self, sql: &str, params: &[SqlParam]) -> StoreResult<Vec<SqlRow>> {
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { tx, .. } => sqlite_query_conn(tx, sql, params),
             #[cfg(feature = "postgres")]
             Self::Postgres { client, .. } => {
@@ -890,8 +902,10 @@ pub trait SqlExec {
 }
 
 /// Lightweight adapter over `&rusqlite::Connection` for delegating legacy wrappers.
+#[cfg(feature = "sqlite")]
 pub struct SqliteConnRef<'a>(pub &'a Connection);
 
+#[cfg(feature = "sqlite")]
 impl SqlExec for SqliteConnRef<'_> {
     fn is_postgres(&self) -> bool {
         false
@@ -945,6 +959,7 @@ impl SqlExec for CivicSqlDb {
 /// Portable SQL connection/pool across SQLite (`rusqlite`) and PostgreSQL (`deadpool-postgres`).
 #[derive(Clone)]
 pub enum CivicSqlDb {
+    #[cfg(feature = "sqlite")]
     Sqlite {
         conn: Arc<Mutex<Connection>>,
         read_only: bool,
@@ -956,6 +971,7 @@ pub enum CivicSqlDb {
 impl std::fmt::Debug for CivicSqlDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { read_only, .. } => f
                 .debug_struct("CivicSqlDb::Sqlite")
                 .field("read_only", read_only)
@@ -970,6 +986,7 @@ impl std::fmt::Debug for CivicSqlDb {
 }
 
 impl CivicSqlDb {
+    #[cfg(feature = "sqlite")]
     pub fn open_sqlite(path: &Path) -> StoreResult<Self> {
         let conn = open_connection(path)?;
         Ok(Self::Sqlite {
@@ -978,6 +995,7 @@ impl CivicSqlDb {
         })
     }
 
+    #[cfg(feature = "sqlite")]
     pub fn open_sqlite_readonly(path: &Path) -> StoreResult<Self> {
         let conn = open_readonly_connection(path)?;
         Ok(Self::Sqlite {
@@ -986,6 +1004,7 @@ impl CivicSqlDb {
         })
     }
 
+    #[cfg(feature = "sqlite")]
     #[must_use]
     pub fn from_sqlite_connection(conn: Connection) -> Self {
         Self::Sqlite {
@@ -1018,6 +1037,7 @@ impl CivicSqlDb {
     #[must_use]
     pub fn is_postgres(&self) -> bool {
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { .. } => false,
             #[cfg(feature = "postgres")]
             Self::Postgres { .. } => true,
@@ -1027,6 +1047,7 @@ impl CivicSqlDb {
     #[must_use]
     pub fn is_read_only(&self) -> bool {
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { read_only, .. } => *read_only,
             #[cfg(feature = "postgres")]
             Self::Postgres { read_only, .. } => *read_only,
@@ -1034,6 +1055,7 @@ impl CivicSqlDb {
     }
 
     /// Executes a query directly on `&rusqlite::Connection` without requiring ownership.
+    #[cfg(feature = "sqlite")]
     pub fn query_rows_on_sqlite(
         conn: &Connection,
         sql: &str,
@@ -1047,6 +1069,7 @@ impl CivicSqlDb {
             return Err(read_only_err());
         }
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { conn, .. } => {
                 let guard = conn.lock().map_err(|_| {
                     StoreError::BadRequest(String::from("Mutex da conexão SQLite corrompido."))
@@ -1066,6 +1089,7 @@ impl CivicSqlDb {
             return Err(read_only_err());
         }
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { conn, .. } => {
                 let conn = Arc::clone(conn);
                 tokio::task::spawn_blocking(move || {
@@ -1093,6 +1117,7 @@ impl CivicSqlDb {
             return Err(read_only_err());
         }
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { conn, .. } => {
                 let guard = conn.lock().map_err(|_| {
                     StoreError::BadRequest(String::from("Mutex da conexão SQLite corrompido."))
@@ -1122,6 +1147,7 @@ impl CivicSqlDb {
             return Err(read_only_err());
         }
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { conn, .. } => {
                 let conn = Arc::clone(conn);
                 let sql_owned = sql.to_owned();
@@ -1157,6 +1183,7 @@ impl CivicSqlDb {
 
     pub fn query_rows(&self, sql: &str, params: &[SqlParam]) -> StoreResult<Vec<SqlRow>> {
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { conn, .. } => {
                 let guard = conn.lock().map_err(|_| {
                     StoreError::BadRequest(String::from("Mutex da conexão SQLite corrompido."))
@@ -1184,6 +1211,7 @@ impl CivicSqlDb {
 
     pub async fn query_rows_async(&self, sql: &str, params: &[SqlParam]) -> StoreResult<Vec<SqlRow>> {
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { conn, .. } => {
                 let conn = Arc::clone(conn);
                 let sql_owned = sql.to_owned();
@@ -1233,6 +1261,7 @@ impl CivicSqlDb {
         F: FnOnce(&SqlTx<'_>) -> StoreResult<T>,
     {
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { conn, read_only } => {
                 let mut guard = conn.lock().map_err(|_| {
                     StoreError::BadRequest(String::from("Mutex da conexão SQLite corrompido."))
@@ -1287,6 +1316,7 @@ impl CivicSqlDb {
             return Ok(());
         }
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { conn, .. } => {
                 let guard = conn.lock().map_err(|_| {
                     StoreError::BadRequest(String::from("Mutex da conexão SQLite corrompido."))
@@ -1300,6 +1330,7 @@ impl CivicSqlDb {
     }
 
     /// Runs a closure over `&mut Connection` when in SQLite mode (returns error in PostgreSQL).
+    #[cfg(feature = "sqlite")]
     pub fn with_sqlite_conn<T, F>(&self, f: F) -> StoreResult<T>
     where
         F: FnOnce(&mut Connection) -> StoreResult<T>,
@@ -1323,6 +1354,7 @@ impl CivicSqlDb {
     pub fn pg_pool(&self) -> Option<&Pool> {
         match self {
             Self::Postgres { pool, .. } => Some(pool),
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { .. } => None,
         }
     }
@@ -1343,6 +1375,7 @@ impl CivicSqlDb {
                 );
                 block_on_pg(f(store))?
             }
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { .. } => Err(StoreError::BadRequest(String::from(
                 "Operação exclusiva de PostgreSQL invocada em backend SQLite.",
             ))),
@@ -1362,6 +1395,7 @@ impl CivicSqlDb {
         Fut: std::future::Future<Output = StoreResult<()>> + Send,
     {
         match self {
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { .. } => {
                 #[cfg(not(feature = "postgres"))]
                 let _ = lock_key;
@@ -1426,6 +1460,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn sqlite_crud_and_transactions_work_end_to_end() {
         let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("open mem");

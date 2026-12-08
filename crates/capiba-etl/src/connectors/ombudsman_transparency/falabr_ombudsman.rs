@@ -67,7 +67,7 @@ fn is_falabr_resolved_status(raw_status: &str, valid_dias_resolucao: Option<f64>
 
 /// Streams a Fala.BR e-Ouv CSV in memory, filtering `esfera == Municipal`, discarding all
 /// nominal/demographic/subject fields, and aggregating by `((mun_norm, uf), year)`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(all(test, feature = "sqlite")), allow(dead_code))]
 pub(crate) fn stream_parse_falabr_csv<R: BufRead>(
     reader: &mut R,
     fallback_year: Option<i64>,
@@ -85,7 +85,7 @@ pub(crate) fn stream_parse_falabr_csv<R: BufRead>(
     )
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(all(test, feature = "sqlite")), allow(dead_code))]
 pub(crate) fn stream_parse_falabr_csv_with_adherence<R: BufRead>(
     reader: &mut R,
     fallback_year: Option<i64>,
@@ -242,7 +242,7 @@ pub(crate) fn stream_parse_falabr_csv_with_adherence_and_unattributed<R: BufRead
     Ok((rows_read, municipal_rows))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(all(test, feature = "sqlite")), allow(dead_code))]
 pub(crate) fn persist_falabr_aggregations_db(
     db: &CivicSqlDb,
     agg: &BTreeMap<((String, String), i64), FalabrMunYearAgg>,

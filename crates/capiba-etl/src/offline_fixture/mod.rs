@@ -122,6 +122,7 @@ struct RpaAnalytics {
 }
 
 /// Fixture síncrona 100% determinística offline (exclusiva para testes sem rede).
+#[cfg(feature = "sqlite")]
 pub fn run_offline_fixture(db_path: &Path, static_dir: &Path) -> StoreResult<EtlRunReport> {
     if let Some(parent) = db_path.parent()
         && !parent.as_os_str().is_empty()
@@ -881,7 +882,7 @@ fn build_rpas_geojson(analytics: &[RpaAnalytics]) -> Value {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::db::open_connection;

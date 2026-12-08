@@ -21,6 +21,7 @@ use super::gpkg::{
 /// Enriches a specific municipality's GeoJSON on demand with official **Districts**
 /// (`rpa_or_district`) and **Rural / Census Tracts** (`census_tract`) layers, ensuring full
 /// coverage for interior cities even when `BR_bairros_CD2022.gpkg` covers only urban seat neighborhoods.
+#[cfg(feature = "sqlite")]
 pub async fn ensure_municipality_multilayer_geojson(
     db_path: &Path,
     static_dir: &Path,
@@ -588,6 +589,7 @@ pub struct RuralBatchReport {
 /// Materializes in batch, grouped by UF (reusing one GPKG download per state),
 /// official Districts (`rpa_or_district`) and Urban/Rural Census Tracts (`census_tract`)
 /// for active municipalities or filtered by UF, recording `ibge_malhas_bairros_setores = 'ingested'` provenance.
+#[cfg(feature = "sqlite")]
 pub async fn sync_ibge_multilayer_rural_batch(
     db_path: &Path,
     static_dir: &Path,

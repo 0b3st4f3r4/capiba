@@ -584,7 +584,7 @@ pub async fn sync_cgu_emendas_db(
     persist_cgu_emendas_db(db, &rows, &hash, CGU_EMENDAS_ZIP_URL)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use crate::common::hash::sha256_hex;

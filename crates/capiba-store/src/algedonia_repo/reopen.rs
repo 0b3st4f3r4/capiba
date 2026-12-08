@@ -1,24 +1,37 @@
 //! Reopening resolved signals (`reopen_resolved_signal`) and community/author retractions.
 
 
+#[cfg(feature = "sqlite")]
 use capiba_core::algedonia::{
     DEFAULT_REOPEN_COOLDOWN_SECS, RESPONSE_REVIEW_SLA_DAYS,
 };
+#[cfg(feature = "sqlite")]
 use capiba_core::privacy::sanitize_signal_text;
+#[cfg(feature = "sqlite")]
 use capiba_core::sha256::sha256_hex;
+#[cfg(feature = "sqlite")]
 use chrono::{DateTime, Duration, Utc};
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "sqlite")]
 use serde_json::json;
+#[cfg(feature = "sqlite")]
 use uuid::Uuid;
 
+#[cfg(feature = "sqlite")]
 use super::{
     COMMUNITY_QUORUM_THRESHOLD, SignalTransitionAction, community_attestation_message,
     ensure_valid_transition, get_mediated_entity_profile, validate_substantive_evidence_hash,
 };
+#[cfg(feature = "sqlite")]
 use crate::error::{StoreError, StoreResult};
-use crate::ledger_repo::{LedgerEntryOut, append_event, utc_now_iso};
+use crate::ledger_repo::LedgerEntryOut;
+#[cfg(feature = "sqlite")]
+use crate::ledger_repo::{append_event, utc_now_iso};
+#[cfg(feature = "sqlite")]
 use crate::pqc::verify_ed25519_strict_hex;
+#[cfg(feature = "sqlite")]
 use crate::territory_repo::ensure_verified_active_osc;
 
 #[derive(Debug, Clone, Default)]
@@ -81,6 +94,7 @@ pub struct RetractSignalReceipt {
 }
 
 
+#[cfg(feature = "sqlite")]
 struct ValidatedReopenPrecheck {
     protocol_code: String,
     territory_id: String,
@@ -92,6 +106,7 @@ struct ValidatedReopenPrecheck {
     cit_sig: Option<String>,
 }
 
+#[cfg(feature = "sqlite")]
 fn validate_reopen_preconditions_sqlite(
     conn: &Connection,
     input: &ReopenSignalInput,
@@ -241,6 +256,7 @@ fn validate_reopen_preconditions_sqlite(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn precheck_reopen_signal(
     conn: &Connection,
     input: &ReopenSignalInput,
@@ -298,6 +314,7 @@ pub fn precheck_reopen_signal(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn record_reopen_attestation_only(
     conn: &mut Connection,
     input: &ReopenSignalInput,
@@ -375,6 +392,7 @@ pub fn record_reopen_attestation_only(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn commit_reopen_resolved_signal(
     conn: &mut Connection,
     input: &ReopenSignalInput,
@@ -573,6 +591,7 @@ pub fn commit_reopen_resolved_signal(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn retract_signal(
     conn: &mut Connection,
     input: &RetractSignalInput,

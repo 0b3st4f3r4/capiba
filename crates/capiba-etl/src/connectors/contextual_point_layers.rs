@@ -723,7 +723,7 @@ pub async fn evaluate_contextual_point_layers_for_lakehouse_async(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::ledger_repo::utc_now_iso;

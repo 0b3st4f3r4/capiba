@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use capiba_api::scheduler::{
     FederationJobContext, S2SyncJobContext, backup_custody_and_anchors_once,
-    checkpoint_wal_on_shutdown, checkpoint_wal_on_shutdown_db,
-    spawn_background_jobs_with_store_and_shutdown,
+    checkpoint_wal_on_shutdown_db, spawn_background_jobs_with_store_and_shutdown,
 };
+#[cfg(feature = "sqlite")]
+use capiba_api::scheduler::checkpoint_wal_on_shutdown;
 use capiba_api::security::{is_loopback_bind, validate_startup_secrets};
 use capiba_api::{AppState, create_router};
 use capiba_store::env_file::EnvSource;
@@ -166,6 +167,7 @@ async fn run_server(
     let role_for_shutdown = state.role;
     let custody_backend_for_shutdown = state.custody_ledger.backend_name();
     let db_path_for_shutdown = state.db_path.clone();
+    #[cfg(feature = "sqlite")]
     let identity_db_path_for_shutdown = state.identity_db_path.clone();
     let custody_path_for_shutdown = state.custody_path.clone();
     let federation_for_shutdown = Arc::clone(&state.federation);
@@ -270,6 +272,7 @@ async fn run_server(
     if !role_for_shutdown.is_read_replica() {
         checkpoint_wal_on_shutdown_db(&civic_db_for_shutdown, Some(&db_path_for_shutdown));
     }
+    #[cfg(feature = "sqlite")]
     if !civic_db_for_shutdown.is_postgres()
         && role_for_shutdown.has_identity_db()
         && identity_db_path_for_shutdown != db_path_for_shutdown

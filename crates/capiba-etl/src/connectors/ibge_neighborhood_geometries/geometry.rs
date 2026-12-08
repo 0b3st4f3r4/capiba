@@ -2,7 +2,9 @@
 
 use serde_json::{Value, json};
 
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(super) const SIMPLIFY_EPSILON_DEG: f64 = 0.00035;
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(super) const SIMPLIFY_SETORES_EPSILON_DEG: f64 = 0.00045;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -276,6 +278,7 @@ pub fn simplify_ring(ring: &[[f64; 2]], epsilon: f64) -> Vec<[f64; 2]> {
     dedup
 }
 
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 fn ring_area_and_centroid(ring: &[[f64; 2]]) -> (f64, [f64; 2]) {
     if ring.len() < 3 {
         return (0.0, [0.0, 0.0]);
@@ -302,6 +305,7 @@ fn ring_area_and_centroid(ring: &[[f64; 2]]) -> (f64, [f64; 2]) {
     }
 }
 
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(super) fn simplify_and_centroid(geom: &DecodedGeometry, epsilon: f64) -> Option<(Value, f64, f64)> {
     match geom {
         DecodedGeometry::Polygon(rings) => {

@@ -426,6 +426,7 @@ async fn fetch_municipality_mapas_culturais(
     Ok((all, digest, first_url, truncated))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn import_mapas_culturais_json(
     db_path: &Path,
     json_path: &Path,
@@ -530,6 +531,7 @@ pub fn import_mapas_culturais_json_db(
     Ok(rep)
 }
 
+#[cfg(feature = "sqlite")]
 pub async fn sync_mapas_culturais(
     db_path: &Path,
     uf_filter: Option<&str>,
@@ -730,7 +732,7 @@ pub async fn sync_mapas_culturais_db(
     Ok(rep)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::db::open_connection;

@@ -4,9 +4,12 @@
 use std::collections::{HashMap, HashSet};
 
 use capiba_core::cpf::normalize_pt_ascii;
+#[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
-use capiba_store::sql_db::{SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::sql_db::{SqlExec, SqlParam};
+#[cfg(feature = "sqlite")]
+use capiba_store::sql_db::SqliteConnRef;
 
 pub fn slugify(text: &str) -> String {
     let norm = normalize_pt_ascii(text);
@@ -175,6 +178,7 @@ pub fn resolve_target_municipalities_db(
     Ok(targets)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn resolve_target_municipalities(
     conn: &Connection,
     uf_filter: Option<&str>,
@@ -211,6 +215,7 @@ pub fn find_managing_authority_for_domain_db(
     .and_then(|r| r.get_string(0).ok())
 }
 
+#[cfg(feature = "sqlite")]
 pub fn find_managing_authority_for_domain(
     conn: &Connection,
     mun_tid: &str,
@@ -236,6 +241,7 @@ pub fn find_cmdca_for_municipality_db(db: &impl SqlExec, mun_tid: &str) -> Optio
     .and_then(|r| r.get_string(0).ok())
 }
 
+#[cfg(feature = "sqlite")]
 pub fn find_cmdca_for_municipality(conn: &Connection, mun_tid: &str) -> Option<String> {
     find_cmdca_for_municipality_db(&SqliteConnRef(conn), mun_tid)
 }
@@ -344,6 +350,7 @@ pub fn match_official_bairro_db(
 /// os bairros oficiais (`level = 'neighborhood'`) presentes em toda a subárvore de
 /// `municipality_id` (incluindo estruturas de 2 níveis como Município -> RPA -> Bairro) e
 /// retorna o `territory_id` exato do bairro ou `municipality_id` como fallback seguro.
+#[cfg(feature = "sqlite")]
 pub fn match_official_bairro(
     conn: &Connection,
     municipality_id: &str,
@@ -389,6 +396,7 @@ impl BairroIndex {
         Ok(Self { by_mun })
     }
 
+    #[cfg(feature = "sqlite")]
     pub fn load_for_municipalities(conn: &Connection, mun_ids: &[&str]) -> StoreResult<Self> {
         Self::load_for_municipalities_db(&SqliteConnRef(conn), mun_ids)
     }
@@ -401,7 +409,7 @@ impl BairroIndex {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use capiba_store::db::open_connection;
 

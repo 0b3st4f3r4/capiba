@@ -98,7 +98,7 @@ pub async fn list_domains_handler(
     Ok(Json(items))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use axum::body::Body;

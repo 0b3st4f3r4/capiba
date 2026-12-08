@@ -6,18 +6,24 @@
 //! and are protected against UPDATE/DELETE by SQLite triggers.
 
 use capiba_core::sha256::sha256_hex;
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+#[cfg(feature = "sqlite")]
 use crate::capital_repo::{
     evaluate_qsa_risk_alerts, get_silent_high_value_audit_queue_scoped,
     list_contracts_with_audit_scoped, list_equivocation_certificates,
 };
 use crate::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use crate::ledger_repo::utc_now_iso;
+#[cfg(feature = "sqlite")]
 use crate::routing_repo::{TERRITORY_SUBTREE_SQL, get_territory_ancestry};
-use crate::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use crate::sql_db::{CivicSqlDb, SqlExec, SqlParam};
+#[cfg(feature = "sqlite")]
+use crate::sql_db::SqliteConnRef;
 
 pub const VALID_POLARITIES: &[&str] = &["pain", "pleasure", "info"];
 pub const VALID_CATEGORIES: &[&str] = &[
@@ -137,6 +143,7 @@ pub fn record_algedonic_notification_db(
     Ok(rows > 0)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn record_algedonic_notification(
     conn: &Connection,
     input: &NewAlgedonicNotification<'_>,
@@ -253,6 +260,7 @@ pub fn record_provenance_update_notification_db(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 pub fn record_provenance_update_notification(
     conn: &Connection,
     prev: Option<&PreviousProvenanceSnapshot>,
@@ -306,12 +314,23 @@ pub fn sync_notifications_from_data_db(
             )));
         }
     }
-    db.with_sqlite_conn(|conn| sync_notifications_from_data(conn, territory_id))
+    #[cfg(feature = "sqlite")]
+    {
+        db.with_sqlite_conn(|conn| sync_notifications_from_data(conn, territory_id))
+    }
+    #[cfg(not(feature = "sqlite"))]
+    {
+        let _ = territory_id;
+        Err(StoreError::BadRequest(String::from(
+            "Backend SQLite requer --features sqlite.",
+        )))
+    }
 }
 
 /// Reconciles permanent algedonic notifications from the real data currently stored
 /// in SQLite (provenance, PNCP divergence, QSA, 3* queue, equivocations, and signals).
 /// Fully idempotent by `dedup_key`.
+#[cfg(feature = "sqlite")]
 pub fn sync_notifications_from_data(
     conn: &Connection,
     territory_id: Option<&str>,
@@ -660,6 +679,7 @@ pub fn sync_notifications_from_data(
     Ok(created)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_algedonic_notifications(
     conn: &Connection,
     q: &NotificationQuery<'_>,

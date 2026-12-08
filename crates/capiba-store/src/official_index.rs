@@ -9,12 +9,15 @@ use capiba_core::reputation::{
     SCALE, STRONG_OUTCOMES_THRESHOLD_PPM, adaptive_uncertainty_half_width_ppm,
     compute_loa_material_floor, compute_official_outcome_index, evaluate_triad_bands,
 };
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::comparison_repo::classify_population_size_tier;
+#[cfg(feature = "sqlite")]
 use crate::error::StoreResult;
 use crate::reputation_repo::ppm_to_pct_opt;
+#[cfg(feature = "sqlite")]
 use crate::routing_repo::get_territory_ancestry;
 
 /// Official indicator keys queried to compose the 2nd Transparent Index and fiscal co-indicator.
@@ -514,6 +517,7 @@ pub(crate) fn select_peer_mortality_prior_x100(
 
 /// Resolves the indicator inheritance chain capped at the municipality level, plus the
 /// reference territory for LOA budget execution and official source provenance.
+#[cfg(feature = "sqlite")]
 fn resolve_territory_indicator_chain(
     conn: &Connection,
     territory_id: &str,
@@ -544,6 +548,7 @@ fn resolve_territory_indicator_chain(
     Ok((indicator_chain, prov_and_loa_tid))
 }
 
+#[cfg(feature = "sqlite")]
 fn load_territory_official_indicators(
     conn: &Connection,
     indicator_chain: &[String],
@@ -689,6 +694,7 @@ pub(crate) fn summarize_loa_execution_rows(
     }
 }
 
+#[cfg(feature = "sqlite")]
 fn load_latest_loa_execution(conn: &Connection, territory_id: &str) -> StoreResult<LatestLoaSummary> {
     let latest_fy: Option<i64> = conn
         .query_row(
@@ -740,6 +746,7 @@ fn load_latest_loa_execution(conn: &Connection, territory_id: &str) -> StoreResu
     Ok(summarize_loa_execution_rows(fy, rows))
 }
 
+#[cfg(feature = "sqlite")]
 fn load_territory_provenance_counts(
     conn: &Connection,
     territory_id: &str,
@@ -852,6 +859,7 @@ pub(crate) fn build_epistemic_blind_spot_from_counts(
     })
 }
 
+#[cfg(feature = "sqlite")]
 fn load_territory_provenance_by_source(
     conn: &Connection,
     territory_id: &str,
@@ -879,6 +887,7 @@ fn load_territory_provenance_by_source(
     Ok(map)
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn sqlite_public_facilities_has_metadata(conn: &Connection) -> StoreResult<bool> {
     let mut pragma = conn.prepare("PRAGMA table_info(public_facilities)")?;
     let cols: Vec<String> = pragma
@@ -889,6 +898,7 @@ pub(crate) fn sqlite_public_facilities_has_metadata(conn: &Connection) -> StoreR
 
 /// SQLite predicate to keep only active facilities (excluding INEP schools/daycares marked
 /// `paralisada`/`extinta`, while keeping UBS/CAPS/cultural spaces and legacy schemas without `metadata_json`).
+#[cfg(feature = "sqlite")]
 pub(crate) fn sqlite_active_facilities_filter(
     conn: &Connection,
     table_alias: Option<&str>,
@@ -909,6 +919,7 @@ pub(crate) fn sqlite_active_facilities_filter(
     ))
 }
 
+#[cfg(feature = "sqlite")]
 fn load_facility_counts_by_surface(
     conn: &Connection,
     territory_id: &str,
@@ -1676,6 +1687,7 @@ fn collect_threshold_penumbra_axes(
     out
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn compute_official_outcome_bundle(
     conn: &Connection,
     territory_id: &str,
@@ -1809,6 +1821,7 @@ pub(crate) fn compute_official_outcome_bundle(
     }))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn evaluate_official_outcome_index(
     conn: &Connection,
     territory_id: Option<&str>,
@@ -1933,7 +1946,7 @@ fn enrich_blind_spot_with_equity(
     Some(bs)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

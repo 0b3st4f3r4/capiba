@@ -563,7 +563,7 @@ pub async fn sync_senappen_sisdepen_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::db::{init_schema, open_connection};

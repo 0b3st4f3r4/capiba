@@ -84,6 +84,7 @@ pub struct NationalEtlReport {
 }
 
 /// Activates all Brazilian municipalities with population (IBGE Censo 2022) >= `min_population`.
+#[cfg(feature = "sqlite")]
 pub async fn activate_municipalities_above_population(
     db_path: &Path,
     static_dir: &Path,
@@ -281,6 +282,7 @@ fn insert_censo_indicator(
 /// Builds the complete **Brazil National Database** (27 UFs + up to 5,571 IBGE municipalities +
 /// official Censo 2022 metrics + state GeoJSON meshes + pre-activated >=100k cities & capitals +
 /// hybrid PQC `ed25519+ml-dsa-65` Merkle checkpoint).
+#[cfg(feature = "sqlite")]
 pub async fn run_national_brazil_etl(
     db_path: &Path,
     static_dir: &Path,
@@ -297,6 +299,7 @@ pub async fn run_national_brazil_etl(
 }
 
 /// Runs the Brazil National ETL with explicit [`NationalEtlRunOptions`].
+#[cfg(feature = "sqlite")]
 pub async fn run_national_brazil_etl_with_options(
     db_path: &Path,
     static_dir: &Path,

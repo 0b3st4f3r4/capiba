@@ -9,23 +9,24 @@ description = "Capiba Axum HTTP server serving REST API, PQC public key, static 
 workspace = true
 
 [features]
-default = []
+default = ["sqlite"]
+sqlite = ["dep:rusqlite", "capiba-store/sqlite", "capiba-lakehouse/sqlite", "capiba-etl/sqlite"]
 postgres = ["capiba-store/postgres", "capiba-lakehouse/postgres", "capiba-etl/postgres"]
 
 [dependencies]
 axum.workspace = true
 base64 = "0.22"
 capiba-core = { path = "../capiba-core" }
-capiba-etl = { path = "../capiba-etl" }
+capiba-etl = { path = "../capiba-etl", default-features = false }
 capiba-federation = { path = "../capiba-federation" }
-capiba-lakehouse = { path = "../capiba-lakehouse", features = ["iceberg-arrow", "mvt-pmtiles"] }
+capiba-lakehouse = { path = "../capiba-lakehouse", default-features = false, features = ["local-fs", "geo", "graph", "vector", "iceberg-arrow", "mvt-pmtiles"] }
 capiba-stoch = { path = "../capiba-stoch" }
-capiba-store = { path = "../capiba-store" }
+capiba-store = { path = "../capiba-store", default-features = false }
 chrono.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 reqwest.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, optional = true }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

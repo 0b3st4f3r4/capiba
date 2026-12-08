@@ -4,10 +4,13 @@ use std::collections::BTreeMap;
 
 use capiba_core::ledger::{
     ChainVerification, GENESIS_HASH, LedgerRecord, compute_entry_hash, compute_merkle_root,
-    verify_records, verify_records_from,
+    verify_records,
 };
+#[cfg(feature = "sqlite")]
+use capiba_core::ledger::verify_records_from;
 use capiba_core::sha256::sha256_hex;
 use chrono::Utc;
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,7 +20,9 @@ use crate::pqc::{
     HYBRID_SIGNATURE_SCHEME, HybridKeypair, HybridSignatureEnvelope, PQC_KEY_EPOCH_EVENT_TYPE,
     PqcKeyEpoch, verify_with_key_epochs,
 };
-use crate::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use crate::sql_db::{CivicSqlDb, SqlExec, SqlParam};
+#[cfg(feature = "sqlite")]
+use crate::sql_db::SqliteConnRef;
 
 const PG_LEDGER_XACT_LOCK_KEY: i64 = 7_242_001;
 
@@ -172,6 +177,7 @@ pub fn append_event_db(
     db.in_transaction(|tx| append_event_tx(tx, event_type, entity_id, payload, created_at))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn append_event(
     conn: &Connection,
     event_type: &str,
@@ -215,6 +221,7 @@ pub fn verify_chain_db(db: &impl SqlExec) -> StoreResult<ChainVerification> {
     Ok(verify_records(&records))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn verify_chain(conn: &Connection) -> StoreResult<ChainVerification> {
     verify_chain_db(&SqliteConnRef(conn))
 }
@@ -321,6 +328,7 @@ pub fn create_signed_checkpoint_db(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn create_signed_checkpoint(
     conn: &Connection,
     external_anchor_ref: Option<&str>,
@@ -335,6 +343,7 @@ pub fn create_signed_checkpoint(
     )
 }
 
+#[cfg(feature = "sqlite")]
 pub fn latest_checkpoint(conn: &Connection) -> StoreResult<Option<LedgerCheckpointOut>> {
     let row = conn
         .query_row(
@@ -364,6 +373,7 @@ pub fn latest_checkpoint(conn: &Connection) -> StoreResult<Option<LedgerCheckpoi
 
 /// Verifies only the delta of `audit_ledger` since the last signed checkpoint,
 /// avoiding synchronous O(N) scans on healthchecks and mutations.
+#[cfg(feature = "sqlite")]
 pub fn verify_chain_incremental(conn: &Connection) -> StoreResult<IncrementalLedgerVerification> {
     let Some(cp) = latest_checkpoint(conn)? else {
         let ver = verify_chain(conn)?;
@@ -547,6 +557,7 @@ pub fn record_pqc_key_epoch_tx(
     Ok(epoch)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn record_pqc_key_epoch(
     conn: &Connection,
     kp: &HybridKeypair,
@@ -583,11 +594,13 @@ pub fn list_pqc_key_epochs_db(db: &impl SqlExec) -> StoreResult<Vec<PqcKeyEpoch>
     Ok(out)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_pqc_key_epochs(conn: &Connection) -> StoreResult<Vec<PqcKeyEpoch>> {
     list_pqc_key_epochs_db(&SqliteConnRef(conn))
 }
 
 /// Lists signed Merkle checkpoints chronologically (`id ASC`), bounded by `limit`.
+#[cfg(feature = "sqlite")]
 pub fn list_checkpoints(conn: &Connection, limit: usize) -> StoreResult<Vec<LedgerCheckpointOut>> {
     let clamped = i64::try_from(limit.clamp(1, 5_000)).unwrap_or(1_000);
     let mut stmt = conn.prepare(
@@ -618,6 +631,7 @@ pub fn list_checkpoints(conn: &Connection, limit: usize) -> StoreResult<Vec<Ledg
 
 /// Returns the full Merkle proof bundle + range entries for a checkpoint
 /// for zero-trust client-side verification in `capiba_wasm.wasm`.
+#[cfg(feature = "sqlite")]
 pub fn get_checkpoint_proof(
     conn: &Connection,
     checkpoint_id: i64,
@@ -711,6 +725,7 @@ pub fn get_checkpoint_proof(
 }
 
 /// Exports an append-only batch of sanitized public events (zero PII) for the Iceberg Silver layer.
+#[cfg(feature = "sqlite")]
 pub fn export_public_cdc_since(
     conn: &Connection,
     last_exported_seq: i64,
@@ -747,7 +762,7 @@ pub fn export_public_cdc_since(
     Ok((entries, has_more))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod checkpoint_sig_tests {
     use super::*;
     use crate::db::{init_schema, open_connection};

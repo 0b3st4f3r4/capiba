@@ -2,6 +2,7 @@
 //! with strict `.leg.br` institutional domain validation).
 
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "sqlite")]
 use std::path::Path;
 
 use capiba_store::error::{StoreError, StoreResult};
@@ -27,6 +28,7 @@ pub struct SenadoIngestReport {
     pub payload_sha256: Option<String>,
 }
 
+#[cfg(feature = "sqlite")]
 pub async fn ingest_senado_mandates(
     db_path: &Path,
     online: bool,
@@ -285,7 +287,7 @@ pub(crate) fn persist_senado_atual_payload_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

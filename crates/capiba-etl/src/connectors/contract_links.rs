@@ -783,7 +783,7 @@ pub(crate) fn compute_contract_tail_quantiles_tx(
     Ok(upserted)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use std::path::Path;
     use super::*;

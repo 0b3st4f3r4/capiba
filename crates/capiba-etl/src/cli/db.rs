@@ -45,8 +45,18 @@ pub fn open_cli_db(postgres_url: Option<&str>, db_path: &Path) -> Result<(CivicS
             ));
         }
     }
-    let db = CivicSqlDb::open_sqlite(db_path).map_err(|e| e.to_string())?;
-    Ok((db, db_path.display().to_string()))
+    #[cfg(feature = "sqlite")]
+    {
+        let db = CivicSqlDb::open_sqlite(db_path).map_err(|e| e.to_string())?;
+        Ok((db, db_path.display().to_string()))
+    }
+    #[cfg(not(feature = "sqlite"))]
+    {
+        let _ = db_path;
+        Err(String::from(
+            "Backend SQLite indisponível (compilado sem `--features sqlite`); informe --postgres-url ou CAPIBA_POSTGRES_URL.",
+        ))
+    }
 }
 
 /// Opens the identity vault database (PostgreSQL if configured, otherwise SQLite at `identity_db_path`).
@@ -77,12 +87,23 @@ pub fn open_identity_cli_db(
             ));
         }
     }
-    let Some(id_path) = identity_db_path else {
-        return Err(String::from(
-            "Informe --identity-db <identity_db> ou --identity-postgres-url <url>",
-        ));
-    };
-    let id_conn = capiba_store::db::open_identity_connection(id_path).map_err(|e| e.to_string())?;
-    let db = CivicSqlDb::from_sqlite_connection(id_conn);
-    Ok((db, id_path.display().to_string()))
+    #[cfg(feature = "sqlite")]
+    {
+        let Some(id_path) = identity_db_path else {
+            return Err(String::from(
+                "Informe --identity-db <identity_db> ou --identity-postgres-url <url>",
+            ));
+        };
+        let id_conn =
+            capiba_store::db::open_identity_connection(id_path).map_err(|e| e.to_string())?;
+        let db = CivicSqlDb::from_sqlite_connection(id_conn);
+        Ok((db, id_path.display().to_string()))
+    }
+    #[cfg(not(feature = "sqlite"))]
+    {
+        let _ = identity_db_path;
+        Err(String::from(
+            "Backend SQLite de identidade indisponível (compilado sem `--features sqlite`); informe --identity-postgres-url ou CAPIBA_IDENTITY_POSTGRES_URL.",
+        ))
+    }
 }

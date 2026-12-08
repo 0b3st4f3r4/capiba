@@ -25,8 +25,10 @@ use capiba_etl::lakehouse_sync::sync_lakehouse_from_db;
 use capiba_etl::national::orchestrator::{
     ActivateMunicipalityInput, NationalEtlRunOptions, activate_municipalities_above_population_db,
     activate_municipality_db, run_national_brazil_etl_db_with_options,
-    run_national_brazil_etl_with_options, sync_ibge_national_catalog_db,
+    sync_ibge_national_catalog_db,
 };
+#[cfg(feature = "sqlite")]
+use capiba_etl::national::orchestrator::run_national_brazil_etl_with_options;
 use capiba_store::sql_db::CivicSqlDb;
 use serde_json::json;
 
@@ -217,17 +219,26 @@ pub async fn dispatch(
                 )
                 .await
             } else {
-                if !opts.explicit_db_path {
-                    opts.etl.db_path = PathBuf::from("data/capiba_brasil.db");
+                #[cfg(feature = "sqlite")]
+                {
+                    if !opts.explicit_db_path {
+                        opts.etl.db_path = PathBuf::from("data/capiba_brasil.db");
+                    }
+                    drop(db);
+                    run_national_brazil_etl_with_options(
+                        &opts.etl.db_path,
+                        &opts.etl.static_dir,
+                        run_opts,
+                        &opts.etl.signing_seed,
+                    )
+                    .await
                 }
-                drop(db);
-                run_national_brazil_etl_with_options(
-                    &opts.etl.db_path,
-                    &opts.etl.static_dir,
-                    run_opts,
-                    &opts.etl.signing_seed,
-                )
-                .await
+                #[cfg(not(feature = "sqlite"))]
+                {
+                    Err(capiba_store::error::StoreError::BadRequest(String::from(
+                        "Backend SQLite indisponível (compilado sem `--features sqlite`).",
+                    )))
+                }
             };
             emit_json_result(etl_res, "Erro no ETL Nacional Brasil")
         }

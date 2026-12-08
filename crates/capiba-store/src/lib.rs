@@ -1,7 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! SQLite persistence layer (`bundled`, WAL mode), hybrid PQC cryptography (`ed25519+ml-dsa-65`)
+//! Persistence layer (`sqlite` WAL mode and/or `postgres`), hybrid PQC cryptography (`ed25519+ml-dsa-65`)
 //! + Argon2id, and Capiba domain repositories.
+
+#[cfg(not(any(feature = "sqlite", feature = "postgres")))]
+compile_error!(
+    "capiba-store requires at least one database backend feature: `sqlite` or `postgres`."
+);
 
 pub mod algedonia_repo;
 pub mod auth_repo;
@@ -26,10 +31,11 @@ pub mod reputation_repo;
 pub mod routing_repo;
 pub mod safe_channel_repo;
 pub mod sql_db;
+#[cfg(feature = "sqlite")]
 pub mod sqlite_adapter;
 pub mod territory_repo;
 pub mod vault_repo;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 #[path = "lib_tests.rs"]
 mod tests;

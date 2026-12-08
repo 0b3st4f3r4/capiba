@@ -80,8 +80,10 @@ pub fn resolve_trusted_bundle_signers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "sqlite")]
     use capiba_etl::corpus_bundle::{apply_corpus_bundle_db, export_corpus_bundle_db};
     use capiba_store::pqc::HybridKeypair;
+    #[cfg(feature = "sqlite")]
     use capiba_store::sql_db::CivicSqlDb;
 
     #[test]
@@ -151,6 +153,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn apply_corpus_bundle_cli_path_cryptographically_rejects_unsigned_bundle_when_trusted_pk_configured() {
         let kp = HybridKeypair::from_seed_material("wave2a-e2e-trusted").expect("kp");

@@ -9,7 +9,7 @@ description = "Lakehouse Público Estocológico Zero-PII: Bronze CAS, Apache Ice
 workspace = true
 
 [features]
-default = ["local-fs", "geo", "graph", "vector"]
+default = ["local-fs", "geo", "graph", "vector", "sqlite"]
 local-fs = []
 geo = []
 graph = []
@@ -17,6 +17,7 @@ vector = []
 iceberg-arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:parquet"]
 s3-object-store = ["dep:object_store", "dep:bytes"]
 mvt-pmtiles = ["dep:flate2"]
+sqlite = ["dep:rusqlite", "capiba-store/sqlite"]
 postgres = ["capiba-store/postgres"]
 
 [dependencies]
@@ -25,14 +26,14 @@ arrow-schema = { version = "60", optional = true }
 bytes = { version = "1", optional = true }
 capiba-core = { path = "../capiba-core" }
 capiba-stoch = { path = "../capiba-stoch" }
-capiba-store = { path = "../capiba-store" }
+capiba-store = { path = "../capiba-store", default-features = false }
 chrono.workspace = true
 flate2 = { version = "1", optional = true }
 hex.workspace = true
 object_store = { version = "0.11", default-features = false, features = ["aws"], optional = true }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"], optional = true }
 reqwest.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

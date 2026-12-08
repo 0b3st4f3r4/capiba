@@ -8,7 +8,7 @@ use crate::common::parse_decimal_to_cents;
 mod compras_gov;
 mod pgfn_debt;
 mod tcu_certificates;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests;
 mod transferegov_extra;
 

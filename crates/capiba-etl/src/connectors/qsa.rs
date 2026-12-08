@@ -6,10 +6,13 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use capiba_core::cpf::normalize_pt_ascii;
+#[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
+#[cfg(feature = "sqlite")]
+use capiba_store::sql_db::SqliteConnRef;
 use capiba_store::territory_repo::upsert_data_provenance_db;
 use chrono::{Datelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -282,6 +285,7 @@ pub struct QsaSyncReport {
 }
 
 /// Sincroniza QSA real da Receita Federal exclusivamente para os CNPJs já presentes em `contractors`.
+#[cfg(feature = "sqlite")]
 pub async fn sync_qsa_for_contractors(
     db_path: &Path,
     online: bool,
@@ -486,6 +490,7 @@ pub fn compute_qsa_partner_doc_hash(partner_name: &str, doc_masked: Option<&str>
     sha256_hex(doc_sig.as_bytes())
 }
 
+#[cfg(feature = "sqlite")]
 #[allow(dead_code)]
 pub(crate) fn persist_qsa_company_result(
     tx: &Connection,
@@ -1159,7 +1164,7 @@ pub async fn sync_rfb_qsa_bulk_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

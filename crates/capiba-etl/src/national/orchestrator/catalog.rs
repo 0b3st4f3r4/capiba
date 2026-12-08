@@ -1,11 +1,15 @@
 //! Static 27-state definitions, hub-city fallback catalog, and IBGE national municipality catalog sync.
 
+#[cfg(feature = "sqlite")]
 use std::path::Path;
 
+#[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqliteConnRef};
+use capiba_store::sql_db::{CivicSqlDb, SqlExec};
+#[cfg(feature = "sqlite")]
+use capiba_store::sql_db::SqliteConnRef;
 use capiba_store::territory_repo::{count_municipalities_catalog_db, upsert_catalog_entry_db};
 use serde_json::Value;
 
@@ -134,11 +138,13 @@ pub fn seed_fallback_municipalities_catalog_db(db: &impl SqlExec) -> StoreResult
 }
 
 /// SQLite-compatible wrapper for `seed_fallback_municipalities_catalog_db`.
+#[cfg(feature = "sqlite")]
 pub fn seed_fallback_municipalities_catalog(conn: &Connection) -> StoreResult<usize> {
     seed_fallback_municipalities_catalog_db(&SqliteConnRef(conn))
 }
 
 /// Synchronizes the **5,570 Brazilian municipalities** directly from IBGE's official Localidades API.
+#[cfg(feature = "sqlite")]
 pub async fn sync_ibge_national_catalog(db_path: &Path, online: bool) -> StoreResult<usize> {
     let db = CivicSqlDb::open_sqlite(db_path)?;
     sync_ibge_national_catalog_db(&db, online).await

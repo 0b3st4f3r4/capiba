@@ -101,6 +101,7 @@ impl IntoResponse for ApiError {
             StoreError::Conflict(m) => {
                 (StatusCode::CONFLICT, Json(json!({ "detail": m }))).into_response()
             }
+            #[cfg(feature = "sqlite")]
             StoreError::Db(e) => {
                 tracing::error!(error = %e, "Erro interno SQLite");
                 (

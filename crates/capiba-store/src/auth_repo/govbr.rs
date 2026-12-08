@@ -1,25 +1,36 @@
 //! Login Unico Gov.br (OAuth2 / OIDC + PKCE S256) state and pending registration lifecycle.
 
+#[cfg(feature = "sqlite")]
 use capiba_core::cpf::{
     RawCpf, hash_address, hash_email, mask_email, normalize_and_validate_email, normalize_cep,
 };
+#[cfg(feature = "sqlite")]
 use capiba_core::sha256::{sha256, sha256_hex};
+#[cfg(feature = "sqlite")]
 use chrono::{Duration, Utc};
 use rand::RngCore;
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
+#[cfg(feature = "sqlite")]
 use serde_json::{Value, json};
+#[cfg(feature = "sqlite")]
 use uuid::Uuid;
 
+use super::CitizenAccount;
+#[cfg(feature = "sqlite")]
 use super::{
-    CitizenAccount, GOVBR_PENDING_TTL_SECS, GOVBR_STATE_TTL_SECS, create_session,
+    GOVBR_PENDING_TTL_SECS, GOVBR_STATE_TTL_SECS, create_session,
     derive_city_and_uf_from_territory, ensure_email_available, generate_session_token,
     normalize_and_validate_public_exposure, resolve_address_to_territory, row_to_account,
     validate_reference_facility,
 };
 use crate::env_file::{EnvSource, get_env_var};
+#[cfg(feature = "sqlite")]
 use crate::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use crate::ledger_repo::utc_now_iso;
+#[cfg(feature = "sqlite")]
 use crate::pqc::{derive_cpf_lookup_argon2id, hash_password_argon2id};
 
 // ---------------------------------------------------------------------------
@@ -71,6 +82,7 @@ pub(crate) fn sanitize_return_to(raw: &str) -> String {
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub fn create_govbr_oauth_state(
     id_conn: &Connection,
     return_to: &str,
@@ -103,6 +115,7 @@ pub fn create_govbr_oauth_state(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn consume_govbr_oauth_state(
     id_conn: &Connection,
     state: &str,
@@ -172,6 +185,7 @@ pub enum GovBrLoginOutcome {
     },
 }
 
+#[cfg(feature = "sqlite")]
 pub fn resolve_or_prepare_govbr_login(
     id_conn: &Connection,
     claims: GovBrClaimsInput,
@@ -314,6 +328,7 @@ pub fn resolve_or_prepare_govbr_login(
     })
 }
 
+#[cfg(feature = "sqlite")]
 struct GovBrPendingSignupRow {
     cpf_hash: String,
     cpf_masked: String,
@@ -327,6 +342,7 @@ struct GovBrPendingSignupRow {
     consumed_at: Option<String>,
 }
 
+#[cfg(feature = "sqlite")]
 fn load_govbr_pending_row(
     id_conn: &Connection,
     token_hash: &str,
@@ -356,6 +372,7 @@ fn load_govbr_pending_row(
     Ok(row)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_govbr_pending_signup_preview(
     id_conn: &Connection,
     pending_token: &str,
@@ -403,6 +420,7 @@ pub struct CompleteGovBrRegistrationInput {
     pub public_exposure_relationship: Option<String>,
 }
 
+#[cfg(feature = "sqlite")]
 pub fn complete_govbr_registration(
     id_conn: &Connection,
     pub_conn: &Connection,

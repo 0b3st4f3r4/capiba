@@ -56,6 +56,7 @@ use capiba_store::ports::TerritoryStorePort;
 use capiba_store::postgres_adapter::PostgresCivicStore;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
+#[cfg(feature = "sqlite")]
 use capiba_store::reputation_repo::{
     refresh_all_territory_stoch_snapshots, refresh_territory_stoch_snapshot,
 };
@@ -815,15 +816,24 @@ async fn ensure_snapshots_populated(db: &CivicSqlDb) -> StoreResult<()> {
                 let _ = pg_store.refresh_all_snapshots(None).await?;
             }
         } else {
-            let db_clone = db.clone();
-            tokio::task::spawn_blocking(move || -> StoreResult<()> {
-                db_clone.with_sqlite_conn(|conn| {
-                    let _ = refresh_all_territory_stoch_snapshots(conn, None)?;
-                    Ok(())
+            #[cfg(feature = "sqlite")]
+            {
+                let db_clone = db.clone();
+                tokio::task::spawn_blocking(move || -> StoreResult<()> {
+                    db_clone.with_sqlite_conn(|conn| {
+                        let _ = refresh_all_territory_stoch_snapshots(conn, None)?;
+                        Ok(())
+                    })
                 })
-            })
-            .await
-            .map_err(|e| StoreError::BadRequest(format!("Erro ao atualizar snapshots: {e}")))??;
+                .await
+                .map_err(|e| StoreError::BadRequest(format!("Erro ao atualizar snapshots: {e}")))??;
+            }
+            #[cfg(not(feature = "sqlite"))]
+            {
+                return Err(StoreError::BadRequest(String::from(
+                    "Backend SQLite requer --features sqlite.",
+                )));
+            }
         }
     } else {
         let limit = capiba_store::env_file::get_env_var("CAPIBA_LAKEHOUSE_SYNC_SNAPSHOT_LIMIT")
@@ -858,17 +868,27 @@ async fn ensure_snapshots_populated(db: &CivicSqlDb) -> StoreResult<()> {
                 }
             }
         } else {
-            let db_clone = db.clone();
-            tokio::task::spawn_blocking(move || -> StoreResult<()> {
-                db_clone.with_sqlite_conn(|conn| {
-                    for tid in &ids {
-                        refresh_territory_stoch_snapshot(conn, tid)?;
-                    }
-                    Ok(())
+            #[cfg(feature = "sqlite")]
+            {
+                let db_clone = db.clone();
+                tokio::task::spawn_blocking(move || -> StoreResult<()> {
+                    db_clone.with_sqlite_conn(|conn| {
+                        for tid in &ids {
+                            refresh_territory_stoch_snapshot(conn, tid)?;
+                        }
+                        Ok(())
+                    })
                 })
-            })
-            .await
-            .map_err(|e| StoreError::BadRequest(format!("Erro ao atualizar snapshots: {e}")))??;
+                .await
+                .map_err(|e| StoreError::BadRequest(format!("Erro ao atualizar snapshots: {e}")))??;
+            }
+            #[cfg(not(feature = "sqlite"))]
+            {
+                let _ = ids;
+                return Err(StoreError::BadRequest(String::from(
+                    "Backend SQLite requer --features sqlite.",
+                )));
+            }
         }
     }
     Ok(())
@@ -892,6 +912,7 @@ pub async fn sync_lakehouse_from_db(
 /// Sincroniza integralmente o Lakehouse local (Bronze CAS, Silver/Gold Iceberg + Parquet,
 /// PMTiles v3 e Índice Vetorial Híbrido sanitizado) usando o embedder configurado no ambiente
 /// ou [`DeterministicHashEmbedder`] determinístico por padrão.
+#[cfg(feature = "sqlite")]
 pub async fn sync_lakehouse(
     db_path: &Path,
     static_dir: &Path,
@@ -905,6 +926,7 @@ pub async fn sync_lakehouse(
 }
 
 /// Sincroniza integralmente o Lakehouse local utilizando um [`EmbeddingPort`] explícito.
+#[cfg(feature = "sqlite")]
 pub async fn sync_lakehouse_with_embedder(
     db_path: &Path,
     static_dir: &Path,
@@ -3339,6 +3361,7 @@ mod tests {
         assert!(allowed.text().contains("merenda escolar"));
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn sync_lakehouse_runs_end_to_end_on_offline_fixture() {
         let tmp = std::env::temp_dir().join(format!("capiba_etl_lk_sync_{}", std::process::id()));
@@ -3386,6 +3409,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn sync_lakehouse_materializes_multiyear_trajectories_external_theta_and_splitting_diagnostics() {
         let tmp = std::env::temp_dir().join(format!("capiba_etl_lk_wave1c_{}", std::process::id()));
@@ -3552,6 +3576,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn sync_lakehouse_enriches_amendments_facilities_mandates_sanctions_and_indicators() {
         let tmp = std::env::temp_dir().join(format!("capiba_etl_lk_enrich_{}", std::process::id()));
@@ -3612,6 +3637,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn dca_committed_emits_reserve_unknown_and_trajectory_prevents_lookahead_or_operator_jump() {
         let tmp = std::env::temp_dir().join(format!("capiba_etl_lk_wave2a_{}", std::process::id()));
@@ -3959,6 +3985,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn expired_cgu_sanction_emits_no_vector_alert_or_brier_flag() {
         let tmp = std::env::temp_dir().join(format!("capiba_etl_sanc_exp_{}", std::process::id()));
@@ -4090,6 +4117,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn retrospective_vital_recovery_is_not_locked_absorbed_and_rreo_liquidated_fallback() {
         let tmp = std::env::temp_dir().join(format!("capiba_sync_3c_{}", std::process::id()));
@@ -4173,6 +4201,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn wave7a_signed_loa_overcommit_multisat_theta_and_proxy_carry_forward_work() {
         let tmp = std::env::temp_dir().join(format!("capiba_sync_7a_{}", std::process::id()));
@@ -4246,6 +4275,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn gold_regional_rollups_export_preserves_transversal_meshes_and_interstate_consortia() {
         let tmp = std::env::temp_dir().join(format!("capiba_sync_reg_rollup_{}", std::process::id()));
@@ -4362,6 +4392,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn phase3_sync_materializes_contextual_points_ibge_bridge_and_qd_public_documents() {
         use capiba_lakehouse::bronze::LocalFsBronzeCas;

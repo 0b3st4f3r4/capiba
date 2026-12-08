@@ -1,13 +1,17 @@
 //! Database persistence and batch orchestration for PNCP contracts and Receita Federal QSA enrichment.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "sqlite")]
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
+#[cfg(feature = "sqlite")]
+use capiba_store::sql_db::SqliteConnRef;
 use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_db};
 use chrono::{Datelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -125,6 +129,7 @@ fn resolve_contract_authority_unit_db(
 /// (integer cents `i64`, `ON CONFLICT(id) DO UPDATE` preserving all FKs).
 ///
 /// Returns `(contractors_upserted, contracts_upserted)`.
+#[cfg(feature = "sqlite")]
 pub fn persist_city_pncp_contracts(
     tx: &Connection,
     mun_tid: &str,
@@ -692,6 +697,7 @@ async fn enrich_qsa_stage_db(
 /// triggers Receita Federal QSA lookups (with polite rate limiting) for the top `top_qsa_per_city`
 /// highest-value contracted CNPJs per city, persisting `contractor_partners_qsa` and `rfb_qsa`
 /// provenance.
+#[cfg(feature = "sqlite")]
 pub async fn sync_pncp_and_qsa(
     db_path: &Path,
     online: bool,

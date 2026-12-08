@@ -178,6 +178,7 @@ fn ingest_votes_zip_tx(
     Ok(stats)
 }
 
+#[cfg(feature = "sqlite")]
 pub async fn sync_tse_cycles(
     db_path: &Path,
     raw_cache_dir: &Path,
@@ -520,6 +521,7 @@ fn verify_zip_sha256(
 /// with strict `SHA-256` verification prior to opening any database transaction, updating
 /// `mandates`, `mandate_territory_votes`, Zero-PII cross-references on `contractors`/`public_contracts`,
 /// `territory_indicators`, `territory_data_provenance`, and `audit_ledger`.
+#[cfg(feature = "sqlite")]
 pub fn sync_tse_dump(
     db_path: &Path,
     input: &TseDumpSyncInput<'_>,
@@ -803,6 +805,7 @@ fn ingest_votes_dataset_db(
 /// Imports an official `consulta_cand_{YEAR}.csv` file (supporting 2020/2022/2024/2026,
 /// elected + alternates, and `ended`/`in_office`/`elected_transition_2027` status classification
 /// with real `term_start`/`term_end` dates).
+#[cfg(feature = "sqlite")]
 pub fn import_tse_candidates_csv(db_path: &Path, csv_path: &Path) -> StoreResult<BatchImportReport> {
     let db = CivicSqlDb::open_sqlite(db_path)?;
     import_tse_candidates_csv_db(&db, csv_path)

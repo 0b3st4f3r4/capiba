@@ -2,23 +2,28 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+#[cfg(feature = "sqlite")]
 use capiba_core::reputation::DEFAULT_MIN_QUORUM;
 use capiba_stoch::math::{epistemic, kish_design_effect};
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(feature = "sqlite")]
 use crate::capital_repo::evaluate_qsa_risk_alerts;
 use crate::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use crate::ledger_repo::utc_now_iso;
 use crate::official_index::{
     EpistemicBlindSpotOut, OfficialOutcomeBundle, OfficialOutcomeIndexOut,
-    compute_official_outcome_bundle,
 };
+#[cfg(feature = "sqlite")]
+use crate::official_index::compute_official_outcome_bundle;
 use crate::regional_repo::uf_id_to_macroregion_id;
-use crate::reputation_repo::{
-    ReputationMetricsOut, compute_metrics_for_signals, signal_ids_for_entity,
-};
+use crate::reputation_repo::ReputationMetricsOut;
+#[cfg(feature = "sqlite")]
+use crate::reputation_repo::{compute_metrics_for_signals, signal_ids_for_entity};
 
 pub(crate) const COMPARISON_SCALE_PPM: i128 = 1_000_000;
 
@@ -850,6 +855,7 @@ pub(crate) fn attach_peer_groups_and_warnings(
 
 /// Compares 1..N municipalities side-by-side with both transparent indices, official indicators,
 /// LOA execution, PNCP contracts, amendments, QSA alerts, facilities, and provenance.
+#[cfg(feature = "sqlite")]
 pub fn compare_municipalities(
     conn: &Connection,
     territory_ids: &[String],
@@ -1188,6 +1194,7 @@ pub fn compute_did_3_level_stratified_i128(
 
 /// Evaluates 3-level DiD stratified by `(population_size_tier, rcl_per_capita_tier)` directly
 /// from SQLite `territory_indicators` for `metric_key` between `pre_year` and `post_year`.
+#[cfg(feature = "sqlite")]
 pub fn evaluate_did_3_level_for_municipality(
     conn: &Connection,
     territory_id: &str,
@@ -1291,6 +1298,7 @@ pub(crate) fn assemble_did_observations_from_rows(
 }
 
 /// Fast aggregated overview (GROUP BY) of the 27 Brazilian states (UFs) for the interactive map.
+#[cfg(feature = "sqlite")]
 pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOut>> {
     // 1. States + total and active municipality counts
     let mut state_stmt = conn.prepare(
@@ -1544,7 +1552,7 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
     Ok(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

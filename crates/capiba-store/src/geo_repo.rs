@@ -1,13 +1,18 @@
 //! In-memory device location resolution and verification (zero GPS persistence).
 
 use capiba_core::geo::{
-    LocationVerificationStatus, MAX_ACCEPTABLE_ACCURACY_M, MUNICIPALITY_MAX_RADIUS_M,
-    RawDeviceCoords, level_match_radius_meters,
+    LocationVerificationStatus, RawDeviceCoords,
 };
+#[cfg(feature = "sqlite")]
+use capiba_core::geo::{
+    MAX_ACCEPTABLE_ACCURACY_M, MUNICIPALITY_MAX_RADIUS_M, level_match_radius_meters,
+};
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use crate::routing_repo::get_territory_ancestry;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +80,7 @@ pub(crate) fn coarse_envelope_deg(coords: &RawDeviceCoords, radius_m: u64) -> (f
     )
 }
 
+#[cfg(feature = "sqlite")]
 pub fn resolve_device_location(
     conn: &Connection,
     coords: &RawDeviceCoords,
@@ -232,6 +238,7 @@ pub fn resolve_device_location(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn verify_device_in_territory(
     conn: &Connection,
     territory_id: &str,
@@ -368,6 +375,7 @@ pub struct CatalogCityMatch {
 
 /// Finds the closest municipality in the IBGE catalog (`municipalities_catalog`) using
 /// exclusively the opaque `RawDeviceCoords` type in memory (never persists lat/lon).
+#[cfg(feature = "sqlite")]
 pub fn find_nearest_catalog_municipality(
     conn: &Connection,
     coords: &RawDeviceCoords,

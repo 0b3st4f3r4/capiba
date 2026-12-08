@@ -1,9 +1,12 @@
 //! Tipos e helpers padronizados de proveniência oficial (`territory_data_provenance`)
 //! e relatório de sincronização do Eixo B.
 
+#[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
-use capiba_store::sql_db::{SqlExec, SqliteConnRef};
+use capiba_store::sql_db::SqlExec;
+#[cfg(feature = "sqlite")]
+use capiba_store::sql_db::SqliteConnRef;
 use capiba_store::territory_repo::{
     ProvenanceMeta, upsert_data_provenance_with_meta_db,
 };
@@ -187,6 +190,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 pub fn record_outcome_provenance<T, F>(
     tx: &Connection,
     territory_id: &str,
@@ -246,7 +250,7 @@ pub struct BatchImportReport {
     pub file_sha256: String,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use capiba_store::db::{init_schema, open_connection};
     use capiba_store::ledger_repo::utc_now_iso;

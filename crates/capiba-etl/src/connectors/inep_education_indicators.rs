@@ -572,7 +572,7 @@ pub async fn sync_inep_indicadores_db(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use std::io::Write;

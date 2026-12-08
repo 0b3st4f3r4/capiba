@@ -338,7 +338,9 @@ fn persist_city_outcome_db(
             }
 
             let all_casos_zero = points.iter().all(|p| p.casos_observados == 0.0);
-            let latest = points.last().expect("points non-empty");
+            let Some(latest) = points.last() else {
+                return Ok(("source_unavailable", 0));
+            };
             let mut upserted = 0_usize;
 
             db.in_transaction(|tx| {
@@ -672,7 +674,7 @@ pub async fn sync_infodengue_db(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

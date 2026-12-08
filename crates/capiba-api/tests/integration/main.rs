@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(feature = "sqlite")]
 
 mod auth_and_capture_guards;
 mod auth_email_2fa_and_govbr;

@@ -304,6 +304,7 @@ async fn try_download_sipia_official(
 /// Sincroniza Conselhos Tutelares reais (SIPIA / MDHC) em `authority_units` (`tutelary_council`),
 /// `authority_territories` e `public_facilities` (`ct_headquarters`), com cache em `data/raw/sipia/`.
 /// Nunca gera Conselhos Tutelares sintéticos quando a fonte oficial está indisponível.
+#[cfg(feature = "sqlite")]
 pub async fn sync_sipia_cts(
     db_path: &Path,
     raw_cache_dir: &Path,
@@ -702,7 +703,7 @@ pub async fn sync_sipia_cts_db(
 
 
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::db::open_connection;

@@ -5,7 +5,7 @@
 mod bulk_parse;
 mod bulk_sync;
 mod online;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests;
 
 use std::collections::HashMap;
@@ -23,8 +23,10 @@ pub use bulk_sync::{CnesBulkReport, sync_cnes_bulk_db};
 #[allow(unused_imports)]
 pub(crate) use online::{
     CnesOnlineFetchResult, fetch_cnes_public_facilities_with_meta, parse_cnes_responses,
-    parse_cnes_services_payload, parse_cnes_services_payload_with_meta,
+    parse_cnes_services_payload_with_meta,
 };
+#[cfg(all(test, feature = "sqlite"))]
+pub(crate) use online::parse_cnes_services_payload;
 pub use online::{CnesBatchReport, fetch_cnes_public_facilities, sync_cnes_batch_db};
 
 #[derive(Debug, Clone)]

@@ -594,7 +594,7 @@ pub(crate) async fn sync_ana_snisb_with_raw_dir_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

@@ -1,9 +1,13 @@
 //! National and state institutional graph scaffolding and universal 3D competence routing rules.
 
-use capiba_store::db::{Connection, DEFAULT_POLICY_DOMAINS};
+use capiba_store::db::DEFAULT_POLICY_DOMAINS;
+#[cfg(feature = "sqlite")]
+use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::sql_db::{SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::sql_db::{SqlExec, SqlParam};
+#[cfg(feature = "sqlite")]
+use capiba_store::sql_db::SqliteConnRef;
 use serde_json::json;
 
 use super::catalog::StateDef;
@@ -197,6 +201,7 @@ pub fn ensure_national_foundation_db(db: &impl SqlExec) -> StoreResult<()> {
 }
 
 /// SQLite-compatible wrapper for `ensure_national_foundation_db`.
+#[cfg(feature = "sqlite")]
 pub fn ensure_national_foundation(conn: &Connection) -> StoreResult<()> {
     ensure_national_foundation_db(&SqliteConnRef(conn))
 }
@@ -294,6 +299,7 @@ pub fn ensure_state_scaffolding_db(db: &impl SqlExec, st: &StateDef) -> StoreRes
 }
 
 /// SQLite-compatible wrapper for `ensure_state_scaffolding_db`.
+#[cfg(feature = "sqlite")]
 pub fn ensure_state_scaffolding(conn: &Connection, st: &StateDef) -> StoreResult<String> {
     ensure_state_scaffolding_db(&SqliteConnRef(conn), st)
 }

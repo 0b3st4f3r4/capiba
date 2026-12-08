@@ -1,3 +1,5 @@
+    #[cfg(not(feature = "sqlite"))]
+    use capiba_core::reputation::compute_anti_shadow_reputation;
     use super::*;
 
     fn dummy_item(
@@ -213,6 +215,7 @@
         assert_eq!(disp["dispersion_pct"], 40.0);
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn evaluate_structural_load_filters_inactive_inep_schools_matching_official_index() {
         let conn = crate::db::open_connection(std::path::Path::new(":memory:")).expect("mem");
@@ -338,6 +341,7 @@
         assert_eq!(order_cue.binding_axis, BindingAxisTag::Epistemic);
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn compute_structural_load_deflates_v_struct_using_ipca_2020_vs_2024() {
         let conn = rusqlite::Connection::open_in_memory().expect("mem sqlite");
@@ -374,6 +378,7 @@
         assert!(sl.v_struct_ppm.is_some_and(|vs| vs > 200_000));
     }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn mandate_profile_pairs_electoral_votes_amendments_and_idhm_rcl_without_pii() {
     let tmp = std::env::temp_dir().join(format!("capiba_mandate_geo_{}", std::process::id()));

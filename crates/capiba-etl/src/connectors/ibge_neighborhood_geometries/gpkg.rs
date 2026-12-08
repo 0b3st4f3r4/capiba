@@ -4,18 +4,21 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use capiba_store::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::common::hash::sha256_file;
 use crate::common::http::stream_download_to_cache;
 
+#[cfg(feature = "sqlite")]
 use super::geometry::{
     SIMPLIFY_EPSILON_DEG, SIMPLIFY_SETORES_EPSILON_DEG, decode_gpkg_geometry, simplify_and_centroid,
 };
 
 pub const IBGE_UF_GPKG_BASE_URL: &str = "https://geoftp.ibge.gov.br/organizacao_do_territorio/malhas_territoriais/malhas_de_setores_censitarios__divisoes_intramunicipais/censo_2022";
 
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum GpkgLayerKind {
     Bairros,
@@ -24,6 +27,7 @@ pub(super) enum GpkgLayerKind {
     Setores,
 }
 
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 impl GpkgLayerKind {
     pub(super) fn folder(self) -> &'static str {
         match self {
@@ -53,6 +57,7 @@ impl GpkgLayerKind {
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) struct GpkgSourceMeta {
     pub(super) table_name: String,
     pub(super) geom_col: String,
@@ -63,6 +68,7 @@ pub(super) struct GpkgSourceMeta {
     pub(super) nm_dist_col: Option<String>,
 }
 
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(super) struct ParsedDivisionRow {
     pub(super) mun_tid: String,
     pub(super) div_code: String,
@@ -75,6 +81,7 @@ pub(super) struct ParsedDivisionRow {
     pub(super) geometry_json: Value,
 }
 
+#[cfg(feature = "sqlite")]
 fn is_safe_sql_ident(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -82,6 +89,7 @@ fn is_safe_sql_ident(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn inspect_gpkg_schema(
     gpkg: &Connection,
     kind: GpkgLayerKind,
@@ -151,6 +159,7 @@ pub(super) fn inspect_gpkg_schema(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn optional_cast_expr(col: Option<&str>) -> String {
     col.map(|c| format!("CAST(\"{c}\" AS TEXT)"))
         .unwrap_or_else(|| String::from("NULL"))
@@ -224,6 +233,18 @@ pub(super) async fn discover_and_cache_uf_gpkg(
     None
 }
 
+#[cfg(not(feature = "sqlite"))]
+pub(super) fn read_divisions_from_uf_gpkg(
+    _gpkg_path: &Path,
+    _kind: GpkgLayerKind,
+    _target_muns_by_ibge: &HashMap<String, String>,
+) -> StoreResult<BTreeMap<String, Vec<ParsedDivisionRow>>> {
+    Err(StoreError::BadRequest(String::from(
+        "Leitura de GeoPackage IBGE (.gpkg) requer compilação com `--features sqlite`.",
+    )))
+}
+
+#[cfg(feature = "sqlite")]
 pub(super) fn read_divisions_from_uf_gpkg(
     gpkg_path: &Path,
     kind: GpkgLayerKind,
@@ -302,6 +323,7 @@ pub(super) fn read_divisions_from_uf_gpkg(
 }
 
 /// Returns whether a census tract (`SITUACAO` / `CD_SIT`) represents a rural sector.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) fn is_rural_sector(situacao: Option<&str>, cd_sit: Option<&str>) -> bool {
     if let Some(sit) = situacao.map(str::trim)
         && sit.to_ascii_lowercase().contains("rural")
@@ -316,6 +338,7 @@ pub(crate) fn is_rural_sector(situacao: Option<&str>, cd_sit: Option<&str>) -> b
     false
 }
 
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(super) fn format_setor_name(
     cd_setor: &str,
     nm_fcu: Option<&str>,
@@ -356,6 +379,17 @@ pub(super) fn format_setor_name(
     format!("Setor {suffix}")
 }
 
+#[cfg(not(feature = "sqlite"))]
+pub(super) fn read_setores_from_uf_gpkg(
+    _gpkg_path: &Path,
+    _target_muns_by_ibge: &HashMap<String, String>,
+) -> StoreResult<BTreeMap<String, Vec<ParsedDivisionRow>>> {
+    Err(StoreError::BadRequest(String::from(
+        "Leitura de GeoPackage IBGE (.gpkg) requer compilação com `--features sqlite`.",
+    )))
+}
+
+#[cfg(feature = "sqlite")]
 pub(super) fn read_setores_from_uf_gpkg(
     gpkg_path: &Path,
     target_muns_by_ibge: &HashMap<String, String>,

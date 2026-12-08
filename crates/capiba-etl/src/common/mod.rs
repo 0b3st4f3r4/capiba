@@ -334,6 +334,50 @@ pub fn merge_official_channels_upsert_sql(is_postgres: bool, existing_table: &st
     }
 }
 
+/// Executes an iterator of futures via a bounded [`tokio::task::JoinSet`],
+/// capping concurrent in-flight tasks at `max_concurrency.max(1)` and
+/// returning outputs in deterministic input order.
+///
+/// If any spawned task panics or is cancelled, returns [`capiba_store::error::StoreError::BadRequest`]
+/// and drops the `JoinSet`, aborting all remaining in-flight tasks.
+pub(crate) async fn run_bounded_join_set<T, Fut>(
+    items: impl IntoIterator<Item = Fut>,
+    max_concurrency: usize,
+    context: &str,
+) -> capiba_store::error::StoreResult<Vec<T>>
+where
+    T: Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    let cap = max_concurrency.max(1);
+    let mut iter = items.into_iter();
+    let mut join_set = tokio::task::JoinSet::new();
+    let mut indexed: Vec<(usize, T)> = Vec::new();
+    let mut next_idx: usize = 0;
+
+    loop {
+        while join_set.len() < cap
+            && let Some(fut) = iter.next()
+        {
+            let idx = next_idx;
+            next_idx += 1;
+            join_set.spawn(async move { (idx, fut.await) });
+        }
+        let Some(joined) = join_set.join_next().await else {
+            break;
+        };
+        let (idx, val) = joined.map_err(|e| {
+            capiba_store::error::StoreError::BadRequest(format!(
+                "Erro em tarefa concorrente {context}: {e}"
+            ))
+        })?;
+        indexed.push((idx, val));
+    }
+
+    indexed.sort_by_key(|(idx, _)| *idx);
+    Ok(indexed.into_iter().map(|(_, val)| val).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,5 +428,58 @@ mod tests {
 
         assert_eq!(cnpj_root_8("10.404.184/0001-09").as_deref(), Some("10404184"));
         assert_eq!(cnpj_root_8("12345678901"), None);
+    }
+
+    #[tokio::test]
+    async fn run_bounded_join_set_preserves_order_and_bounds_concurrency() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        let futs = (0_usize..10).map(|i| {
+            let active_c = Arc::clone(&active);
+            let peak_c = Arc::clone(&peak);
+            async move {
+                let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_c.fetch_max(cur, Ordering::SeqCst);
+                let sleep_ms = ((10 - i) * 3) as u64;
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                active_c.fetch_sub(1, Ordering::SeqCst);
+                i * 10
+            }
+        });
+
+        let out = run_bounded_join_set(futs, 4, "test_order_cap")
+            .await
+            .expect("join_set should succeed");
+        assert_eq!(out, vec![0, 10, 20, 30, 40, 50, 60, 70, 80, 90]);
+        assert!(peak.load(Ordering::SeqCst) <= 4);
+
+        let empty: Vec<i32> = run_bounded_join_set(
+            std::iter::empty::<std::future::Ready<i32>>(),
+            4,
+            "empty",
+        )
+        .await
+        .expect("empty join_set");
+        assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_bounded_join_set_propagates_task_panic_without_panicking_caller() {
+        let futs = (0..4).map(|i| async move {
+            if i == 2 {
+                panic!("simulated worker panic");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            i
+        });
+        let err = run_bounded_join_set(futs, 2, "test_panic")
+            .await
+            .expect_err("panic must propagate as StoreError");
+        assert!(matches!(err, capiba_store::error::StoreError::BadRequest(_)));
     }
 }

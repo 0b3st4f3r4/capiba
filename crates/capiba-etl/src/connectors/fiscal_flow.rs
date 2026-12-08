@@ -804,7 +804,7 @@ pub fn sync_fiscal_flow_edges_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::capital_repo::{list_fiscal_flow_edges, summarize_fiscal_flow_edges};

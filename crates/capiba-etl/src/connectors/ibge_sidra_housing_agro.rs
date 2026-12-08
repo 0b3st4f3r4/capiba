@@ -901,7 +901,7 @@ pub(crate) async fn sync_ibge_sidra_7b_with_raw_dir_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::db::{init_schema, open_connection};

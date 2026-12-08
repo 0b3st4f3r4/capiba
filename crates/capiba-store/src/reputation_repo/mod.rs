@@ -1,19 +1,28 @@
 //! 4D Anti-Shadow Public Reputation Engine (Leontief Floor), Structural Load, and Formal Dispatch Letter.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
+#[cfg(feature = "sqlite")]
+use std::collections::HashMap;
 
 use capiba_core::reputation::{
-    DEFAULT_MIN_QUORUM, INTERIOR_THRESHOLD_PPM, ReputationInput, ReputationMetrics,
-    ReputationVerdict, SCALE, StructuralLoadInput, TemporalDeltas, compute_anti_shadow_reputation,
+    ReputationInput, ReputationMetrics, SCALE, StructuralLoadInput, TemporalDeltas,
     compute_structural_load_metrics,
 };
+#[cfg(feature = "sqlite")]
+use capiba_core::reputation::{
+    DEFAULT_MIN_QUORUM, INTERIOR_THRESHOLD_PPM, ReputationVerdict,
+    compute_anti_shadow_reputation,
+};
 use capiba_stoch::disclosure::{BindingAxisTag, CoddStatusTag, Level1Cue, RegimeTag};
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use crate::ledger_repo::utc_now_iso;
+#[cfg(feature = "sqlite")]
 use crate::routing_repo::{
     JSON_ARRAY_SUBQUERY_SQL, TERRITORY_SUBTREE_SQL, encode_sql_id_list,
     get_territory_ancestry,
@@ -280,6 +289,7 @@ pub struct SimilarSignalOut {
     pub adherents_count: i64,
 }
 
+#[cfg(feature = "sqlite")]
 pub fn evaluate_structural_load(
     conn: &Connection,
     territory_id: Option<&str>,
@@ -796,6 +806,7 @@ pub(crate) fn validate_mandate_status_filter(
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn resolve_mandate_signals_and_attribution(
     conn: &Connection,
     mandate_id: &str,
@@ -834,6 +845,7 @@ pub(crate) fn resolve_mandate_signals_and_attribution(
     )))
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn signal_ids_for_entity(
     conn: &Connection,
     entity_type: &str,
@@ -937,7 +949,7 @@ fn effective_inherited_sla_and_grace(
 
 pub(crate) type ReputationSignalRow = (String, String, i64, Option<String>, String, String);
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(all(test, feature = "sqlite")), allow(dead_code))]
 pub(crate) fn aggregate_reputation_inputs(
     signal_rows: &[(String, String, i64, Option<String>, String)],
     event_rows: &[(String, String, String, String)],
@@ -1117,6 +1129,7 @@ pub(crate) fn partition_matured_delta_ids(
     Some((matured[..mid].to_vec(), matured[mid..].to_vec()))
 }
 
+#[cfg(feature = "sqlite")]
 fn compute_temporal_deltas(
     conn: &Connection,
     signal_ids: &[String],
@@ -1185,6 +1198,7 @@ fn compute_temporal_deltas(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn compute_metrics_for_signals(
     conn: &Connection,
     signal_ids: &[String],
@@ -1204,6 +1218,7 @@ pub(crate) fn compute_metrics_for_signals(
     )
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn compute_metrics_for_signals_windowed(
     conn: &Connection,
     signal_ids: &[String],
@@ -1337,6 +1352,7 @@ pub(crate) fn build_subunit_dispersion_json(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn compute_subunit_dispersion(
     conn: &Connection,
     entity_type: &str,
@@ -1392,6 +1408,7 @@ pub(super) fn compute_subunit_dispersion(
     )))
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn cached_structural_load(
     conn: &Connection,
     cache: &mut HashMap<Option<String>, StructuralLoadOut>,
@@ -1405,6 +1422,7 @@ pub(super) fn cached_structural_load(
     Ok(val)
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn cached_official_outcome(
     conn: &Connection,
     cache: &mut HashMap<Option<String>, Option<OfficialOutcomeIndexOut>>,
@@ -1526,6 +1544,7 @@ pub fn compute_level1_cue_from_profile(
 }
 
 /// Refreshes the materialized stochological snapshot of a territory in `territory_stoch_snapshots`.
+#[cfg(feature = "sqlite")]
 pub fn refresh_territory_stoch_snapshot(conn: &Connection, territory_id: &str) -> StoreResult<()> {
     let row: Option<(String, String)> = conn
         .query_row(
@@ -1604,6 +1623,7 @@ pub fn refresh_territory_stoch_snapshot(conn: &Connection, territory_id: &str) -
 }
 
 /// Materializes snapshots for all municipalities (or up to `limit`) without alphabetical truncation.
+#[cfg(feature = "sqlite")]
 pub fn refresh_all_territory_stoch_snapshots(
     conn: &Connection,
     limit: Option<usize>,
@@ -1668,7 +1688,9 @@ mod queries;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "sqlite")]
 pub use queries::{
     find_similar_open_signals, get_entity_reputation_profile, get_reputation_rankings,
-    get_reputation_rankings_scoped, get_reputation_rankings_with_status, render_formal_letter_text,
+    get_reputation_rankings_scoped, get_reputation_rankings_with_status,
 };
+pub use queries::render_formal_letter_text;

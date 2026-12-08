@@ -1329,10 +1329,15 @@ pub async fn community_org_rehab_vote_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "sqlite")]
     use axum::http::HeaderValue;
-    use ed25519_dalek::{Signer as _, SigningKey};
+    #[cfg(feature = "sqlite")]
+    use ed25519_dalek::Signer as _;
+    use ed25519_dalek::SigningKey;
+    #[cfg(feature = "sqlite")]
     use std::path::PathBuf;
 
+    #[cfg(feature = "sqlite")]
     fn make_territories_test_state(tag: &str) -> (AppState, PathBuf) {
         let tmp = std::env::temp_dir().join(format!(
             "capiba_terr_route_test_{tag}_{}",
@@ -1391,6 +1396,7 @@ mod tests {
         assert!(extract_org_pubkeys(&bad_org).is_empty());
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn authorize_osc_vote_enforces_pem_key_registration_and_v2_payload_binding() {
         let (state, tmp) = make_territories_test_state("osc_pem_v2");
@@ -1483,6 +1489,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn territory_dossier_handler_supports_include_anomalies_opt_in() {
         let (state, tmp) = make_territories_test_state("dossier_anom");

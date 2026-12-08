@@ -223,7 +223,7 @@ pub(crate) fn parse_tce_rs_contract_dates(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 pub(crate) fn stream_tce_rs_contrato_zip(
     zip_path: &Path,
     rs_tid_by_norm: &HashMap<String, String>,
@@ -377,7 +377,7 @@ pub(crate) fn stream_tce_rs_contrato_zip_summary(
     Ok(summary)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 pub(crate) fn persist_tce_rs_aggregates_db(
     db: &CivicSqlDb,
     combined_aggs: &TceRsMunYearAggMap,

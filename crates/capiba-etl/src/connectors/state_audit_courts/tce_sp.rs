@@ -183,42 +183,29 @@ pub async fn sync_tce_sp_db(
         let mut combined_hash_input = Vec::new();
         let last_url = format!("{TCE_SP_DESPESAS_BASE}/{slug}/{year}/1");
 
-        for chunk in [1_i64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].chunks(4) {
-            let mut futs = Vec::with_capacity(chunk.len());
-            for &mes in chunk {
-                let u = format!("{TCE_SP_DESPESAS_BASE}/{slug}/{year}/{mes}");
-                let c = client.clone();
-                futs.push(async move { get_bytes_with_retry(&c, &u, &[], 1).await });
-            }
-            let res_list = match futs.len() {
-                4 => {
-                    let f3 = futs.pop().unwrap();
-                    let f2 = futs.pop().unwrap();
-                    let f1 = futs.pop().unwrap();
-                    let f0 = futs.pop().unwrap();
-                    let (r0, r1, r2, r3) = tokio::join!(f0, f1, f2, f3);
-                    vec![r0, r1, r2, r3]
-                }
-                _ => Vec::new(),
-            };
-            for r in res_list {
-                match r {
-                    Ok((code, bytes)) if (200..300).contains(&code) => {
-                        match parse_tce_sp_despesas(&bytes) {
-                            Ok((cnt, net_cents)) => {
-                                months_succeeded += 1;
-                                total_cnt += cnt;
-                                total_cents = total_cents.saturating_add(net_cents);
-                                combined_hash_input.extend_from_slice(&bytes[..bytes.len().min(256)]);
-                            }
-                            Err(_) => {
-                                months_failed += 1;
-                            }
+        let month_futs = (1_i64..=12).map(|mes| {
+            let u = format!("{TCE_SP_DESPESAS_BASE}/{slug}/{year}/{mes}");
+            let c = client.clone();
+            async move { get_bytes_with_retry(&c, &u, &[], 1).await }
+        });
+        let res_list = crate::common::run_bounded_join_set(month_futs, 4, "TCE-SP").await?;
+        for r in res_list {
+            match r {
+                Ok((code, bytes)) if (200..300).contains(&code) => {
+                    match parse_tce_sp_despesas(&bytes) {
+                        Ok((cnt, net_cents)) => {
+                            months_succeeded += 1;
+                            total_cnt += cnt;
+                            total_cents = total_cents.saturating_add(net_cents);
+                            combined_hash_input.extend_from_slice(&bytes[..bytes.len().min(256)]);
+                        }
+                        Err(_) => {
+                            months_failed += 1;
                         }
                     }
-                    _ => {
-                        months_failed += 1;
-                    }
+                }
+                _ => {
+                    months_failed += 1;
                 }
             }
         }

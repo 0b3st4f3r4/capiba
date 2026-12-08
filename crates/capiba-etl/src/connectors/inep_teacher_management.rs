@@ -573,7 +573,7 @@ pub(crate) async fn sync_inep_teacher_management_with_raw_dir_db(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::db::{init_schema, open_connection};

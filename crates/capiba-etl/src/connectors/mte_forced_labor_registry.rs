@@ -540,7 +540,7 @@ pub async fn sync_mte_lista_suja_db(
     persist_mte_lista_suja_rows_db(db, &rows, uf_filter, &sha)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

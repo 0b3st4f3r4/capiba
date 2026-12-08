@@ -255,7 +255,7 @@ pub async fn ledger_anchors_handler(State(state): State<AppState>) -> ApiResult<
     })))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::pqc::HybridKeypair;

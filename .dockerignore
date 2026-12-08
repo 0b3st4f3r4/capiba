@@ -6,29 +6,32 @@ target/
 **/*.rs.bk
 *.log
 
-# Local databases, WAL files, raw dumps, and runtime anchors
-data/*.db
-data/*.db-shm
-data/*.db-wal
-data/*.sqlite
-data/*.sqlite3
-data/*.redb
-data/merkle_anchors.jsonl
-data/raw/
-data/processed/
+# Local databases, caches, lakehouse, raw dumps, and runtime anchors
+# (Dockerfile creates empty /app/data/{static,raw}; runtime populates via volume/Litestream)
+data/
 
 # Secrets and local environment files
 .env
 .env.*
 !.env.example
 
-# Documentation, Kubernetes manifests, and local leftovers
+# Documentation, tests, scripts, Kubernetes/VPS manifests, and local leftovers
 docs/
+scripts/
+tests/
+playwright-report/
+test-results/
+node_modules/
+.loopx/
+.vscode/
 deploy/helm/
 deploy/k3s/
 deploy/tofu/
 deploy/vps-br/
-deploy/Caddyfile
+deploy/scripts/
+deploy/mtls-empty/
+deploy/Caddyfile*
+deploy/postgres-init-identity-db.sql
 docker-compose.yml
 __pycache__/
 .venv/

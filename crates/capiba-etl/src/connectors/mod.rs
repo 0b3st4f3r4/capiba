@@ -59,7 +59,7 @@ pub mod state_audit_courts;
 pub mod suas;
 pub mod tse;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 pub(crate) mod test_helpers {
     use std::path::PathBuf;
 

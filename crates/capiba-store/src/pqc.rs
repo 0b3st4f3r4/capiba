@@ -10,9 +10,11 @@
 use argon2::password_hash::rand_core::{OsRng as ArgonOsRng, RngCore};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
+#[cfg(feature = "sqlite")]
 use capiba_core::civic_stoch::SpentCapabilities;
 use capiba_core::cpf::RawCpf;
 use capiba_core::sha256::{ct_eq, hmac_sha256, sha256};
+#[cfg(feature = "sqlite")]
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{
     Signature as EdSig, Signer as EdSigner, SigningKey as EdSigningKey,
@@ -20,6 +22,7 @@ use ed25519_dalek::{
 };
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer as PqcSigner, Verifier as PqcVerifier};
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
@@ -429,6 +432,7 @@ pub fn derive_cpf_lookup_argon2id(raw_cpf: &RawCpf, pepper: &str) -> StoreResult
 ///
 /// Returns `Ok(true)` when consumed for the first time and `Ok(false)` on replay.
 /// Rejects invalid `capability_id_hex` (non-32 bytes) or invalid/expired `expires_at`.
+#[cfg(feature = "sqlite")]
 pub fn consume_capability(
     conn: &Connection,
     capability_id_hex: &str,
@@ -516,6 +520,7 @@ mod tests {
         assert!(!verify_password_argon2id("any-password", DUMMY_ARGON2ID_HASH));
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn ed25519_strict_hex_and_argon2id_cpf_lookup_and_capability_replay() {
         use crate::db::{init_schema, open_connection};

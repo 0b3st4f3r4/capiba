@@ -622,7 +622,7 @@ pub async fn sync_ipca_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

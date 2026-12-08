@@ -2156,7 +2156,7 @@ pub fn list_territory_flows_db(
     Ok(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use crate::sql_db::CivicSqlDb;

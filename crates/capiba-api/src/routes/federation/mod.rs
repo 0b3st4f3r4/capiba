@@ -7,7 +7,7 @@ mod custody;
 mod emergency;
 mod frost;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests;
 
 use std::net::IpAddr;

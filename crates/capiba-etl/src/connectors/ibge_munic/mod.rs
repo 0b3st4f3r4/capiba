@@ -14,7 +14,7 @@ pub(crate) use parse::{
 pub(crate) use persist::persist_munic_points_db;
 pub(crate) use specs::{MunicCouncilQualitySpec, MunicVarSpec};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use std::collections::BTreeMap;
     use std::io::{Cursor, Write};

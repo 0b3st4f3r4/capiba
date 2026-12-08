@@ -126,7 +126,7 @@ pub(crate) struct CnesOnlineFetchResult {
 
 /// Parses the `cnes.datasus.gov.br/services/estabelecimentos?municipio={ibge6}` list payload
 /// combined with per-`id` detail payloads (`/services/estabelecimentos/{id}`).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(all(test, feature = "sqlite")), allow(dead_code))]
 pub(crate) fn parse_cnes_services_payload(
     list_bytes: &[u8],
     details_by_id: &HashMap<String, Vec<u8>>,

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Shared application state (`AppState`), blocking SQLite runner (`run_db`),
+//! Shared application state (`AppState`), SQLite/PostgreSQL backend adapters,
 //! and Bearer token authentication helpers.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use axum::http::HeaderMap;
 use capiba_core::sha256::{hmac_sha256, sha256};
+#[cfg(feature = "sqlite")]
 use capiba_etl::brazil::{ensure_national_foundation, seed_fallback_municipalities_catalog};
 #[cfg(feature = "postgres")]
 use capiba_etl::brazil::{ensure_national_foundation_db, seed_fallback_municipalities_catalog_db};
@@ -23,7 +24,10 @@ use capiba_lakehouse::vector::{
     DeterministicHashEmbedder, EmbeddingPort, HttpEmbeddingAdapter, HttpEmbeddingDialect,
     resolve_local_embedding_profile,
 };
-use capiba_store::auth_repo::{CitizenAccount, ProfileUpdatePolicy, get_citizen_by_token};
+use capiba_store::auth_repo::{CitizenAccount, ProfileUpdatePolicy};
+#[cfg(feature = "sqlite")]
+use capiba_store::auth_repo::get_citizen_by_token;
+#[cfg(feature = "sqlite")]
 use capiba_store::db::{
     Connection, init_identity_schema, init_schema, open_connection, open_identity_connection,
     open_readonly_connection,
@@ -35,10 +39,10 @@ use capiba_store::ports::{CivicOltpStore, IdentityVaultStore, OutboxSignerContex
 use capiba_store::postgres_adapter::{PostgresCivicStore, PostgresIdentityStore};
 use capiba_store::pqc::{HYBRID_SIGNATURE_SCHEME, HybridKeypair, HybridPublicKeyInfo};
 use capiba_store::sql_db::CivicSqlDb;
+#[cfg(feature = "sqlite")]
 use capiba_store::sqlite_adapter::{SqliteCivicStore, SqliteIdentityStore};
 
 use crate::email::EmailConfig;
-use crate::error::{ApiError, ApiResult};
 use crate::federation_client::FederationClientConfig;
 use crate::govbr::GovBrConfig;
 use crate::llm::LlmProvider;
@@ -820,8 +824,15 @@ impl AppState {
             }
         };
 
+        #[cfg(not(feature = "sqlite"))]
+        if !use_postgres {
+            return Err(StoreError::BadRequest(String::from(
+                "CAPIBA_OLTP_BACKEND=sqlite requer capiba-api compilado com --features sqlite.",
+            )));
+        }
+
         #[cfg(feature = "postgres")]
-        let pg_civic_pre = if use_postgres {
+        let (pg_civic_pre, pg_identity_pre) = if use_postgres {
             let pg_url = env
                 .get("CAPIBA_DATABASE_URL")
                 .map(|s| s.trim().to_owned())
@@ -831,9 +842,24 @@ impl AppState {
                         "CAPIBA_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres.",
                     ))
                 })?;
-            Some(PostgresCivicStore::connect(&pg_url, role.is_read_replica())?)
+            let pg_civic = PostgresCivicStore::connect(&pg_url, role.is_read_replica())?;
+            let pg_identity = if role.has_identity_db() {
+                let pg_id_url = env
+                    .get("CAPIBA_IDENTITY_DATABASE_URL")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        StoreError::BadRequest(String::from(
+                            "CAPIBA_IDENTITY_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres em nó com banco de identidade.",
+                        ))
+                    })?;
+                Some(PostgresIdentityStore::connect(&pg_id_url, pg_civic.clone())?)
+            } else {
+                None
+            };
+            (Some(pg_civic), pg_identity)
         } else {
-            None
+            (None, None)
         };
         #[cfg(not(feature = "postgres"))]
         if use_postgres {
@@ -857,6 +883,20 @@ impl AppState {
             None
         };
 
+        #[cfg(feature = "postgres")]
+        let oltp_override: Option<Arc<dyn CivicOltpStore>> = pg_civic_pre
+            .as_ref()
+            .map(|pg| Arc::new(pg.clone()) as Arc<dyn CivicOltpStore>);
+        #[cfg(not(feature = "postgres"))]
+        let oltp_override: Option<Arc<dyn CivicOltpStore>> = None;
+
+        #[cfg(feature = "postgres")]
+        let identity_override: Option<Arc<dyn IdentityVaultStore>> = pg_identity_pre
+            .as_ref()
+            .map(|pg_id| Arc::new(pg_id.clone()) as Arc<dyn IdentityVaultStore>);
+        #[cfg(not(feature = "postgres"))]
+        let identity_override: Option<Arc<dyn IdentityVaultStore>> = None;
+
         let mut state = Self::new_with_paths_and_role_inner(
             db_path.clone(),
             identity_db_path,
@@ -870,25 +910,13 @@ impl AppState {
             !use_postgres,
             custody_override,
             use_sql_custody && !use_postgres,
+            oltp_override,
+            identity_override,
         )?;
         #[cfg(feature = "postgres")]
-        if let Some(pg_civic) = pg_civic_pre {
-            state.oltp = Arc::new(pg_civic.clone());
-            if role.has_identity_db() {
-                let pg_id_url = env
-                    .get("CAPIBA_IDENTITY_DATABASE_URL")
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        StoreError::BadRequest(String::from(
-                            "CAPIBA_IDENTITY_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres em nó com banco de identidade.",
-                        ))
-                    })?;
-                let pg_id = PostgresIdentityStore::connect(&pg_id_url, pg_civic.clone())?;
-                state.identity_store = Some(Arc::new(pg_id.clone()));
-                state.pg_identity = Some(pg_id);
-            }
-            state.pg_civic = Some(pg_civic);
+        {
+            state.pg_identity = pg_identity_pre;
+            state.pg_civic = pg_civic_pre;
         }
         if let Some(lk_dir) = env
             .get("CAPIBA_LAKEHOUSE_DIR")
@@ -963,6 +991,7 @@ impl AppState {
         Ok(state)
     }
 
+    #[cfg(feature = "sqlite")]
     pub fn new(
         db_path: PathBuf,
         static_data_dir: PathBuf,
@@ -983,6 +1012,7 @@ impl AppState {
         )
     }
 
+    #[cfg(feature = "sqlite")]
     pub fn new_with_identity(
         db_path: PathBuf,
         identity_db_path: PathBuf,
@@ -1005,6 +1035,7 @@ impl AppState {
         )
     }
 
+    #[cfg(feature = "sqlite")]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_paths(
         db_path: PathBuf,
@@ -1029,6 +1060,7 @@ impl AppState {
         )
     }
 
+    #[cfg(feature = "sqlite")]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_paths_and_role(
         db_path: PathBuf,
@@ -1054,6 +1086,8 @@ impl AppState {
             true,
             None,
             false,
+            None,
+            None,
         )
     }
 
@@ -1071,21 +1105,32 @@ impl AppState {
         open_sqlite: bool,
         custody_override: Option<Arc<dyn CustodyKvBackend>>,
         use_sqlite_sql_custody: bool,
+        oltp_override: Option<Arc<dyn CivicOltpStore>>,
+        identity_override: Option<Arc<dyn IdentityVaultStore>>,
     ) -> StoreResult<Self> {
         if open_sqlite {
-            if role.is_read_replica() {
-                let _ro = open_readonly_connection(&db_path)?;
-            } else {
-                let conn = open_connection(&db_path)?;
-                init_schema(&conn)?;
-                ensure_national_foundation(&conn)?;
-                seed_fallback_municipalities_catalog(&conn)?;
-                let _ = capiba_store::notifications_repo::sync_notifications_from_data(&conn, None);
-            }
+            #[cfg(feature = "sqlite")]
+            {
+                if role.is_read_replica() {
+                    let _ro = open_readonly_connection(&db_path)?;
+                } else {
+                    let conn = open_connection(&db_path)?;
+                    init_schema(&conn)?;
+                    ensure_national_foundation(&conn)?;
+                    seed_fallback_municipalities_catalog(&conn)?;
+                    let _ = capiba_store::notifications_repo::sync_notifications_from_data(&conn, None);
+                }
 
-            if role.has_identity_db() {
-                let id_conn = open_identity_connection(&identity_db_path)?;
-                init_identity_schema(&id_conn)?;
+                if role.has_identity_db() {
+                    let id_conn = open_identity_connection(&identity_db_path)?;
+                    init_identity_schema(&id_conn)?;
+                }
+            }
+            #[cfg(not(feature = "sqlite"))]
+            {
+                return Err(StoreError::BadRequest(String::from(
+                    "Backend SQLite indisponível sem a feature 'sqlite'.",
+                )));
             }
         }
 
@@ -1101,16 +1146,25 @@ impl AppState {
                 signing_seed,
             )?))
         } else if use_sqlite_sql_custody {
-            let sql_db = if role.is_read_replica() {
-                CivicSqlDb::open_sqlite_readonly(&db_path)?
-            } else {
-                CivicSqlDb::open_sqlite(&db_path)?
-            };
-            let backend = Arc::new(SqlCustodyBackend::new(sql_db)?);
-            Arc::new(Mutex::new(FederationRuntime::open_with_backend(
-                backend,
-                signing_seed,
-            )?))
+            #[cfg(feature = "sqlite")]
+            {
+                let sql_db = if role.is_read_replica() {
+                    CivicSqlDb::open_sqlite_readonly(&db_path)?
+                } else {
+                    CivicSqlDb::open_sqlite(&db_path)?
+                };
+                let backend = Arc::new(SqlCustodyBackend::new(sql_db)?);
+                Arc::new(Mutex::new(FederationRuntime::open_with_backend(
+                    backend,
+                    signing_seed,
+                )?))
+            }
+            #[cfg(not(feature = "sqlite"))]
+            {
+                return Err(StoreError::BadRequest(String::from(
+                    "Custódia SQLite indisponível sem a feature 'sqlite'.",
+                )));
+            }
         } else {
             FederationRuntime::open_shared(&custody_path, signing_seed)?
         };
@@ -1120,16 +1174,38 @@ impl AppState {
                 .map_err(|_| StoreError::Crypto(String::from("Mutex da federação corrompido.")))?;
             (Arc::clone(&rt.metrics), Arc::clone(&rt.custody_ledger))
         };
-        let oltp: Arc<dyn CivicOltpStore> =
-            Arc::new(SqliteCivicStore::new(db_path.clone(), role.is_read_replica()));
-        let identity_store: Option<Arc<dyn IdentityVaultStore>> = role
-            .has_identity_db()
-            .then(|| {
-                Arc::new(SqliteIdentityStore::new(
-                    identity_db_path.clone(),
-                    db_path.clone(),
-                )) as Arc<dyn IdentityVaultStore>
-            });
+        let oltp: Arc<dyn CivicOltpStore> = if let Some(store) = oltp_override {
+            store
+        } else {
+            #[cfg(feature = "sqlite")]
+            {
+                Arc::new(SqliteCivicStore::new(db_path.clone(), role.is_read_replica()))
+            }
+            #[cfg(not(feature = "sqlite"))]
+            {
+                return Err(StoreError::BadRequest(String::from(
+                    "Backend SQLite indisponível sem a feature 'sqlite'.",
+                )));
+            }
+        };
+        let identity_store: Option<Arc<dyn IdentityVaultStore>> =
+            if identity_override.is_some() {
+                identity_override
+            } else if role.has_identity_db() {
+                #[cfg(feature = "sqlite")]
+                {
+                    Some(Arc::new(SqliteIdentityStore::new(
+                        identity_db_path.clone(),
+                        db_path.clone(),
+                    )) as Arc<dyn IdentityVaultStore>)
+                }
+                #[cfg(not(feature = "sqlite"))]
+                {
+                    None
+                }
+            } else {
+                None
+            };
         let lakehouse_dir = db_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -1225,76 +1301,6 @@ impl AppState {
     }
 }
 
-pub async fn run_db<T, F>(state: &AppState, f: F) -> ApiResult<T>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut Connection) -> StoreResult<T> + Send + 'static,
-{
-    let db_path = state.db_path.clone();
-    let read_only = state.role.is_read_replica();
-    tokio::task::spawn_blocking(move || {
-        let mut conn = if read_only {
-            open_readonly_connection(&db_path)?
-        } else {
-            open_connection(&db_path)?
-        };
-        f(&mut conn)
-    })
-    .await
-    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))?
-    .map_err(ApiError)
-}
-
-pub async fn run_identity_db<T, F>(state: &AppState, f: F) -> ApiResult<T>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut Connection) -> StoreResult<T> + Send + 'static,
-{
-    if !state.role.has_identity_db() {
-        return Err(ApiError(StoreError::Auth {
-            status: 403,
-            message: format!(
-                "Banco de identidade (capiba_identity.db) indisponível no papel '{}'.",
-                state.role.as_str()
-            ),
-        }));
-    }
-    let id_path = state.identity_db_path.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut id_conn = open_identity_connection(&id_path)?;
-        f(&mut id_conn)
-    })
-    .await
-    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))?
-    .map_err(ApiError)
-}
-
-pub async fn run_dual_db<T, F>(state: &AppState, f: F) -> ApiResult<T>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut Connection, &mut Connection) -> StoreResult<T> + Send + 'static,
-{
-    if !state.role.has_identity_db() {
-        return Err(ApiError(StoreError::Auth {
-            status: 403,
-            message: format!(
-                "Sessão cidadã direta indisponível no papel '{}'; utilize passe territorial ou chave de operador.",
-                state.role.as_str()
-            ),
-        }));
-    }
-    let id_path = state.identity_db_path.clone();
-    let pub_path = state.db_path.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut id_conn = open_identity_connection(&id_path)?;
-        let mut pub_conn = open_connection(&pub_path)?;
-        f(&mut id_conn, &mut pub_conn)
-    })
-    .await
-    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))?
-    .map_err(ApiError)
-}
-
 /// Extracts session token prioritizing `capiba_session=...` cookie and falling back to `Authorization: Bearer ...`.
 pub fn extract_session_token(headers: &HeaderMap) -> Option<String> {
     for raw_cookie in headers.get_all("cookie") {
@@ -1329,6 +1335,7 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+#[cfg(feature = "sqlite")]
 pub fn require_citizen_sync(conn: &Connection, token: Option<&str>) -> StoreResult<CitizenAccount> {
     let Some(tok) = token else {
         return Err(StoreError::Auth {
@@ -1360,10 +1367,19 @@ impl AppState {
         if let Some(ref pg) = self.pg_civic {
             return Ok(pg.sql_db());
         }
-        if self.role.is_read_replica() {
-            CivicSqlDb::open_sqlite_readonly(&self.db_path)
-        } else {
-            CivicSqlDb::open_sqlite(&self.db_path)
+        #[cfg(feature = "sqlite")]
+        {
+            if self.role.is_read_replica() {
+                CivicSqlDb::open_sqlite_readonly(&self.db_path)
+            } else {
+                CivicSqlDb::open_sqlite(&self.db_path)
+            }
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            Err(StoreError::BadRequest(String::from(
+                "Backend SQLite indisponível sem a feature 'sqlite'. Configure CAPIBA_OLTP_BACKEND=postgres.",
+            )))
         }
     }
 
@@ -1400,7 +1416,7 @@ pub async fn require_citizen_async(
     Ok(acc)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

@@ -1,5 +1,14 @@
+    #[cfg(feature = "sqlite")]
     use super::s3star::validate_s3star_input;
+    #[cfg(feature = "sqlite")]
     use super::*;
+    #[cfg(not(feature = "sqlite"))]
+    use super::{
+        ContractAuditInput, PaidDisbursementState,
+        detect_paid_disbursement_state, paid_disbursement_state_code,
+    };
+    #[cfg(not(feature = "sqlite"))]
+    use capiba_core::capital::HIGH_VALUE_SILENCE_CENTS;
     use capiba_core::capital::evaluate_contract_audit_with_disbursement;
 
     #[test]
@@ -43,6 +52,7 @@
         );
     }
 
+    #[cfg(feature = "sqlite")]
     fn setup_capital_test_db() -> Connection {
         let conn = Connection::open_in_memory().expect("mem");
         crate::db::init_schema(&conn).expect("schema");
@@ -66,6 +76,7 @@
         conn
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn cap44_3_resolve_silence_threshold_prefers_non_provisional_and_marks_mixed_basis() {
         let conn = setup_capital_test_db();
@@ -89,6 +100,7 @@
         assert_eq!(budget_basis.as_deref(), Some("mixed_basis"));
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn cap44_5_facility_linkage_and_cap46_2_quantiles_work_without_official_index() {
         let conn = setup_capital_test_db();
@@ -134,6 +146,7 @@
         assert_eq!(tq.contracts_max_share_pct, Some(57.1428));
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn dec048_s3star_reopens_on_amendment_and_disbursement_and_guards_stale_attestations() {
         use ed25519_dalek::{Signer, SigningKey};
@@ -306,6 +319,7 @@
         assert!(q_disb[0].s3star_reopen_reasons[0].contains("desembolso"));
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn fiscal_flow_edges_computes_hub_capture_ratio_without_summing_fungible_or_opaque() {
         let conn = rusqlite::Connection::open_in_memory().expect("mem");

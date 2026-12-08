@@ -913,7 +913,7 @@ pub async fn sync_capag_db(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

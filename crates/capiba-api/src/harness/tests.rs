@@ -271,6 +271,7 @@ fn verify_llm_output_blocks_unanchored_claims_empty_claims_and_free_text() {
     assert_ne!(rep4.three_question_filter.archive_blind_spots, "Nenhuma lacuna.");
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn build_territory_evidence_bundle_uses_neither_for_unaudited_contracts_and_no_magic_250k() {
     let tmp = std::env::temp_dir().join(format!("capiba_harness_fde_{}", std::process::id()));
@@ -1037,6 +1038,7 @@ fn provisional_rollup_receipt_stamping_and_anti_alibi_both_preserve() {
     assert_eq!(fde_other_terr, FdeState::True);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn strict_prov1_inheritance_excludes_transversal_meshes_and_honors_nuclear_municipal() {
     use super::filter::resolve_provisional_rollup_provenance_db;
@@ -1139,6 +1141,7 @@ fn strict_prov1_inheritance_excludes_transversal_meshes_and_honors_nuclear_munic
     );
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn multi_region_unimesh_closure_rejects_cross_mesh_and_labels_public_documents_non_causal() {
     use super::filter::{

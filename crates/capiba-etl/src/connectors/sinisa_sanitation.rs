@@ -447,7 +447,7 @@ pub async fn sync_sinisa_2023_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use std::io::{Cursor, Write};
 

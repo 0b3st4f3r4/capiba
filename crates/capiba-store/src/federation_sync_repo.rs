@@ -1,33 +1,53 @@
 //! S2 federated sync repository: peer registry, signed event outbox,
 //! per-peer cursors, and paraconsistent event-sourced merge (no destructive LWW).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(feature = "sqlite")]
+use std::collections::BTreeSet;
 
+#[cfg(feature = "sqlite")]
 use capiba_core::algedonia::{
     AlgedoniaConfig, compute_algedonic_score_x100, evaluate_next_trust_tier,
 };
+#[cfg(feature = "sqlite")]
 use capiba_core::civic_stoch::{
     ExilePhase, RehabLattice, SignedWitness, WitnessOutcome, cross_witness_reconcile,
 };
+#[cfg(feature = "sqlite")]
 use capiba_core::reputation::SCALE;
-use capiba_core::sha256::{sha256, sha256_hex};
+#[cfg(feature = "sqlite")]
+use capiba_core::sha256::sha256;
+use capiba_core::sha256::sha256_hex;
+#[cfg(feature = "sqlite")]
 use capiba_stoch::crdt::EquivocationCertificate;
+#[cfg(feature = "sqlite")]
 use ed25519_dalek::{Signer, SigningKey};
+#[cfg(feature = "sqlite")]
 use fips204::ml_dsa_65;
+#[cfg(feature = "sqlite")]
 use fips204::traits::{SerDes, Verifier as PqcVerifier};
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
+#[cfg(feature = "sqlite")]
+use serde_json::json;
+#[cfg(feature = "sqlite")]
 use uuid::Uuid;
 
+#[cfg(feature = "sqlite")]
 use crate::algedonia_repo::{
     COMMUNITY_QUORUM_THRESHOLD, activate_escalation_stage, community_attestation_message,
     witness_issuer_bytes,
 };
+#[cfg(feature = "sqlite")]
 use crate::capital_repo::persist_equivocation_certificate;
 use crate::error::{StoreError, StoreResult};
-use crate::ledger_repo::{LedgerEntryOut, append_event, utc_now_iso};
+use crate::ledger_repo::LedgerEntryOut;
+#[cfg(feature = "sqlite")]
+use crate::ledger_repo::{append_event, utc_now_iso};
 use crate::pqc::verify_ed25519_strict_hex;
+#[cfg(feature = "sqlite")]
 use crate::territory_repo::{
     StoredRehabLogEntry, default_osc_rehab_policy, load_and_replay_rehab_lattice,
     persist_rehab_lattice,
@@ -330,6 +350,7 @@ pub fn federation_event_signing_message(
     .into_bytes()
 }
 
+#[cfg(feature = "sqlite")]
 pub fn upsert_federation_peer(conn: &Connection, peer: &FederationPeerRow) -> StoreResult<()> {
     let node_id = peer.node_id.trim();
     let base_url = peer.base_url.trim();
@@ -372,6 +393,7 @@ pub fn upsert_federation_peer(conn: &Connection, peer: &FederationPeerRow) -> St
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_federation_peers(conn: &Connection) -> StoreResult<Vec<FederationPeerRow>> {
     let mut stmt = conn.prepare(
         "SELECT node_id, base_url, role, ed25519_pubkey_hex, mtls_fingerprint, status, last_seen_at
@@ -394,6 +416,7 @@ pub fn list_federation_peers(conn: &Connection) -> StoreResult<Vec<FederationPee
     Ok(rows)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn trusted_peer_keys_from_db(conn: &Connection) -> StoreResult<Vec<TrustedPeerKey>> {
     let mut stmt = conn.prepare(
         "SELECT node_id, ed25519_pubkey_hex
@@ -412,6 +435,7 @@ pub fn trusted_peer_keys_from_db(conn: &Connection) -> StoreResult<Vec<TrustedPe
     Ok(rows)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn enqueue_outbox_event(
     conn: &Connection,
     input: &NewOutboxEvent,
@@ -530,6 +554,7 @@ pub fn enqueue_outbox_event(
     })
 }
 
+#[cfg(feature = "sqlite")]
 fn row_to_outbox_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<FederationOutboxEvent> {
     Ok(FederationOutboxEvent {
         seq: r.get(0)?,
@@ -547,6 +572,7 @@ fn row_to_outbox_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<FederationOutb
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn fetch_outbox_since(
     conn: &Connection,
     since_seq: i64,
@@ -567,6 +593,7 @@ pub fn fetch_outbox_since(
     Ok(rows)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_peer_cursor(conn: &Connection, peer_node_id: &str) -> StoreResult<i64> {
     let seq: Option<i64> = conn
         .query_row(
@@ -578,6 +605,7 @@ pub fn get_peer_cursor(conn: &Connection, peer_node_id: &str) -> StoreResult<i64
     Ok(seq.unwrap_or(0))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn advance_peer_cursor(
     conn: &Connection,
     peer_node_id: &str,
@@ -642,6 +670,7 @@ pub(crate) fn verify_federated_event_signature(
 }
 
 /// Builds the full event-sourced payload of an algedonic signal for S2 replication.
+#[cfg(feature = "sqlite")]
 pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreResult<Value> {
     let signal: Option<FederatedSignalRecord> = conn
         .query_row(
@@ -795,6 +824,7 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
 }
 
 /// Applies a federated S2 event atomically, idempotently (`event_id`), and paraconsistently.
+#[cfg(feature = "sqlite")]
 pub fn apply_federated_event(
     conn: &Connection,
     event: &FederationOutboxEvent,
@@ -826,6 +856,7 @@ pub fn apply_federated_event(
     }
 }
 
+#[cfg(feature = "sqlite")]
 fn apply_federated_event_inner(
     conn: &Connection,
     event: &FederationOutboxEvent,
@@ -949,6 +980,7 @@ pub(crate) fn decode_hex32_store(hex_str: &str, label: &str) -> StoreResult<[u8;
         .map_err(|_| StoreError::BadRequest(format!("{label} deve ter exatamente 32 bytes.")))
 }
 
+#[cfg(feature = "sqlite")]
 #[derive(Deserialize)]
 struct FederatedForkManifestPayload {
     fork_id: String,
@@ -967,6 +999,7 @@ struct FederatedForkManifestPayload {
     ml_dsa_65_signature_hex: Option<String>,
 }
 
+#[cfg(feature = "sqlite")]
 fn verify_fork_manifest_payload(payload: &Value) -> StoreResult<String> {
     let m: FederatedForkManifestPayload = serde_json::from_value(payload.clone())?;
     if !m.delta_status_zero {
@@ -1059,6 +1092,7 @@ fn verify_fork_manifest_payload(payload: &Value) -> StoreResult<String> {
     ))
 }
 
+#[cfg(feature = "sqlite")]
 #[derive(Deserialize)]
 struct FederatedContestationRecordPayload {
     issuer_pk_hex: String,
@@ -1069,6 +1103,7 @@ struct FederatedContestationRecordPayload {
     signature_hex: String,
 }
 
+#[cfg(feature = "sqlite")]
 fn verify_contestation_record_payload(payload: &Value) -> StoreResult<String> {
     const DOMAIN_CONTESTATION: &[u8] = b"stoch-host/contestation/v1";
     let rec: FederatedContestationRecordPayload = serde_json::from_value(payload.clone())?;
@@ -1100,6 +1135,7 @@ fn verify_contestation_record_payload(payload: &Value) -> StoreResult<String> {
     ))
 }
 
+#[cfg(feature = "sqlite")]
 fn apply_rehab_state_event(
     conn: &Connection,
     event: &FederationOutboxEvent,
@@ -1202,6 +1238,7 @@ fn apply_rehab_state_event(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn apply_official_channel_event(
     conn: &Connection,
     event: &FederationOutboxEvent,
@@ -1265,6 +1302,7 @@ fn apply_official_channel_event(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn apply_municipality_activated_event(
     conn: &Connection,
     event: &FederationOutboxEvent,
@@ -1397,6 +1435,7 @@ pub(crate) fn tier_rank(tier: &str) -> u8 {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 fn persist_equivocation_if_absent(
     conn: &Connection,
     entity_type: &str,
@@ -1432,6 +1471,7 @@ fn persist_equivocation_if_absent(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn apply_algedonic_signal_event(
     conn: &Connection,
     event: &FederationOutboxEvent,
@@ -1956,7 +1996,7 @@ fn apply_algedonic_signal_event(
     Ok((equivocation_detected, msg))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use crate::algedonia_repo::{

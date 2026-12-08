@@ -591,6 +591,7 @@ fn record_inep_mun_provenance_db(
 /// Sincroniza escolas e creches públicas reais do Censo Escolar INEP (`public_facilities`
 /// `school` | `daycare`), com download streaming + cache ZIP/CSV em `data/raw/inep/` e match
 /// automático ao bairro oficial IBGE.
+#[cfg(feature = "sqlite")]
 pub async fn sync_inep_schools(
     db_path: &Path,
     raw_cache_dir: &Path,
@@ -848,6 +849,7 @@ pub async fn sync_inep_schools_db(
 
 
 /// Importa arquivo CSV oficial do INEP Censo Escolar (`microdados_ed_basica_*.csv`) — escolas/creches públicas reais.
+#[cfg(feature = "sqlite")]
 pub fn import_inep_schools_csv(db_path: &Path, csv_path: &Path) -> StoreResult<BatchImportReport> {
     let db = CivicSqlDb::open_sqlite(db_path)?;
     import_inep_schools_csv_db(&db, csv_path)
@@ -908,7 +910,7 @@ pub fn import_inep_schools_csv_db(db: &CivicSqlDb, csv_path: &Path) -> StoreResu
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use std::io::Write;
 

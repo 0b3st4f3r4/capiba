@@ -16,12 +16,13 @@ use capiba_stoch::crdt::StoreCarryQueue;
 use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::federation_sync_repo::FederationOutboxEvent;
-use capiba_store::ledger_repo::{
-    LedgerCheckpointOut, create_signed_checkpoint, latest_checkpoint, utc_now_iso, verify_chain,
-};
+#[cfg(feature = "sqlite")]
+use capiba_store::ledger_repo::{create_signed_checkpoint, latest_checkpoint, verify_chain};
+use capiba_store::ledger_repo::{LedgerCheckpointOut, utc_now_iso};
 use capiba_store::ports::CivicOltpStore;
 use capiba_store::pqc::{HybridKeypair, HybridSignatureEnvelope};
 use capiba_store::sql_db::CivicSqlDb;
+#[cfg(feature = "sqlite")]
 use capiba_store::sqlite_adapter::SqliteCivicStore;
 use serde::{Deserialize, Serialize};
 
@@ -210,9 +211,18 @@ pub fn run_merkle_anchor_once_db(
 ) -> StoreResult<Option<MerkleAnchorRecord>> {
     let anchor_ref = format!("jsonl:{}", anchor_path.display());
     let cp_res = if !db.is_postgres() {
-        db.with_sqlite_conn(|conn| {
-            create_signed_checkpoint(conn, Some(&anchor_ref), Some(keypair), None)
-        })
+        #[cfg(feature = "sqlite")]
+        {
+            db.with_sqlite_conn(|conn| {
+                create_signed_checkpoint(conn, Some(&anchor_ref), Some(keypair), None)
+            })
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            Err(StoreError::BadRequest(String::from(
+                "Backend SQLite indisponível sem a feature 'sqlite'.",
+            )))
+        }
     } else {
         #[cfg(feature = "postgres")]
         {
@@ -240,6 +250,7 @@ pub fn run_merkle_anchor_once_db(
 
 /// Creates a PQC Merkle checkpoint (`ed25519+ml-dsa-65`) if there are new entries in `audit_ledger`
 /// and appends an auditable JSONL line to `anchor_path` (path-based SQLite wrapper).
+#[cfg(feature = "sqlite")]
 pub fn run_merkle_anchor_once(
     db_path: &Path,
     anchor_path: &Path,
@@ -272,6 +283,7 @@ pub fn read_merkle_anchors(anchor_path: &Path, max_entries: usize) -> Vec<Merkle
 }
 
 /// Starts internal periodic background jobs (disabled when `hours == 0`).
+#[cfg(feature = "sqlite")]
 pub fn spawn_background_jobs(
     db_path: PathBuf,
     keypair: Arc<HybridKeypair>,
@@ -308,20 +320,29 @@ async fn read_ledger_head_from_store(oltp: &dyn CivicOltpStore) -> StoreResult<(
 
 async fn read_ledger_head_from_db(db: &CivicSqlDb) -> StoreResult<(String, u64)> {
     if !db.is_postgres() {
-        let db_clone = db.clone();
-        return tokio::task::spawn_blocking(move || {
-            db_clone.with_sqlite_conn(|conn| {
-                if let Some(cp) = latest_checkpoint(conn)? {
-                    let seq = u64::try_from(cp.seq_end.max(1)).unwrap_or(1);
-                    return Ok((cp.merkle_root, seq));
-                }
-                let ver = verify_chain(conn)?;
-                let seq = u64::try_from(ver.checked_entries.max(1)).unwrap_or(1);
-                Ok((ver.last_entry_hash, seq))
+        #[cfg(feature = "sqlite")]
+        {
+            let db_clone = db.clone();
+            return tokio::task::spawn_blocking(move || {
+                db_clone.with_sqlite_conn(|conn| {
+                    if let Some(cp) = latest_checkpoint(conn)? {
+                        let seq = u64::try_from(cp.seq_end.max(1)).unwrap_or(1);
+                        return Ok((cp.merkle_root, seq));
+                    }
+                    let ver = verify_chain(conn)?;
+                    let seq = u64::try_from(ver.checked_entries.max(1)).unwrap_or(1);
+                    Ok((ver.last_entry_hash, seq))
+                })
             })
-        })
-        .await
-        .map_err(|e| StoreError::BadRequest(format!("Erro ao ler ledger para FROST: {e}")))?;
+            .await
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao ler ledger para FROST: {e}")))?;
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            return Err(StoreError::BadRequest(String::from(
+                "Backend SQLite indisponível sem a feature 'sqlite'.",
+            )));
+        }
     }
     #[cfg(feature = "postgres")]
     {
@@ -417,6 +438,7 @@ pub async fn run_distributed_frost_ceremony_once_db(
 
 /// Reads the current SQLite ledger head (`latest_checkpoint` / `verify_chain`) and triggers a
 /// distributed FROST `round1 -> round2 -> super-checkpoint` ceremony via [`FederationHttpClient`].
+#[cfg(feature = "sqlite")]
 pub async fn run_distributed_frost_ceremony_once(
     client: &FederationHttpClient,
     db_path: &Path,
@@ -431,6 +453,7 @@ pub async fn run_distributed_frost_ceremony_once(
 
 /// Starts internal periodic background jobs + S2 synchronizer (periodic pull +
 /// urgent push via `StoreCarryQueue`) when `s2_sync_interval_secs > 0`.
+#[cfg(feature = "sqlite")]
 pub fn spawn_background_jobs_with_sync(
     db_path: PathBuf,
     keypair: Arc<HybridKeypair>,
@@ -721,6 +744,7 @@ pub fn spawn_background_jobs_with_store_and_shutdown(
 
 /// Starts internal periodic jobs + S2 synchronizer + active FROST orchestrator and
 /// solar/allostatic poller when configured via environment variables (path-based SQLite wrapper).
+#[cfg(feature = "sqlite")]
 pub fn spawn_background_jobs_with_federation(
     db_path: PathBuf,
     keypair: Arc<HybridKeypair>,
@@ -1039,6 +1063,7 @@ pub fn checkpoint_wal_on_shutdown_db(db: &CivicSqlDb, label: Option<&Path>) {
 }
 
 /// Runs `PRAGMA optimize;` and `PRAGMA wal_checkpoint(TRUNCATE)` on graceful server shutdown.
+#[cfg(feature = "sqlite")]
 pub fn checkpoint_wal_on_shutdown(db_path: &Path) {
     match CivicSqlDb::open_sqlite(db_path) {
         Ok(db) => checkpoint_wal_on_shutdown_db(&db, Some(db_path)),

@@ -294,11 +294,12 @@ where
     Sleep: FnMut(Duration) -> FutSleep,
     FutSleep: std::future::Future<Output = ()>,
 {
-    for attempt in 0..=policy.max_429_retries {
+    let mut attempt = 0;
+    loop {
         match do_req(url.to_owned()).await {
             Ok(resp) => {
                 if !matches!(resp.status, 429 | 502 | 503 | 504)
-                    || attempt == policy.max_429_retries
+                    || attempt >= policy.max_429_retries
                 {
                     return Ok(resp);
                 }
@@ -310,15 +311,15 @@ where
                 sleep_fn(Duration::from_millis(delay_ms)).await;
             }
             Err(err) => {
-                if attempt >= 1 || attempt == policy.max_429_retries {
+                if attempt >= 1 || attempt >= policy.max_429_retries {
                     return Err(err);
                 }
                 let delay_ms = compute_429_backoff_ms(attempt, None, policy.base_backoff_ms);
                 sleep_fn(Duration::from_millis(delay_ms)).await;
             }
         }
+        attempt = attempt.saturating_add(1);
     }
-    unreachable!("loop always returns on attempt == max_429_retries")
 }
 
 enum WindowPageOutcome {

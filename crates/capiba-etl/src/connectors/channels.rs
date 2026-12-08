@@ -4,10 +4,13 @@
 use std::collections::{BTreeMap, HashMap};
 
 use capiba_core::cpf::normalize_pt_ascii;
+#[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::sql_db::{SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::sql_db::{SqlExec, SqlParam};
+#[cfg(feature = "sqlite")]
+use capiba_store::sql_db::SqliteConnRef;
 use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -567,6 +570,7 @@ pub fn enforce_channel_dispatch_policy_db(
 }
 
 /// Wrapper SQLite de [`enforce_channel_dispatch_policy_db`].
+#[cfg(feature = "sqlite")]
 pub fn enforce_channel_dispatch_policy(
     conn: &Connection,
 ) -> StoreResult<ChannelDispatchSyncReport> {
@@ -574,6 +578,7 @@ pub fn enforce_channel_dispatch_policy(
 }
 
 /// Semeia canais oficiais federais validados por domínio estrito (`.gov.br`, `.mp.br`, `.def.br`, `.tc.br`).
+#[cfg(feature = "sqlite")]
 pub fn seed_verified_federal_channels(conn: &Connection) -> StoreResult<usize> {
     seed_verified_federal_channels_db(&SqliteConnRef(conn))
 }
@@ -652,7 +657,7 @@ pub fn seed_verified_federal_channels_db(db: &impl SqlExec) -> StoreResult<usize
     Ok(updated)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

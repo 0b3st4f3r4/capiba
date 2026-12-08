@@ -1,29 +1,41 @@
 //! Reputation rankings, entity profiles, similar open signals, and formal dispatch letter rendering.
 
+#[cfg(feature = "sqlite")]
 use std::collections::{HashMap, HashSet};
 
+#[cfg(feature = "sqlite")]
 use capiba_core::reputation::DEFAULT_MIN_QUORUM;
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(feature = "sqlite")]
+use serde_json::json;
 
+use super::{external_channel_label, format_brl_value, raci_label_pt};
+#[cfg(feature = "sqlite")]
 use super::{
     MetricTimeWindow, OPEN_TIERS, OfficialOutcomeIndexOut, ReputationMetricsOut,
     ReputationProfileOut, ReputationRankingItemOut, SimilarSignalOut, StructuralLoadOut,
     cached_official_outcome, cached_structural_load, compute_hhi_10000_i64,
     compute_level1_cue_from_profile, compute_metrics_for_signals,
     compute_metrics_for_signals_windowed, compute_subunit_dispersion, diagnostic_priority_key,
-    evaluate_official_outcome_index, evaluate_structural_load, external_channel_label,
-    format_brl_value, raci_label_pt, resolve_mandate_signals_and_attribution,
-    signal_ids_for_entity, validate_mandate_status_filter,
+    evaluate_official_outcome_index, evaluate_structural_load,
+    resolve_mandate_signals_and_attribution, signal_ids_for_entity,
+    validate_mandate_status_filter,
 };
+#[cfg(feature = "sqlite")]
 use crate::capital_repo::list_contracts_with_audit;
+#[cfg(feature = "sqlite")]
 use crate::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use crate::ledger_repo::utc_now_iso;
+#[cfg(feature = "sqlite")]
 use crate::routing_repo::{
     JSON_ARRAY_SUBQUERY_SQL, TERRITORY_ANCESTRY_SQL, TERRITORY_SUBTREE_SQL, encode_sql_id_list,
     get_territory_ancestry,
 };
 
+#[cfg(feature = "sqlite")]
 pub fn get_reputation_rankings(
     conn: &Connection,
     entity_type: &str,
@@ -34,6 +46,7 @@ pub fn get_reputation_rankings(
     get_reputation_rankings_scoped(conn, entity_type, query, None, limit, min_quorum)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_reputation_rankings_scoped(
     conn: &Connection,
     entity_type: &str,
@@ -53,6 +66,7 @@ pub fn get_reputation_rankings_scoped(
     )
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_reputation_rankings_with_status(
     conn: &Connection,
     entity_type: &str,
@@ -514,6 +528,7 @@ pub fn get_reputation_rankings_with_status(
     Ok(items)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_entity_reputation_profile(
     conn: &Connection,
     entity_type: &str,
@@ -993,6 +1008,7 @@ pub fn get_entity_reputation_profile(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn find_similar_open_signals(
     conn: &Connection,
     territory_id: &str,

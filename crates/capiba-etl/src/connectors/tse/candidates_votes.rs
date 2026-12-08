@@ -5,9 +5,12 @@ use std::collections::HashMap;
 use std::io::BufRead;
 
 use capiba_core::cpf::normalize_pt_ascii;
+#[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
 use capiba_store::error::{StoreError, StoreResult};
-use capiba_store::sql_db::{SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::sql_db::{SqlExec, SqlParam};
+#[cfg(feature = "sqlite")]
+use capiba_store::sql_db::SqliteConnRef;
 use serde_json::json;
 
 use crate::common::csv::{
@@ -127,7 +130,7 @@ enum CandidateStanding {
     Suplente,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 pub(super) fn is_elected_status(raw_sit: &str) -> bool {
     let sit = normalize_pt_ascii(raw_sit).to_ascii_uppercase();
     sit.contains("ELEITO") && !sit.contains("NAO ELEITO") && !sit.contains("SUPLENTE")
@@ -209,6 +212,7 @@ fn upsert_parliamentary_office_db(
 /// Streams an official `consulta_cand_{YEAR}` CSV line by line and upserts into
 /// `mandates` (and `authority_units` for parliamentary offices).
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 pub fn ingest_tse_candidates_stream<R: BufRead>(
     tx: &Connection,
     reader: &mut R,
@@ -734,6 +738,7 @@ pub struct VotesStreamStats {
 /// Streams `votacao_candidato_munzona_{YEAR}`, aggregates electoral zones by
 /// `(mandate_id, territory_id)` keeping the final round (`MAX(NR_TURNO)`), and persists into
 /// `mandate_territory_votes`.
+#[cfg(feature = "sqlite")]
 pub fn ingest_tse_votes_stream<R: BufRead>(
     tx: &Connection,
     reader: &mut R,

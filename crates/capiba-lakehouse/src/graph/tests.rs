@@ -121,6 +121,7 @@ fn csr_detects_cgu_sanction_chain_through_contract() {
     assert!(rep.sanctioned_entities[0].contains("CGU CEIS 1002"));
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn sqlite_rebuild_ingests_multi_issuer_sanctions_and_preserves_cgu_compat() {
     let conn = Connection::open_in_memory().expect("mem");
@@ -299,6 +300,7 @@ fn homonym_partners_with_distinct_pdoc_hash_do_not_form_false_ring() {
     );
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn homonymy_mandate_match_respects_territorial_uf_scope() {
     let conn = Connection::open_in_memory().expect("mem");
@@ -372,6 +374,7 @@ fn homonymy_mandate_match_respects_territorial_uf_scope() {
     assert!(!rep.nominal_mandate_matches[0].contains("Vereador RS"));
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn bfs_does_not_double_count_flows_and_separates_sanction_stock() {
     let conn = Connection::open_in_memory().expect("mem");
@@ -1056,6 +1059,7 @@ fn fiscal_edge_kind_enforces_causal_flow_and_capital_divergence_guarantees_by_co
     assert!(rep_det.capital_divergence_alert_eligible);
 }
 
+#[cfg(feature = "sqlite")]
 #[test]
 fn sqlite_rebuild_traces_mandate_codevasf_contract_target_territories_and_cnpj_root8() {
     let conn = Connection::open_in_memory().expect("mem");
@@ -1432,7 +1436,9 @@ fn graph_entity_kind_parse_and_fiscal_flow_edges_support_canonical_phase2_node_t
     assert_eq!(GraphEntityKind::parse("loa").unwrap(), GraphEntityKind::AuthorityUnit);
     assert!(GraphEntityKind::parse("unknown_kind_xyz").is_err());
 
-    let conn = Connection::open_in_memory().expect("mem");
+    #[cfg(feature = "sqlite")]
+    {
+        let conn = Connection::open_in_memory().expect("mem");
     let db = CivicSqlDb::from_sqlite_connection(conn);
     db.init_schema().expect("schema");
 
@@ -1497,4 +1503,5 @@ fn graph_entity_kind_parse_and_fiscal_flow_edges_support_canonical_phase2_node_t
         .expect("cnpj_root_8 node reachable via StructuralAffiliation");
     assert_eq!(rep_root8.linked_contract_flow_cents, 0);
     assert_eq!(rep_root8.structural_affiliation_edges_traversed, 1);
+    }
 }

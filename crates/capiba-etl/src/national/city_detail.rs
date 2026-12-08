@@ -5,10 +5,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use capiba_core::cpf::normalize_pt_ascii;
+#[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
+#[cfg(feature = "sqlite")]
+use capiba_store::sql_db::SqliteConnRef;
 use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde_json::json;
 
@@ -92,6 +95,7 @@ pub fn municipality_has_full_detail_db(db: &impl SqlExec, mun_tid: &str) -> Stor
 }
 
 /// Wrapper compatível SQLite para `municipality_has_full_detail_db`.
+#[cfg(feature = "sqlite")]
 pub fn municipality_has_full_detail(conn: &Connection, mun_tid: &str) -> StoreResult<bool> {
     municipality_has_full_detail_db(&SqliteConnRef(conn), mun_tid)
 }
@@ -144,6 +148,7 @@ pub fn upsert_pending_if_untracked_db(
 
 /// Wrapper compatível SQLite para `upsert_pending_if_untracked_db`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 pub fn upsert_pending_if_untracked(
     conn: &Connection,
     territory_id: &str,
@@ -170,6 +175,7 @@ pub fn upsert_pending_if_untracked(
 /// ingere exclusivamente fontes oficiais primárias (IBGE Localidades/Malhas/Censo 2022, SICONFI,
 /// CNES/DataSUS, PNCP) e registra em `territory_data_provenance` o status auditável de todos os
 /// 6 eixos (`ingested`, `measured_zero`, `inapplicable`, `entity_omission_verified`, `connector_pending`, `source_unavailable`).
+#[cfg(feature = "sqlite")]
 pub async fn enrich_municipality_full_detail(
     db_path: &Path,
     params_in: &EnrichCityParams<'_>,
@@ -876,7 +882,7 @@ pub async fn enrich_municipality_full_detail_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::db::{init_schema, open_connection};

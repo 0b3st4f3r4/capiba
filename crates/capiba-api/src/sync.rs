@@ -4,6 +4,7 @@
 //! periodic pull (`GET /api/federation/events`), and urgent push via `StoreCarryQueue` (DTN).
 
 use std::collections::HashMap;
+#[cfg(feature = "sqlite")]
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,12 +12,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use capiba_core::sha256::sha256_hex;
 use capiba_federation::LockFreeMetrics;
 use capiba_stoch::crdt::{CrdtError, StoreCarryBundle, StoreCarryQueue};
+#[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
 use capiba_store::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use capiba_store::federation_sync_repo::{
-    FederationOutboxEvent, FederationPeerRow, NewOutboxEvent, TrustedPeerKey,
     advance_peer_cursor, apply_federated_event, build_signal_sync_payload, enqueue_outbox_event,
     trusted_peer_keys_from_db,
+};
+use capiba_store::federation_sync_repo::{
+    FederationOutboxEvent, FederationPeerRow, NewOutboxEvent, TrustedPeerKey,
 };
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::ports::CivicOltpStore;
@@ -36,6 +41,7 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(feature = "sqlite")]
 #[allow(clippy::too_many_arguments)]
 pub fn emit_outbox_event(
     conn: &Connection,
@@ -77,18 +83,27 @@ pub fn emit_outbox_event_db(
     urgent: bool,
 ) -> StoreResult<FederationOutboxEvent> {
     if !db.is_postgres() {
-        return db.with_sqlite_conn(|conn| {
-            emit_outbox_event(
-                conn,
-                origin_node_id,
-                ed_seed,
-                event_type,
-                entity_id,
-                natural_key,
-                payload,
-                urgent,
-            )
-        });
+        #[cfg(feature = "sqlite")]
+        {
+            return db.with_sqlite_conn(|conn| {
+                emit_outbox_event(
+                    conn,
+                    origin_node_id,
+                    ed_seed,
+                    event_type,
+                    entity_id,
+                    natural_key,
+                    payload,
+                    urgent,
+                )
+            });
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            return Err(StoreError::BadRequest(String::from(
+                "Backend SQLite indisponível sem a feature 'sqlite'.",
+            )));
+        }
     }
     #[cfg(feature = "postgres")]
     {
@@ -114,6 +129,7 @@ pub fn emit_outbox_event_db(
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub fn emit_signal_outbox_event(
     conn: &Connection,
     origin_node_id: &str,
@@ -142,9 +158,18 @@ pub fn emit_signal_outbox_event_db(
     urgent: bool,
 ) -> StoreResult<FederationOutboxEvent> {
     if !db.is_postgres() {
-        return db.with_sqlite_conn(|conn| {
-            emit_signal_outbox_event(conn, origin_node_id, ed_seed, signal_id, urgent)
-        });
+        #[cfg(feature = "sqlite")]
+        {
+            return db.with_sqlite_conn(|conn| {
+                emit_signal_outbox_event(conn, origin_node_id, ed_seed, signal_id, urgent)
+            });
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            return Err(StoreError::BadRequest(String::from(
+                "Backend SQLite indisponível sem a feature 'sqlite'.",
+            )));
+        }
     }
     #[cfg(feature = "postgres")]
     {
@@ -175,6 +200,7 @@ pub fn emit_signal_outbox_event_db(
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub fn emit_consumed_capability_outbox_event(
     conn: &Connection,
     origin_node_id: &str,
@@ -219,6 +245,7 @@ pub fn emit_consumed_capability_outbox_event_db(
     )
 }
 
+#[cfg(feature = "sqlite")]
 pub fn emit_capability_pair_for_pass(
     conn: &Connection,
     origin_node_id: &str,
@@ -492,6 +519,7 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
     mut retry_tracker: Option<&mut DtnRetryTracker>,
 ) -> StoreResult<S2SyncCycleStats> {
     let urgent_since_seq = get_peer_cursor_db(db, URGENT_OUTBOX_CURSOR_KEY).await?;
+    #[cfg_attr(not(feature = "sqlite"), allow(unused_variables))]
     let (peers, trusted_keys, outbox_events) = load_peers_and_outbox(db, urgent_since_seq).await?;
 
     let _ = ed_seed; // reserved for future handshake signatures
@@ -603,34 +631,43 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
                 unreachable!("is_postgres() só é verdadeiro com feature postgres habilitada")
             }
         } else {
-            let db_apply = db.clone();
-            let trusted_clone = trusted_keys.clone();
-            let peer_id_apply = peer.node_id.clone();
-            let events = body.events;
-            tokio::task::spawn_blocking(move || -> StoreResult<(usize, usize)> {
-                db_apply.with_sqlite_conn(|conn| {
-                    let trusted_fresh = if trusted_clone.is_empty() {
-                        trusted_peer_keys_from_db(conn)?
-                    } else {
-                        trusted_clone
-                    };
-                    let mut applied_cnt = 0usize;
-                    let mut eq_cnt = 0usize;
-                    for ev in &events {
-                        let outcome = apply_federated_event(conn, ev, &trusted_fresh)?;
-                        if outcome.applied {
-                            applied_cnt += 1;
+            #[cfg(feature = "sqlite")]
+            {
+                let db_apply = db.clone();
+                let trusted_clone = trusted_keys.clone();
+                let peer_id_apply = peer.node_id.clone();
+                let events = body.events;
+                tokio::task::spawn_blocking(move || -> StoreResult<(usize, usize)> {
+                    db_apply.with_sqlite_conn(|conn| {
+                        let trusted_fresh = if trusted_clone.is_empty() {
+                            trusted_peer_keys_from_db(conn)?
+                        } else {
+                            trusted_clone
+                        };
+                        let mut applied_cnt = 0usize;
+                        let mut eq_cnt = 0usize;
+                        for ev in &events {
+                            let outcome = apply_federated_event(conn, ev, &trusted_fresh)?;
+                            if outcome.applied {
+                                applied_cnt += 1;
+                            }
+                            if outcome.equivocation_detected {
+                                eq_cnt += 1;
+                            }
+                            let _ = advance_peer_cursor(conn, &peer_id_apply, ev.seq)?;
                         }
-                        if outcome.equivocation_detected {
-                            eq_cnt += 1;
-                        }
-                        let _ = advance_peer_cursor(conn, &peer_id_apply, ev.seq)?;
-                    }
-                    Ok((applied_cnt, eq_cnt))
+                        Ok((applied_cnt, eq_cnt))
+                    })
                 })
-            })
-            .await
-            .map_err(|e| StoreError::BadRequest(format!("Erro aplicação S2: {e}")))??
+                .await
+                .map_err(|e| StoreError::BadRequest(format!("Erro aplicação S2: {e}")))??
+            }
+            #[cfg(not(feature = "sqlite"))]
+            {
+                return Err(StoreError::BadRequest(String::from(
+                    "Backend SQLite indisponível sem a feature 'sqlite'.",
+                )));
+            }
         };
 
             stats.pulled_events += applied;
@@ -810,6 +847,7 @@ pub async fn run_s2_sync_cycle_db(
 }
 
 /// File-path SQLite compatibility wrapper (`run_s2_sync_cycle`).
+#[cfg(feature = "sqlite")]
 pub async fn run_s2_sync_cycle(
     db_path: &Path,
     node_id: &str,
@@ -858,6 +896,7 @@ mod tests {
         assert_eq!(alert.share_ppm, 1_000_000);
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn dtn_s2_sync_avoids_starvation_after_150_non_urgent_and_preserves_queue_on_push_failure()
     {
@@ -1038,6 +1077,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn s2_two_peer_pull_convergence_and_dtn_retry_budget_shed() {
         use axum::{Router, routing::{get, post}};

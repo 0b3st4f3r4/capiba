@@ -645,7 +645,7 @@ pub async fn sync_ckan_catalog_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use capiba_store::db::{init_schema, open_connection};
 

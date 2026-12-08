@@ -1,29 +1,48 @@
 //! Full algedonic engine: submission, corroboration, PQC-signed dossier, anti-greenwashing, and escalation.
 
 
+#[cfg(feature = "sqlite")]
 use capiba_core::algedonia::{
     AlgedoniaConfig, InstitutionalSourceClaim, MediatedEntityKind, compute_algedonic_score_x100,
     evaluate_mediated_halt_eligibility, evaluate_next_trust_tier,
     evaluate_qualified_collective_mediation, evaluate_vital_halt,
 };
+#[cfg(not(feature = "sqlite"))]
+use capiba_core::algedonia::{AlgedoniaConfig, evaluate_vital_halt};
+#[cfg(feature = "sqlite")]
 use capiba_core::privacy::sanitize_signal_text;
-use capiba_core::sha256::{sha256, sha256_hex};
-use chrono::{DateTime, Datelike, Duration, Utc};
+use capiba_core::sha256::sha256;
+#[cfg(feature = "sqlite")]
+use capiba_core::sha256::sha256_hex;
+use chrono::{DateTime, Datelike, Utc};
+#[cfg(feature = "sqlite")]
+use chrono::Duration;
 use rand::RngCore;
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(feature = "sqlite")]
+use serde_json::json;
+#[cfg(feature = "sqlite")]
 use uuid::Uuid;
 
+#[cfg(feature = "sqlite")]
 use crate::capital_repo::get_signal_capital_context;
 use crate::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use crate::ledger_repo::{append_event, canonical_json, utc_now_iso};
+#[cfg(feature = "sqlite")]
 use crate::pqc::HybridKeypair;
+#[cfg(feature = "sqlite")]
 use crate::reputation_repo::render_formal_letter_text;
+use crate::routing_repo::ResolvedTarget;
+#[cfg(feature = "sqlite")]
 use crate::routing_repo::{
-    ResolvedTarget, TERRITORY_SUBTREE_SQL, infer_dimensions_from_facility,
-    initial_target_status, resolve_matrix_targets,
+    TERRITORY_SUBTREE_SQL, infer_dimensions_from_facility, initial_target_status,
+    resolve_matrix_targets,
 };
+#[cfg(feature = "sqlite")]
 use crate::territory_repo::ensure_verified_active_osc;
 
 pub const COMMUNITY_QUORUM_THRESHOLD: usize = 3;
@@ -501,22 +520,30 @@ mod transitions;
 #[cfg(test)]
 mod tests;
 
-pub use mediated::{
-    MediatedEntityProfileOut, MediatedSignalInput, get_mediated_entity_profile,
-    submit_mediated_signal,
-};
+pub use mediated::{MediatedEntityProfileOut, MediatedSignalInput};
+#[cfg(feature = "sqlite")]
+pub use mediated::{get_mediated_entity_profile, submit_mediated_signal};
+#[cfg(feature = "sqlite")]
 pub(crate) use mediated::{entity_covers_signal_territory_sqlite, load_signal_institutional_claims_sqlite};
 pub use reopen::{
     ReopenPrecheckOut, ReopenSignalInput, ReopenSignalReceipt, RetractSignalInput,
-    RetractSignalReceipt, commit_reopen_resolved_signal, precheck_reopen_signal,
-    record_reopen_attestation_only, retract_signal,
+    RetractSignalReceipt,
+};
+#[cfg(feature = "sqlite")]
+pub use reopen::{
+    commit_reopen_resolved_signal, precheck_reopen_signal, record_reopen_attestation_only,
+    retract_signal,
 };
 pub use transitions::{
     CommunityAttestationInput, CommunityAttestationReceipt, OverdueReviewSweepOut,
-    community_attestation_message, confirm_community_resolution, contest_authority_response,
-    escalate_overdue_signal, record_authority_response, submit_community_attestation,
-    sweep_overdue_response_reviews, validate_substantive_evidence_hash,
+    community_attestation_message, validate_substantive_evidence_hash,
 };
+#[cfg(feature = "sqlite")]
+pub use transitions::{
+    confirm_community_resolution, contest_authority_response, escalate_overdue_signal,
+    record_authority_response, submit_community_attestation, sweep_overdue_response_reviews,
+};
+#[cfg(feature = "sqlite")]
 pub(crate) use transitions::activate_escalation_stage;
 
 pub fn extract_entity_pubkeys_hex(pem_opt: Option<&str>, json_obj: &Value) -> Vec<String> {
@@ -564,6 +591,7 @@ pub(crate) fn witness_issuer_bytes(
         .and_then(|v| <[u8; 32]>::try_from(v).ok())
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) const SIGNAL_SUMMARY_SELECT: &str = "
 SELECT
     s.id, s.protocol_code, s.territory_id, t.name AS territory_name,
@@ -589,6 +617,7 @@ FROM algedonic_signals s
 LEFT JOIN territories t ON t.id = s.territory_id
 LEFT JOIN authority_units au ON au.id = s.primary_authority_unit_id";
 
+#[cfg(feature = "sqlite")]
 pub fn row_to_signal_summary(r: &Row<'_>) -> rusqlite::Result<SignalSummaryOut> {
     let score_x100: i64 = r.get(17)?;
     Ok(SignalSummaryOut {
@@ -683,6 +712,7 @@ pub(crate) fn classify_burst_counts(
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn classify_burst_anomaly(
     conn: &Connection,
     territory_id: &str,
@@ -722,6 +752,7 @@ pub(super) fn classify_burst_anomaly(
     ))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn resolve_municipality_id_sqlite(conn: &Connection, territory_id: &str) -> StoreResult<String> {
     let mun: Option<String> = conn
         .query_row(
@@ -741,6 +772,7 @@ pub fn resolve_municipality_id_sqlite(conn: &Connection, territory_id: &str) -> 
 }
 
 
+#[cfg(feature = "sqlite")]
 pub fn submit_signal(
     conn: &mut Connection,
     input: &SubmitSignalInput,
@@ -753,6 +785,7 @@ pub fn submit_signal(
     submit_signal_with_target(conn, &wrapped, cfg)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn submit_signal_with_target(
     conn: &mut Connection,
     full_input: &SubmitSignalWithTargetInput,
@@ -1095,6 +1128,7 @@ pub fn submit_signal_with_target(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn corroborate_signal(
     conn: &mut Connection,
     signal_id: &str,
@@ -1117,6 +1151,7 @@ pub fn corroborate_signal(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 pub fn corroborate_signal_with_nullifier(
     conn: &mut Connection,
     signal_id: &str,
@@ -1141,6 +1176,7 @@ pub fn corroborate_signal_with_nullifier(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "sqlite")]
 pub fn corroborate_signal_full(
     conn: &mut Connection,
     signal_id: &str,
@@ -1466,6 +1502,7 @@ pub fn corroborate_signal_full(
     })
 }
 
+#[cfg(feature = "sqlite")]
 struct DossierSignalRow {
     protocol_code: String,
     territory_id: String,
@@ -1484,6 +1521,7 @@ struct DossierSignalRow {
     ext_code: Option<String>,
 }
 
+#[cfg(feature = "sqlite")]
 pub fn generate_verifiable_dossier(
     conn: &Connection,
     signal_id: &str,
@@ -1773,6 +1811,7 @@ pub fn generate_verifiable_dossier(
 }
 
 
+#[cfg(feature = "sqlite")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn list_signals_page_filtered(
     conn: &Connection,
@@ -2002,6 +2041,7 @@ pub(crate) fn list_signals_page_filtered(
     Ok((rows, total_count))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_signals_page(
     conn: &Connection,
     territory_id: Option<&str>,
@@ -2023,6 +2063,7 @@ pub fn list_signals_page(
     )
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_signals(
     conn: &Connection,
     territory_id: Option<&str>,
@@ -2043,6 +2084,7 @@ pub fn list_signals(
     Ok(rows)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_signal_detail(conn: &Connection, signal_id: &str) -> StoreResult<SignalDetailOut> {
     let sql = format!("{SIGNAL_SUMMARY_SELECT} WHERE s.id = ?1");
     let signal: Option<SignalSummaryOut> = conn

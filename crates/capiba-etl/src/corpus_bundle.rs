@@ -7,28 +7,43 @@
 //!   `static/*.geojson` atomicamente e faz merge das tabelas ETL no banco alvo preservando
 //!   tabelas operacionais/federação e chaves de runtime em `authority_units.official_channels_json`.
 
+#[cfg(feature = "sqlite")]
 use std::collections::BTreeSet;
+#[cfg(feature = "sqlite")]
 use std::fs::{self, File};
+#[cfg(feature = "sqlite")]
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "sqlite")]
+use std::path::{Component, PathBuf};
 
+#[cfg(feature = "sqlite")]
 use capiba_core::sha256::{Sha256, hex_encode};
+#[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
 use capiba_store::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::pqc::{
-    HybridKeypair, HybridPublicKeyInfo, HybridSignatureEnvelope, verify_with_public_key,
-};
-use capiba_store::sql_db::{CivicSqlDb, SqlParam, SqlRow};
+use capiba_store::pqc::{HybridPublicKeyInfo, HybridSignatureEnvelope};
+#[cfg(feature = "sqlite")]
+use capiba_store::pqc::{HybridKeypair, verify_with_public_key};
+use capiba_store::sql_db::CivicSqlDb;
+#[cfg(feature = "sqlite")]
+use capiba_store::sql_db::{SqlParam, SqlRow};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "sqlite")]
 use zip::CompressionMethod;
+#[cfg(feature = "sqlite")]
 use zip::write::SimpleFileOptions;
 
+#[cfg(feature = "sqlite")]
 use crate::common::hash::sha256_file;
+#[cfg(feature = "sqlite")]
 use crate::common::merge_official_channels_upsert_sql;
 
 pub const CORPUS_BUNDLE_FILENAME: &str = "corpus-bundle.zip";
 pub const CORPUS_MANIFEST_FILENAME: &str = "corpus-manifest.json";
+#[cfg(feature = "sqlite")]
 const CORPUS_DB_ARCHIVE_PATH: &str = "capiba_brasil.db";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -75,6 +90,7 @@ pub struct CorpusBundleApplyReport {
     pub signature_verified: bool,
 }
 
+#[cfg(feature = "sqlite")]
 fn manifest_signing_message(manifest: &CorpusManifest) -> String {
     format!(
         "capiba:corpus-manifest:v1|{}|{}|{}",
@@ -82,6 +98,7 @@ fn manifest_signing_message(manifest: &CorpusManifest) -> String {
     )
 }
 
+#[cfg(feature = "sqlite")]
 fn collect_geojson_files(static_dir: &Path) -> StoreResult<Vec<(String, PathBuf)>> {
     if !static_dir.exists() {
         return Ok(Vec::new());
@@ -92,6 +109,7 @@ fn collect_geojson_files(static_dir: &Path) -> StoreResult<Vec<(String, PathBuf)
     Ok(out)
 }
 
+#[cfg(feature = "sqlite")]
 fn collect_geojson_recursive(
     root: &Path,
     cur: &Path,
@@ -126,6 +144,7 @@ fn collect_geojson_recursive(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn stream_file_to_zip<W: Write + std::io::Seek>(
     zw: &mut zip::ZipWriter<W>,
     archive_path: &str,
@@ -164,6 +183,7 @@ fn stream_file_to_zip<W: Write + std::io::Seek>(
 /// Exporta `capiba_brasil.db` (após `VACUUM INTO` no SQLite ou dump para SQLite temporário
 /// no PostgreSQL) + `static/**/*.geojson` para `<out_dir>/corpus-bundle.zip` e grava
 /// `<out_dir>/corpus-manifest.json`.
+#[cfg(feature = "sqlite")]
 pub fn export_corpus_bundle(
     db_path: &Path,
     static_dir: &Path,
@@ -181,6 +201,19 @@ pub fn export_corpus_bundle(
 }
 
 /// Versão dual-SQL de [`export_corpus_bundle`] operando sobre [`CivicSqlDb`] (SQLite ou PostgreSQL).
+#[cfg(not(feature = "sqlite"))]
+pub fn export_corpus_bundle_db(
+    _db: &CivicSqlDb,
+    _static_dir: &Path,
+    _out_dir: &Path,
+    _signing_seed: Option<&str>,
+) -> StoreResult<CorpusBundleExportReport> {
+    Err(StoreError::BadRequest(String::from(
+        "Exportação de corpus-bundle (.db) requer compilação com `--features sqlite`.",
+    )))
+}
+
+#[cfg(feature = "sqlite")]
 pub fn export_corpus_bundle_db(
     db: &CivicSqlDb,
     static_dir: &Path,
@@ -301,6 +334,7 @@ pub fn export_corpus_bundle_db(
     })
 }
 
+#[cfg(feature = "sqlite")]
 fn validate_safe_static_rel_path(archive_path: &str) -> StoreResult<PathBuf> {
     let rel_str = archive_path.strip_prefix("static/").ok_or_else(|| {
         StoreError::BadRequest(format!("Caminho fora de static/: '{archive_path}'"))
@@ -324,6 +358,7 @@ fn validate_safe_static_rel_path(archive_path: &str) -> StoreResult<PathBuf> {
     Ok(rel.to_path_buf())
 }
 
+#[cfg(feature = "sqlite")]
 fn extract_and_verify_entry(
     entry: &mut zip::read::ZipFile<'_, File>,
     dest_path: &Path,
@@ -389,6 +424,7 @@ fn extract_and_verify_entry(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn bundle_table_exists(conn: &Connection, table_name: &str) -> StoreResult<bool> {
     let exists: i64 = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM bundle_db.sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -398,6 +434,7 @@ fn bundle_table_exists(conn: &Connection, table_name: &str) -> StoreResult<bool>
     Ok(exists != 0)
 }
 
+#[cfg(feature = "sqlite")]
 fn merge_bundle_tables(conn: &Connection, bundle_db_path: &Path) -> StoreResult<Vec<String>> {
     conn.execute("ATTACH DATABASE ?1 AS bundle_db", [bundle_db_path.to_string_lossy().as_ref()])?;
 
@@ -817,6 +854,7 @@ fn merge_bundle_tables(conn: &Connection, bundle_db_path: &Path) -> StoreResult<
     Ok(merged_tables)
 }
 
+#[cfg(feature = "sqlite")]
 fn sqlite_source_has_table(src_db: &CivicSqlDb, table_name: &str) -> StoreResult<bool> {
     let row = src_db.query_opt(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -825,6 +863,7 @@ fn sqlite_source_has_table(src_db: &CivicSqlDb, table_name: &str) -> StoreResult
     Ok(row.and_then(|r| r.get_bool(0).ok()).unwrap_or(false))
 }
 
+#[cfg(feature = "sqlite")]
 fn copy_corpus_tables_between_dbs(
     src_db: &CivicSqlDb,
     dst_db: &CivicSqlDb,
@@ -1506,6 +1545,7 @@ fn copy_corpus_tables_between_dbs(
     })
 }
 
+#[cfg(feature = "sqlite")]
 const CORPUS_EXPORT_TABLES: &[&str] = &[
     "policy_domains",
     "municipalities_catalog",
@@ -1528,6 +1568,7 @@ const CORPUS_EXPORT_TABLES: &[&str] = &[
     "territory_stoch_snapshots",
 ];
 
+#[cfg(feature = "sqlite")]
 fn sanitize_exported_corpus_sqlite(snapshot_path: &Path) -> StoreResult<()> {
     let conn = capiba_store::db::open_connection(snapshot_path)?;
     conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
@@ -1565,6 +1606,7 @@ fn sanitize_exported_corpus_sqlite(snapshot_path: &Path) -> StoreResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn export_corpus_sqlite_snapshot_from_db(src_db: &CivicSqlDb, dst_sqlite: &Path) -> StoreResult<()> {
     let dst_db = CivicSqlDb::open_sqlite(dst_sqlite)?;
     dst_db.init_schema()?;
@@ -1575,6 +1617,7 @@ fn export_corpus_sqlite_snapshot_from_db(src_db: &CivicSqlDb, dst_sqlite: &Path)
 /// Verifica manifesto SHA-256 (e assinatura PQC se presente), extrai `static/**/*.geojson`
 /// atomicamente e aplica merge das tabelas ETL em `db_path` preservando runtime e
 /// `official_channels_json`.
+#[cfg(feature = "sqlite")]
 pub fn apply_corpus_bundle(
     db_path: &Path,
     static_dir: &Path,
@@ -1600,6 +1643,21 @@ pub fn apply_corpus_bundle(
 }
 
 /// Versão dual-SQL de [`apply_corpus_bundle`] operando sobre [`CivicSqlDb`] (SQLite ou PostgreSQL).
+#[cfg(not(feature = "sqlite"))]
+pub fn apply_corpus_bundle_db(
+    _db: &CivicSqlDb,
+    _db_label: &str,
+    _staging_dir: &Path,
+    _static_dir: &Path,
+    _in_dir: &Path,
+    _trusted_signer_pks: &[HybridPublicKeyInfo],
+) -> StoreResult<CorpusBundleApplyReport> {
+    Err(StoreError::BadRequest(String::from(
+        "Aplicação de corpus-bundle (.db) requer compilação com `--features sqlite`.",
+    )))
+}
+
+#[cfg(feature = "sqlite")]
 pub fn apply_corpus_bundle_db(
     db: &CivicSqlDb,
     db_label: &str,
@@ -1776,7 +1834,7 @@ pub fn apply_corpus_bundle_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use capiba_store::db::{init_schema, open_connection};

@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
+#[cfg(feature = "sqlite")]
 pub use rusqlite::{Connection, OpenFlags};
+#[cfg(feature = "sqlite")]
 use rusqlite::params;
 
 use crate::error::{StoreError, StoreResult};
@@ -94,6 +96,7 @@ pub const DEFAULT_POLICY_DOMAINS: &[(&str, &str, &str, &str, i64, &str)] = &[
     ),
 ];
 
+#[cfg(feature = "sqlite")]
 fn clamp_u64_option(raw: Option<&str>, default: u64, min: u64, max: u64) -> u64 {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -102,11 +105,13 @@ fn clamp_u64_option(raw: Option<&str>, default: u64, min: u64, max: u64) -> u64 
         .unwrap_or(default)
 }
 
+#[cfg(feature = "sqlite")]
 fn parse_clamped_env_u64(key: &str, default: u64, min: u64, max: u64) -> u64 {
     let val = std::env::var(key).ok();
     clamp_u64_option(val.as_deref(), default, min, max)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn open_connection(path: &Path) -> StoreResult<Connection> {
     let conn = if path.to_str() == Some(":memory:") {
         Connection::open_in_memory()?
@@ -141,6 +146,7 @@ pub fn open_connection(path: &Path) -> StoreResult<Connection> {
 
 /// Opens a strictly read-only SQLite connection (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX`)
 /// with `query_only = ON`, `mmap_size = 0`, `busy_timeout = 5000`, and bounded `cache_size`.
+#[cfg(feature = "sqlite")]
 pub fn open_readonly_connection(path: &Path) -> StoreResult<Connection> {
     if path.to_str() == Some(":memory:") {
         return Err(StoreError::BadRequest(String::from(
@@ -207,12 +213,14 @@ pub fn harden_private_file_permissions(path: &Path) -> StoreResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 pub fn open_identity_connection(path: &Path) -> StoreResult<Connection> {
     let conn = open_connection(path)?;
     harden_private_file_permissions(path)?;
     Ok(conn)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn init_identity_schema(conn: &Connection) -> StoreResult<()> {
     conn.execute_batch(IDENTITY_SCHEMA_SQL)?;
     ensure_identity_idempotent_columns(conn)?;
@@ -229,6 +237,7 @@ pub fn init_identity_schema(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn ensure_identity_idempotent_columns(conn: &Connection) -> StoreResult<()> {
     let cols = table_column_names(conn, "citizen_accounts")?;
     let additions: &[(&str, &str)] = &[
@@ -278,6 +287,7 @@ fn ensure_identity_idempotent_columns(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn deduplicate_qsa_partners_if_needed(conn: &Connection) -> StoreResult<()> {
     let qsa_exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'contractor_partners_qsa')",
@@ -306,6 +316,7 @@ fn deduplicate_qsa_partners_if_needed(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn ensure_pre_schema_nullifier_columns(conn: &Connection) -> StoreResult<()> {
     for tbl in [
         "signal_corroborations",
@@ -366,6 +377,7 @@ fn ensure_pre_schema_nullifier_columns(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 pub fn init_schema(conn: &Connection) -> StoreResult<()> {
     deduplicate_qsa_partners_if_needed(conn)?;
     migrate_table_rebuilds(conn)?;
@@ -420,6 +432,7 @@ pub fn init_schema(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn table_column_names(conn: &Connection, table: &str) -> StoreResult<Vec<String>> {
     let safe_table = validate_sql_identifier(table)?;
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({safe_table})"))?;
@@ -429,6 +442,7 @@ fn table_column_names(conn: &Connection, table: &str) -> StoreResult<Vec<String>
     Ok(cols)
 }
 
+#[cfg(feature = "sqlite")]
 fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
     let terr_sql: Option<String> = conn
         .query_row(
@@ -992,6 +1006,7 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 fn ensure_idempotent_columns(conn: &Connection) -> StoreResult<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(algedonic_signals)")?;
     let sig_cols: Vec<String> = stmt
@@ -1347,6 +1362,7 @@ fn ensure_idempotent_columns(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 pub fn seed_policy_domains(conn: &Connection) -> StoreResult<()> {
     let mut stmt = conn.prepare(
         "INSERT OR IGNORE INTO policy_domains (
@@ -1360,7 +1376,7 @@ pub fn seed_policy_domains(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::{
         clamp_u64_option, init_identity_schema, init_schema, open_connection,

@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 default = ["sqlite"]
-sqlite = []
+sqlite = ["dep:rusqlite"]
 postgres = [
     "dep:deadpool-postgres",
     "dep:tokio-postgres",
@@ -29,7 +29,7 @@ ed25519-dalek.workspace = true
 fips204.workspace = true
 hex.workspace = true
 rand.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

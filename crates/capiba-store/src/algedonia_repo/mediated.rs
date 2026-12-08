@@ -1,24 +1,36 @@
 //! Institutional-mediated algedonic signal submission and entity profile queries.
 
+#[cfg(feature = "sqlite")]
 use capiba_core::algedonia::{
     AlgedoniaConfig, InstitutionalSourceClaim, MEDIATED_RATE_LIMIT_MAX_SIGNALS,
     MEDIATED_RATE_LIMIT_WINDOW_MINUTES, MediatedEntityKind, classify_institutional_kind,
     compute_algedonic_score_x100, evaluate_qualified_collective_mediation,
 };
+#[cfg(feature = "sqlite")]
 use capiba_core::privacy::sanitize_signal_text;
+#[cfg(feature = "sqlite")]
 use capiba_core::sha256::sha256_hex;
+#[cfg(feature = "sqlite")]
 use chrono::{Duration, Utc};
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "sqlite")]
 use serde_json::{Value, json};
+#[cfg(feature = "sqlite")]
 use uuid::Uuid;
 
+use super::SubmitSignalInput;
+#[cfg(feature = "sqlite")]
 use super::{
-    ContractSubjectTargetInput, SignalReceiptOut, SubmitSignalInput, extract_entity_pubkeys_hex,
+    ContractSubjectTargetInput, SignalReceiptOut, extract_entity_pubkeys_hex,
     generate_protocol_code, resolve_municipality_id_sqlite, select_primary_authority,
 };
+#[cfg(feature = "sqlite")]
 use crate::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use crate::ledger_repo::append_event;
+#[cfg(feature = "sqlite")]
 use crate::routing_repo::{
     infer_dimensions_from_facility, initial_target_status,
     resolve_matrix_targets,
@@ -47,6 +59,7 @@ pub struct MediatedSignalInput {
 }
 
 
+#[cfg(feature = "sqlite")]
 pub fn get_mediated_entity_profile(
     conn: &Connection,
     entity_id: &str,
@@ -164,6 +177,7 @@ pub fn get_mediated_entity_profile(
     Ok(None)
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn entity_covers_signal_territory_sqlite(
     conn: &Connection,
     profile: &MediatedEntityProfileOut,
@@ -180,6 +194,7 @@ pub(crate) fn entity_covers_signal_territory_sqlite(
     Ok(sig_ancestry.iter().any(|a| a == &profile.territory_id))
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn load_signal_institutional_claims_sqlite(
     conn: &Connection,
     signal_id: &str,
@@ -234,6 +249,7 @@ pub(crate) fn load_signal_institutional_claims_sqlite(
     Ok(claims)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn submit_mediated_signal(
     conn: &mut Connection,
     input: &MediatedSignalInput,

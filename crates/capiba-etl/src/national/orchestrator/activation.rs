@@ -403,6 +403,7 @@ fn build_already_active_report(
 }
 
 /// Activates and provisions **any Brazilian municipality** on demand (by IBGE code or name+UF).
+#[cfg(feature = "sqlite")]
 pub async fn activate_municipality(
     db_path: &Path,
     static_dir: &Path,

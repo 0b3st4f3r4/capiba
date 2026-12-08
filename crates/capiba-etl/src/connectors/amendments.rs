@@ -5,10 +5,13 @@
 use std::collections::HashMap;
 
 use capiba_core::cpf::normalize_pt_ascii;
+#[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
+#[cfg(feature = "sqlite")]
+use capiba_store::sql_db::SqliteConnRef;
 use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
 use chrono::{Datelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -569,6 +572,7 @@ fn federal_legislature_for_year(ano: i64, ref_date_ymd: &str) -> (i64, String, S
     (start_yr, term_start, term_end, status, term_status)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn persist_transferegov_emendas(
     tx: &Connection,
     mun_tid: &str,
@@ -888,7 +892,7 @@ pub async fn sync_transferegov_emendas_batch_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use crate::common::neighborhood_match::TargetMunicipality;

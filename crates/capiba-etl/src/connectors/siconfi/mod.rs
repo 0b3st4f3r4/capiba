@@ -9,7 +9,7 @@ mod persist;
 mod rreo_rgf_parse;
 mod rreo_rgf_sync;
 mod treasury_transfers;
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests;
 
 use capiba_core::cpf::normalize_pt_ascii;

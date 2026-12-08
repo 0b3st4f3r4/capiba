@@ -1002,7 +1002,7 @@ pub async fn sync_datasus_sih_od_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use crate::common::dbc::DbfField;

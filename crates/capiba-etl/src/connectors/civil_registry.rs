@@ -494,7 +494,7 @@ pub(crate) fn persist_registro_civil_db(
     Ok((touched.len(), indicators_upserted))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

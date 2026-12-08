@@ -219,39 +219,15 @@ pub async fn sync_siconfi_batch_with_options_db(
     }
 
     for chunk in selected.chunks(4) {
-        let mut futs = Vec::with_capacity(chunk.len());
-        for (tid, ibge) in chunk {
+        let futs = chunk.iter().map(|(tid, ibge)| {
             let tid_c = tid.clone();
             let ibge_c = ibge.clone();
-            futs.push(async move {
+            async move {
                 let out = fetch_siconfi_loa(&ibge_c, online).await;
                 (tid_c, out)
-            });
-        }
-        let outcomes = match futs.len() {
-            1 => vec![futs.pop().unwrap().await],
-            2 => {
-                let f1 = futs.pop().unwrap();
-                let f0 = futs.pop().unwrap();
-                let (r0, r1) = tokio::join!(f0, f1);
-                vec![r0, r1]
             }
-            3 => {
-                let f2 = futs.pop().unwrap();
-                let f1 = futs.pop().unwrap();
-                let f0 = futs.pop().unwrap();
-                let (r0, r1, r2) = tokio::join!(f0, f1, f2);
-                vec![r0, r1, r2]
-            }
-            _ => {
-                let f3 = futs.pop().unwrap();
-                let f2 = futs.pop().unwrap();
-                let f1 = futs.pop().unwrap();
-                let f0 = futs.pop().unwrap();
-                let (r0, r1, r2, r3) = tokio::join!(f0, f1, f2, f3);
-                vec![r0, r1, r2, r3]
-            }
-        };
+        });
+        let outcomes = crate::common::run_bounded_join_set(futs, 4, "SICONFI DCA").await?;
 
         let now = utc_now_iso();
         db.in_transaction(|tx| {

@@ -119,7 +119,7 @@ pub(crate) fn parse_ipea_odata_all_years(raw_bytes: &[u8]) -> Vec<IpeaLatestPoin
 }
 
 /// Extrai o último ano disponível por município (compatibilidade).
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 pub(crate) fn parse_ipea_odata_latest(raw_bytes: &[u8]) -> HashMap<String, IpeaLatestPoint> {
     let mut latest: HashMap<String, IpeaLatestPoint> = HashMap::new();
     for pt in parse_ipea_odata_all_years(raw_bytes) {
@@ -789,7 +789,7 @@ pub async fn sync_ipea_inpe_db(
     Ok(rep)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

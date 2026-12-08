@@ -1,24 +1,31 @@
 //! Citizen accounts (unique CPF via HMAC + Argon2id), housing inclusion, temporary stays, and Gov.br OIDC.
 
+#[cfg(feature = "sqlite")]
 use capiba_core::cpf::{
     RawCpf, hash_address, hash_email, mask_email, normalize_and_validate_email, normalize_cep,
     normalize_pt_ascii,
 };
+#[cfg(feature = "sqlite")]
 use capiba_core::sha256::sha256_hex;
 use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
+#[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(feature = "sqlite")]
 use uuid::Uuid;
 
 use crate::env_file::{EnvSource, get_env_var};
 use crate::error::{StoreError, StoreResult};
+#[cfg(feature = "sqlite")]
 use crate::ledger_repo::utc_now_iso;
+#[cfg(feature = "sqlite")]
 use crate::pqc::{
     DUMMY_ARGON2ID_HASH,
     derive_cpf_lookup_argon2id, hash_password_argon2id, verify_password_argon2id,
 };
+#[cfg(feature = "sqlite")]
 use crate::routing_repo::get_territory_ancestry;
 
 pub const SESSION_TTL_DAYS: i64 = 14;
@@ -373,6 +380,7 @@ pub struct EligibilityResult {
     pub reason: String,
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn derive_city_and_uf_from_territory(
     conn: &Connection,
     territory_id: &str,
@@ -413,6 +421,7 @@ pub(super) fn derive_city_and_uf_from_territory(
     Ok((city, uf))
 }
 
+#[cfg(feature = "sqlite")]
 fn find_rpa_for_territory(conn: &Connection, territory_id: &str) -> StoreResult<Option<String>> {
     let ancestry = get_territory_ancestry(conn, territory_id)?;
     for tid in ancestry {
@@ -426,6 +435,7 @@ fn find_rpa_for_territory(conn: &Connection, territory_id: &str) -> StoreResult<
     Ok(None)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn resolve_address_to_territory(
     conn: &Connection,
     address_neighborhood: &str,
@@ -492,6 +502,7 @@ pub(crate) fn generate_session_token() -> String {
     format!("cap_{}", hex::encode(bytes))
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn create_session(conn: &Connection, account_id: &str) -> StoreResult<(String, String)> {
     let now = Utc::now();
     let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
@@ -508,6 +519,7 @@ pub(super) fn create_session(conn: &Connection, account_id: &str) -> StoreResult
     Ok((raw_token, expires_at))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn create_session_for_account(
     conn: &Connection,
     account_id: &str,
@@ -515,6 +527,7 @@ pub fn create_session_for_account(
     create_session(conn, account_id)
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<CitizenAccount> {
     Ok(CitizenAccount {
         id: r.get("id")?,
@@ -546,6 +559,7 @@ pub(super) fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<CitizenA
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn ensure_email_available(
     id_conn: &Connection,
     email_hash_val: &str,
@@ -578,6 +592,7 @@ pub(super) fn ensure_email_available(
     Ok(())
 }
 
+#[cfg(feature = "sqlite")]
 pub fn register_citizen_account_only(
     id_conn: &Connection,
     pub_conn: &Connection,
@@ -786,6 +801,7 @@ pub fn register_citizen_account_only(
     Ok(account)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn register_citizen(
     id_conn: &Connection,
     pub_conn: &Connection,
@@ -797,6 +813,7 @@ pub fn register_citizen(
     Ok((account, token, expires_at))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn verify_citizen_credentials(
     id_conn: &Connection,
     identifier_raw: &str,
@@ -880,6 +897,7 @@ pub fn verify_citizen_credentials(
     Ok(account)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn authenticate_citizen(
     id_conn: &Connection,
     cpf_or_email: &str,
@@ -891,6 +909,7 @@ pub fn authenticate_citizen(
     Ok((account, token, expires_at))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_citizen_by_token(
     id_conn: &Connection,
     raw_token: &str,
@@ -913,6 +932,7 @@ pub fn get_citizen_by_token(
     Ok(acc)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn revoke_session(id_conn: &Connection, raw_token: &str) -> StoreResult<bool> {
     let token_hash = sha256_hex(raw_token.as_bytes());
     let rows = id_conn.execute(
@@ -922,6 +942,7 @@ pub fn revoke_session(id_conn: &Connection, raw_token: &str) -> StoreResult<bool
     Ok(rows > 0)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn create_temporary_stay(
     id_conn: &Connection,
     pub_conn: &Connection,
@@ -1011,6 +1032,7 @@ pub fn create_temporary_stay(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn list_active_temporary_stays(
     id_conn: &Connection,
     pub_conn: &Connection,
@@ -1051,6 +1073,7 @@ pub fn list_active_temporary_stays(
     Ok(rows)
 }
 
+#[cfg(feature = "sqlite")]
 pub fn cancel_temporary_stay(
     id_conn: &Connection,
     account_id: &str,
@@ -1109,6 +1132,7 @@ pub(crate) fn compute_profile_update_quota_from_timestamps(
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub fn get_profile_update_quota(
     conn: &Connection,
     account_id: &str,
@@ -1148,6 +1172,7 @@ pub fn get_profile_update_quota(
     ))
 }
 
+#[cfg(feature = "sqlite")]
 pub(super) fn validate_reference_facility(conn: &Connection, fac_id: &str) -> StoreResult<String> {
     let fac_terr: Option<String> = conn
         .query_row(
@@ -1162,6 +1187,7 @@ pub(super) fn validate_reference_facility(conn: &Connection, fac_id: &str) -> St
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn update_citizen_profile(
     id_conn: &Connection,
     pub_conn: &Connection,
@@ -1576,6 +1602,7 @@ pub fn update_citizen_profile(
     Ok((updated_account, updated_quota))
 }
 
+#[cfg(feature = "sqlite")]
 pub fn check_territory_eligibility(
     id_conn: &Connection,
     pub_conn: &Connection,
@@ -1635,16 +1662,21 @@ pub fn check_territory_eligibility(
 mod challenges;
 mod govbr;
 #[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests;
 
 pub use challenges::{
-    EmailOtpChallengeCreated, TerritorialEligibilityPass,
-    create_email_2fa_challenge, current_epoch_day, issue_territorial_eligibility_pass,
-    issue_territorial_eligibility_pass_scoped,
-    issue_territorial_eligibility_pass_scoped_with_pepper, normalize_action_scope,
-    resend_email_2fa_challenge, verify_email_2fa_challenge,
-    verify_territorial_eligibility_pass, verify_territorial_eligibility_pass_against_trusted,
+    EmailOtpChallengeCreated, TerritorialEligibilityPass, current_epoch_day,
+    normalize_action_scope, verify_territorial_eligibility_pass,
+    verify_territorial_eligibility_pass_against_trusted,
     verify_territorial_eligibility_pass_with_public_key,
+};
+#[cfg(feature = "sqlite")]
+pub use challenges::{
+    create_email_2fa_challenge, issue_territorial_eligibility_pass,
+    issue_territorial_eligibility_pass_scoped,
+    issue_territorial_eligibility_pass_scoped_with_pepper, resend_email_2fa_challenge,
+    verify_email_2fa_challenge,
 };
 #[cfg(feature = "postgres")]
 pub(crate) use challenges::{
@@ -1653,13 +1685,17 @@ pub(crate) use challenges::{
 };
 pub use govbr::{
     CompleteGovBrRegistrationInput, GovBrClaimsInput, GovBrLoginOutcome, GovBrOAuthState,
-    GovBrOidcStatus, complete_govbr_registration, consume_govbr_oauth_state,
-    create_govbr_oauth_state, get_govbr_pending_signup_preview, govbr_oidc_status_from_env,
-    govbr_oidc_status_from_env_source, resolve_or_prepare_govbr_login,
+    GovBrOidcStatus, govbr_oidc_status_from_env, govbr_oidc_status_from_env_source,
+};
+#[cfg(feature = "sqlite")]
+pub use govbr::{
+    complete_govbr_registration, consume_govbr_oauth_state, create_govbr_oauth_state,
+    get_govbr_pending_signup_preview, resolve_or_prepare_govbr_login,
 };
 #[cfg(feature = "postgres")]
 pub(crate) use govbr::{base64url_encode_no_pad, generate_random_b64url, sanitize_return_to};
 
+#[cfg(feature = "sqlite")]
 pub fn build_citizen_profile_json(
     id_conn: &Connection,
     pub_conn: &Connection,
@@ -1774,6 +1810,7 @@ pub(crate) fn build_profile_json_from_parts(
     })
 }
 
+#[cfg(feature = "sqlite")]
 pub fn build_citizen_profile_json_with_policy(
     id_conn: &Connection,
     pub_conn: &Connection,

@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+#[cfg(feature = "sqlite")]
 use capiba_store::db::open_identity_connection;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
@@ -98,7 +99,7 @@ fn column_is_nullable_db(db: &impl SqlExec, table: &str, column: &str) -> StoreR
     Ok(false)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "sqlite"))]
 fn set_owner_only_permissions(path: &Path) -> StoreResult<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
@@ -109,7 +110,7 @@ fn set_owner_only_permissions(path: &Path) -> StoreResult<()> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), feature = "sqlite"))]
 fn set_owner_only_permissions(_path: &Path) -> StoreResult<()> {
     Ok(())
 }
@@ -117,6 +118,7 @@ fn set_owner_only_permissions(_path: &Path) -> StoreResult<()> {
 /// Remove organizações sintéticas, contratos piloto e indicadores sintéticos de Recife, e
 /// reclassifica falsos positivos de `entity_omission_verified` em `territory_data_provenance`
 /// dentro de uma transação atômica. Nunca altera `audit_ledger`.
+#[cfg(feature = "sqlite")]
 pub fn purge_synthetic(db_path: &Path) -> StoreResult<PurgeSyntheticReport> {
     if !db_path.exists() {
         return Err(StoreError::BadRequest(format!(
@@ -251,6 +253,7 @@ pub fn purge_synthetic_db(db: &CivicSqlDb, db_label: &str) -> StoreResult<PurgeS
 /// Migra todas as tabelas PII (`citizen_accounts`, `citizen_sessions`, `citizen_temporary_stays`,
 /// `citizen_profile_updates`) de `<public_db>` para `<identity_db>`, aplica permissão `0600`
 /// no arquivo de identidade e remove as tabelas `citizen_*` de `<public_db>` em transação atômica.
+#[cfg(feature = "sqlite")]
 pub fn migrate_identity(
     public_db_path: &Path,
     identity_db_path: &Path,
@@ -497,6 +500,7 @@ struct OfflineMunTarget {
 ///
 /// Quando `dry_run == true`, garante `init_schema` e retorna a contagem e lista amostral em JSON
 /// sem modificar dados nem consultar APIs externas.
+#[cfg(feature = "sqlite")]
 pub async fn re_enrich_offline(
     db_path: &Path,
     static_dir: &Path,
@@ -803,7 +807,7 @@ pub fn dedupe_indicators_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use capiba_store::db::open_connection;
     use capiba_store::ledger_repo::{append_event, utc_now_iso, verify_chain};

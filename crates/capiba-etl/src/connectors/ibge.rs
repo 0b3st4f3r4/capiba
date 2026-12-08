@@ -680,6 +680,7 @@ pub struct IbgeBairrosReport {
     pub payload_sha256: Option<String>,
 }
 
+#[cfg(feature = "sqlite")]
 pub async fn ingest_ibge_official_bairros(
     db_path: &Path,
     online: bool,
@@ -921,7 +922,7 @@ pub async fn ingest_ibge_official_bairros_db(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 

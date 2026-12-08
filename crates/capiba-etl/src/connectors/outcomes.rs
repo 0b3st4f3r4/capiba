@@ -2,12 +2,16 @@
 //! e Tabelas 10295/5938 — Eixo C / Índice de Resultado e Transparência).
 
 use std::collections::HashMap;
+#[cfg(feature = "sqlite")]
 use std::path::Path;
 
+#[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam, SqliteConnRef};
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
+#[cfg(feature = "sqlite")]
+use capiba_store::sql_db::SqliteConnRef;
 use capiba_store::territory_repo::{
     ProvenanceMeta, upsert_data_provenance_db, upsert_data_provenance_with_meta_db,
 };
@@ -303,6 +307,7 @@ pub(crate) fn classify_city_outcomes_payloads(
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub fn persist_city_outcomes(
     tx: &Connection,
     mun_tid: &str,
@@ -472,6 +477,7 @@ fn parse_ibge_agregado_n6_map(raw: &[u8], year: &str) -> HashMap<String, f64> {
 /// circuit breaker contra indisponibilidade da API Pesquisas v1), PIB Municipal 2021 (IBGE Tabela 5938)
 /// e Rendimento Domiciliar per capita Censo 2022 (IBGE Tabela 10295) para cidades ativas ou todos os
 /// 5.570 municípios quando `only_active = false`.
+#[cfg(feature = "sqlite")]
 pub async fn sync_outcomes_batch(
     db_path: &Path,
     online: bool,
@@ -949,7 +955,7 @@ fn record_outcomes_unavailable_tids_db(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
 
