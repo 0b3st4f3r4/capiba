@@ -4,7 +4,7 @@
 //! inter-municipal comparison, territorial dossier, 6-axis provenance, GeoJSON,
 //! public facilities, authorities, official channels (.gov.br), and community organizations.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -270,6 +270,19 @@ pub async fn activate_municipality_handler(
     Ok((code, Json(report)))
 }
 
+fn read_multilayer_geojson_sync(candidates: &[PathBuf]) -> Option<Value> {
+    for candidate in candidates {
+        if let Ok(raw) = std::fs::read_to_string(candidate)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && (v.get("layers").is_some()
+                || v.get("multilayer_checked").and_then(Value::as_bool) == Some(true))
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
 pub async fn territory_geojson_handler(
     State(state): State<AppState>,
     AxumPath(territory_id): AxumPath<String>,
@@ -288,14 +301,11 @@ pub async fn territory_geojson_handler(
         .join("municipalities")
         .join(format!("{safe_id}.geojson"));
 
-    for candidate in [&cache_geo, &p] {
-        if let Ok(raw) = std::fs::read_to_string(candidate)
-            && let Ok(v) = serde_json::from_str::<Value>(&raw)
-            && (v.get("layers").is_some()
-                || v.get("multilayer_checked").and_then(Value::as_bool) == Some(true))
-        {
-            return Ok(Json(v));
-        }
+    let candidates = vec![cache_geo.clone(), p.clone()];
+    if let Ok(Some(v)) =
+        tokio::task::spawn_blocking(move || read_multilayer_geojson_sync(&candidates)).await
+    {
+        return Ok(Json(v));
     }
 
     // 1.5. On-demand official enrichment (districts + rural sectors from IBGE GPKG)
@@ -303,6 +313,13 @@ pub async fn territory_geojson_handler(
     if !enrich_disabled {
         let lock = state.geojson_enrich_locks.lock_for(&safe_id);
         let _guard = lock.lock().await;
+        // Double-checked locking after acquiring per-municipality lock
+        let candidates = vec![cache_geo, p.clone()];
+        if let Ok(Some(v)) =
+            tokio::task::spawn_blocking(move || read_multilayer_geojson_sync(&candidates)).await
+        {
+            return Ok(Json(v));
+        }
         let online = state.search.online_server_override != Some(false);
         let raw_cache_dir = db_dir.join("raw");
         if let Ok(sql_db) = state.civic_sql_db()
@@ -319,8 +336,12 @@ pub async fn territory_geojson_handler(
         }
     }
 
-    if let Ok(raw) = std::fs::read_to_string(&p)
-        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+    let fallback_path = p.clone();
+    if let Ok(Some(v)) = tokio::task::spawn_blocking(move || {
+        let raw = std::fs::read_to_string(&fallback_path).ok()?;
+        serde_json::from_str::<Value>(&raw).ok()
+    })
+    .await
     {
         return Ok(Json(v));
     }
@@ -344,16 +365,16 @@ pub async fn territory_geojson_handler(
         Some((uf, ibge.clone(), t.name.clone()))
     });
 
-    if let Some((uf, ibge, name)) = state_geo_meta
-        && let Some(v) = extract_municipality_geojson_from_state(
-            &state.static_data_dir,
-            &uf,
-            &ibge,
-            &territory_id,
-            &name,
-        )
-    {
-        return Ok(Json(v));
+    if let Some((uf, ibge, name)) = state_geo_meta {
+        let static_dir = state.static_data_dir.clone();
+        let tid = territory_id.clone();
+        if let Ok(Some(v)) = tokio::task::spawn_blocking(move || {
+            extract_municipality_geojson_from_state(&static_dir, &uf, &ibge, &tid, &name)
+        })
+        .await
+        {
+            return Ok(Json(v));
+        }
     }
 
     // 3. Dynamic fallback from centroids registered in the OLTP port

@@ -1077,7 +1077,15 @@ async fn resolve_hero_image(
     let local_image_url = format!("/api/territories/{encoded_tid}/hero-image");
 
     // 1. Curadoria local
-    if let Some(local) = find_local_curated_hero(state, &info, territory_id) {
+    let curated = {
+        let state_c = state.clone();
+        let info_c = info.clone();
+        let tid_c = territory_id.to_owned();
+        tokio::task::spawn_blocking(move || find_local_curated_hero(&state_c, &info_c, &tid_c))
+            .await
+            .map_err(|e| StoreError::Crypto(format!("Erro interno de tarefa hero: {e}")))?
+    };
+    if let Some(local) = curated {
         let meta = HeroImageMetaResp {
             territory_id: territory_id.to_owned(),
             ibge_code: info.ibge_code,
@@ -1104,9 +1112,18 @@ async fn resolve_hero_image(
     let cache_key = cache_key_for(&info).unwrap_or_else(|| String::from("brasil"));
 
     // 2. Disk cache (recent hit or miss)
-    if let Some((meta, cached_bytes, _fresh)) =
-        read_cached_hero(&cache_dir, &cache_key, include_bytes, &info, territory_id)
-    {
+    let cached_hit = {
+        let dir_c = cache_dir.clone();
+        let key_c = cache_key.clone();
+        let info_c = info.clone();
+        let tid_c = territory_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            read_cached_hero(&dir_c, &key_c, include_bytes, &info_c, &tid_c)
+        })
+        .await
+        .map_err(|e| StoreError::Crypto(format!("Erro interno de tarefa hero: {e}")))?
+    };
+    if let Some((meta, cached_bytes, _fresh)) = cached_hit {
         let payload = cached_bytes.and_then(|bytes| {
             let ct = detect_image_content_type(&bytes)?;
             Some((bytes, String::from(ct)))
@@ -1139,9 +1156,18 @@ async fn resolve_hero_image(
     let _guard = lock.lock().await;
 
     // Revalidate cache after acquiring the lock (another parallel request may have populated it)
-    if let Some((meta, cached_bytes, _fresh)) =
-        read_cached_hero(&cache_dir, &cache_key, include_bytes, &info, territory_id)
-    {
+    let revalidated = {
+        let dir_c = cache_dir.clone();
+        let key_c = cache_key.clone();
+        let info_c = info.clone();
+        let tid_c = territory_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            read_cached_hero(&dir_c, &key_c, include_bytes, &info_c, &tid_c)
+        })
+        .await
+        .map_err(|e| StoreError::Crypto(format!("Erro interno de tarefa hero: {e}")))?
+    };
+    if let Some((meta, cached_bytes, _fresh)) = revalidated {
         let payload = cached_bytes.and_then(|bytes| {
             let ct = detect_image_content_type(&bytes)?;
             Some((bytes, String::from(ct)))
@@ -1151,7 +1177,6 @@ async fn resolve_hero_image(
 
     match fetch_wikimedia_hero(&info, &state.runtime_flags.extra_ca_cert_paths).await {
         Ok(Some((bytes, cached_meta))) => {
-            write_cached_hit(&cache_dir, &cache_key, &bytes, &cached_meta);
             let ct = cached_meta
                 .content_type
                 .clone()
@@ -1164,17 +1189,27 @@ async fn resolve_hero_image(
                 available: true,
                 source: String::from("wikimedia-live"),
                 image_url: Some(local_image_url),
-                credit: cached_meta.credit,
-                license: cached_meta.license,
-                page_url: cached_meta.page_url,
+                credit: cached_meta.credit.clone(),
+                license: cached_meta.license.clone(),
+                page_url: cached_meta.page_url.clone(),
                 width: cached_meta.width,
                 height: cached_meta.height,
             };
+            let bytes_for_disk = bytes.clone();
+            let dir_c = cache_dir.clone();
+            let key_c = cache_key.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                write_cached_hit(&dir_c, &key_c, &bytes_for_disk, &cached_meta);
+            })
+            .await;
             let payload = if include_bytes { Some((bytes, ct)) } else { None };
             Ok((meta, payload))
         }
         Ok(None) => {
-            write_cached_miss(&cache_dir, &cache_key);
+            let _ = tokio::task::spawn_blocking(move || {
+                write_cached_miss(&cache_dir, &cache_key);
+            })
+            .await;
             Ok((
                 HeroImageMetaResp {
                     territory_id: territory_id.to_owned(),

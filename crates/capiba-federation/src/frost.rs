@@ -30,6 +30,10 @@ const DOMAIN_CEREMONY_NONCE: &[u8] = b"stoch-host/frost-nonce-consumption/v1";
 /// Maximum pending FROST Round-1 nonces held in RAM per map before FIFO eviction + zeroize.
 pub const MAX_PENDING_NONCES: usize = 64;
 
+/// Maximum monotonic ceremony attempt entries retained in RAM per map before bounded FIFO eviction.
+/// Durable replay protection remains authoritative in [`CustodyLedger`].
+pub const MAX_TRACKED_ATTEMPTS: usize = 4096;
+
 /// Canonical tuple binding an ephemeral FROST ceremony nonce strictly to one attempt.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct CeremonyKey {
@@ -63,9 +67,11 @@ pub struct SingleUseNonceStore {
     nonces: BTreeMap<CeremonyKey, SigningNonces>,
     nonce_order: VecDeque<CeremonyKey>,
     highest_attempt: BTreeMap<([u8; 32], [u8; 32]), u64>,
+    highest_attempt_order: VecDeque<([u8; 32], [u8; 32])>,
     distributed_nonces: BTreeMap<([u8; 32], u16), (CeremonyKey, SigningNonces)>,
     distributed_order: VecDeque<([u8; 32], u16)>,
     distributed_highest_attempt: BTreeMap<([u8; 32], [u8; 32], u16), u64>,
+    distributed_highest_attempt_order: VecDeque<([u8; 32], [u8; 32], u16)>,
 }
 
 impl SingleUseNonceStore {
@@ -117,6 +123,70 @@ impl SingleUseNonceStore {
         }
     }
 
+    fn record_local_attempt(&mut self, pair: ([u8; 32], [u8; 32]), attempt: u64) {
+        if let Some(prev) = self.highest_attempt.get_mut(&pair) {
+            *prev = (*prev).max(attempt);
+            return;
+        }
+        let mut spins = self.highest_attempt_order.len();
+        while self.highest_attempt.len() >= MAX_TRACKED_ATTEMPTS {
+            if let Some(oldest) = self.highest_attempt_order.pop_front() {
+                let has_pending = self
+                    .nonces
+                    .keys()
+                    .any(|ck| (ck.assembly_id, ck.ucan_cid) == oldest);
+                if has_pending && spins > 0 {
+                    self.highest_attempt_order.push_back(oldest);
+                    spins -= 1;
+                    continue;
+                }
+                self.highest_attempt.remove(&oldest);
+            } else if self.highest_attempt.pop_first().is_none() {
+                break;
+            }
+        }
+        self.highest_attempt.insert(pair, attempt);
+        self.highest_attempt_order.push_back(pair);
+        if self.highest_attempt_order.len() >= MAX_TRACKED_ATTEMPTS * 2 {
+            let live = &self.highest_attempt;
+            self.highest_attempt_order.retain(|k| live.contains_key(k));
+        }
+    }
+
+    fn record_distributed_attempt(
+        &mut self,
+        attempt_key: ([u8; 32], [u8; 32], u16),
+        attempt: u64,
+    ) {
+        if let Some(prev) = self.distributed_highest_attempt.get_mut(&attempt_key) {
+            *prev = (*prev).max(attempt);
+            return;
+        }
+        let mut spins = self.distributed_highest_attempt_order.len();
+        while self.distributed_highest_attempt.len() >= MAX_TRACKED_ATTEMPTS {
+            if let Some(oldest) = self.distributed_highest_attempt_order.pop_front() {
+                let has_pending = self.distributed_nonces.values().any(|(ck, _)| {
+                    (ck.assembly_id, ck.ucan_cid, oldest.2) == oldest
+                });
+                if has_pending && spins > 0 {
+                    self.distributed_highest_attempt_order.push_back(oldest);
+                    spins -= 1;
+                    continue;
+                }
+                self.distributed_highest_attempt.remove(&oldest);
+            } else if self.distributed_highest_attempt.pop_first().is_none() {
+                break;
+            }
+        }
+        self.distributed_highest_attempt.insert(attempt_key, attempt);
+        self.distributed_highest_attempt_order.push_back(attempt_key);
+        if self.distributed_highest_attempt_order.len() >= MAX_TRACKED_ATTEMPTS * 2 {
+            let live = &self.distributed_highest_attempt;
+            self.distributed_highest_attempt_order
+                .retain(|k| live.contains_key(k));
+        }
+    }
+
     /// Generates and stores round-one commitments/nonces for a strictly increasing attempt.
     ///
     /// Rejects non-monotonic attempts and rejects ceremonies whose consumption marker already
@@ -140,7 +210,7 @@ impl SingleUseNonceStore {
         }
         let (nonces, commitments) = round1::commit(key_package.signing_share(), rng);
         self.evict_local_fifo_if_full();
-        self.highest_attempt.insert(pair, ceremony.attempt);
+        self.record_local_attempt(pair, ceremony.attempt);
         self.nonces.insert(ceremony, nonces);
         self.nonce_order.push_back(ceremony);
         Ok(commitments)
@@ -197,8 +267,7 @@ impl SingleUseNonceStore {
         }
         let (nonces, commitments) = round1::commit(key_package.signing_share(), rng);
         self.evict_distributed_fifo_if_full();
-        self.distributed_highest_attempt
-            .insert(attempt_key, ceremony.attempt);
+        self.record_distributed_attempt(attempt_key, ceremony.attempt);
         self.distributed_nonces
             .insert((ceremony_id, guardian_id), (ceremony, nonces));
         self.distributed_order.push_back((ceremony_id, guardian_id));
@@ -260,7 +329,9 @@ impl Drop for SingleUseNonceStore {
             nonces.zeroize();
         }
         self.nonce_order.clear();
+        self.highest_attempt_order.clear();
         self.distributed_order.clear();
+        self.distributed_highest_attempt_order.clear();
     }
 }
 
@@ -668,5 +739,26 @@ mod tests {
         assert!(!store.nonces.contains_key(&evicted));
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_use_nonce_store_bounds_highest_attempt_maps() {
+        let mut store = SingleUseNonceStore::new();
+        for i in 0..(MAX_TRACKED_ATTEMPTS as u64 + 128) {
+            let bytes = i.to_le_bytes();
+            let mut aid = [0_u8; 32];
+            aid[..8].copy_from_slice(&bytes);
+            store.record_local_attempt((aid, [0x22_u8; 32]), i + 1);
+            store.record_distributed_attempt((aid, [0x22_u8; 32], 1), i + 1);
+        }
+        assert_eq!(store.highest_attempt.len(), MAX_TRACKED_ATTEMPTS);
+        assert_eq!(store.distributed_highest_attempt.len(), MAX_TRACKED_ATTEMPTS);
+        let first_evicted = [0_u8; 32];
+        assert!(!store.highest_attempt.contains_key(&(first_evicted, [0x22_u8; 32])));
+        assert!(
+            !store
+                .distributed_highest_attempt
+                .contains_key(&(first_evicted, [0x22_u8; 32], 1))
+        );
     }
 }

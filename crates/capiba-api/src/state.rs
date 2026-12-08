@@ -3,7 +3,7 @@
 //! Shared application state (`AppState`), blocking SQLite runner (`run_db`),
 //! and Bearer token authentication helpers.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -371,6 +371,7 @@ pub struct FederationPeerRecord {
 
 pub const MAX_CARE_LEDGER_KEYS: usize = 256;
 pub const MAX_CARE_LEDGER_KEY_LEN: usize = 128;
+pub const MAX_CEREMONY_ATTEMPT_CACHE: usize = 4096;
 
 pub struct FederationRuntime {
     pub overlay: HyParViewOverlay,
@@ -386,6 +387,7 @@ pub struct FederationRuntime {
     pub peers: BTreeMap<String, FederationPeerRecord>,
     pub next_proposal_id: u64,
     pub ceremony_attempts: BTreeMap<([u8; 32], [u8; 32]), u64>,
+    pub ceremony_attempt_order: VecDeque<([u8; 32], [u8; 32])>,
     pub in_flight_ceremonies: BTreeSet<([u8; 32], [u8; 32], u64)>,
     pub ed_seed: [u8; 32],
     pub pqc_seed: [u8; 32],
@@ -526,6 +528,7 @@ impl FederationRuntime {
             peers: BTreeMap::new(),
             next_proposal_id: 1,
             ceremony_attempts: BTreeMap::new(),
+            ceremony_attempt_order: VecDeque::new(),
             in_flight_ceremonies: BTreeSet::new(),
             ed_seed,
             pqc_seed,
@@ -555,6 +558,26 @@ impl FederationRuntime {
             hex::encode(rec.seal_hash)
         };
         Ok((heads, tip_hash))
+    }
+
+    pub fn record_ceremony_attempt(&mut self, pair: ([u8; 32], [u8; 32]), attempt: u64) {
+        if let Some(prev) = self.ceremony_attempts.get_mut(&pair) {
+            *prev = (*prev).max(attempt);
+            return;
+        }
+        while self.ceremony_attempts.len() >= MAX_CEREMONY_ATTEMPT_CACHE {
+            if let Some(oldest) = self.ceremony_attempt_order.pop_front() {
+                self.ceremony_attempts.remove(&oldest);
+            } else if self.ceremony_attempts.pop_first().is_none() {
+                break;
+            }
+        }
+        self.ceremony_attempts.insert(pair, attempt);
+        self.ceremony_attempt_order.push_back(pair);
+        if self.ceremony_attempt_order.len() >= MAX_CEREMONY_ATTEMPT_CACHE * 2 {
+            let live = &self.ceremony_attempts;
+            self.ceremony_attempt_order.retain(|k| live.contains_key(k));
+        }
     }
 }
 

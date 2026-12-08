@@ -141,6 +141,7 @@ pub struct SecurityConfig {
     pub rate_limit_federation_per_min: u32,
     pub rate_limit_assistant_per_min: u32,
     pub rate_limit_web_search_per_min: u32,
+    pub request_timeout_secs: u64,
     pub allowed_origins: Vec<String>,
 }
 
@@ -159,6 +160,7 @@ impl Default for SecurityConfig {
             rate_limit_federation_per_min: 600,
             rate_limit_assistant_per_min: 12,
             rate_limit_web_search_per_min: 30,
+            request_timeout_secs: 60,
             allowed_origins: DEFAULT_ALLOWED_ORIGINS
                 .iter()
                 .map(|s| (*s).to_owned())
@@ -213,6 +215,7 @@ impl SecurityConfig {
             rate_limit_federation_per_min: env.get_u32("CAPIBA_RATE_LIMIT_FEDERATION_PER_MIN", 600),
             rate_limit_assistant_per_min: env.get_u32("CAPIBA_RATE_LIMIT_ASSISTANT_PER_MIN", 12),
             rate_limit_web_search_per_min: env.get_u32("CAPIBA_RATE_LIMIT_WEB_SEARCH_PER_MIN", 30),
+            request_timeout_secs: env.get_u64("CAPIBA_REQUEST_TIMEOUT_SECS", 60).clamp(5, 300),
             allowed_origins,
         }
     }

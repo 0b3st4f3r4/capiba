@@ -451,6 +451,36 @@ pub fn spawn_background_jobs_with_store(
     s2_ctx: Option<S2SyncJobContext>,
     fed_ctx: Option<FederationJobContext>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
+    static NEVER_SHUTDOWN: std::sync::OnceLock<tokio::sync::watch::Sender<bool>> =
+        std::sync::OnceLock::new();
+    let rx = NEVER_SHUTDOWN
+        .get_or_init(|| tokio::sync::watch::channel(false).0)
+        .subscribe();
+    spawn_background_jobs_with_store_and_shutdown(
+        db,
+        oltp,
+        db_path_hint,
+        keypair,
+        cfg,
+        s2_ctx,
+        fed_ctx,
+        rx,
+    )
+}
+
+/// Same as [`spawn_background_jobs_with_store`], accepting a cooperative shutdown `watch`
+/// receiver so all background loops exit cleanly before WAL checkpoint / redb backup.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_background_jobs_with_store_and_shutdown(
+    db: CivicSqlDb,
+    oltp: Arc<dyn CivicOltpStore>,
+    db_path_hint: PathBuf,
+    keypair: Arc<HybridKeypair>,
+    cfg: SchedulerConfig,
+    s2_ctx: Option<S2SyncJobContext>,
+    fed_ctx: Option<FederationJobContext>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::new();
     if !cfg.enabled {
         tracing::info!("Agendador interno desativado explicitamente via CAPIBA_SCHEDULER_ENABLED=false");
@@ -467,6 +497,7 @@ pub fn spawn_background_jobs_with_store(
             cfg.static_data_dir.clone()
         };
         let hours = cfg.etl_cron_hours;
+        let mut job_shutdown = shutdown.clone();
         tracing::info!(
             interval_hours = hours,
             backend = oltp_etl.backend_kind().as_str(),
@@ -477,7 +508,18 @@ pub fn spawn_background_jobs_with_store(
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await; // pula tick imediato no startup
             loop {
-                ticker.tick().await;
+                if *job_shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    changed = job_shutdown.changed() => {
+                        if changed.is_err() || *job_shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 let db_tick = db_etl.clone();
                 let oltp_tick = Arc::clone(&oltp_etl);
                 let hint_tick = db_hint.clone();
@@ -527,6 +569,7 @@ pub fn spawn_background_jobs_with_store(
         let oltp_anchor = Arc::clone(&oltp);
         let anchor_path = cfg.merkle_anchor_path;
         let hours = cfg.merkle_anchor_hours;
+        let mut job_shutdown = shutdown.clone();
         tracing::info!(
             interval_hours = hours,
             anchor_path = %anchor_path.display(),
@@ -538,7 +581,18 @@ pub fn spawn_background_jobs_with_store(
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await; // pula tick imediato no startup
             loop {
-                ticker.tick().await;
+                if *job_shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    changed = job_shutdown.changed() => {
+                        if changed.is_err() || *job_shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 let path_clone = anchor_path.clone();
                 let kp_clone = Arc::clone(&keypair);
                 let oltp_tick = Arc::clone(&oltp_anchor);
@@ -579,6 +633,7 @@ pub fn spawn_background_jobs_with_store(
         let interval_secs = cfg.s2_sync_interval_secs;
         let db_s2 = db.clone();
         let oltp_s2 = Arc::clone(&oltp);
+        let mut job_shutdown = shutdown.clone();
         tracing::info!(
             interval_secs,
             node_id = %ctx.node_id,
@@ -601,13 +656,24 @@ pub fn spawn_background_jobs_with_store(
             let mut consecutive_failures: u32 = 0;
             let mut tick_idx: u64 = 0;
             loop {
+                if *job_shutdown.borrow() {
+                    break;
+                }
                 let jitter_ms = (u64::from(node_seed_byte)
                     .wrapping_mul(17)
                     .wrapping_add(tick_idx.wrapping_mul(37)))
                     % (interval_secs.clamp(1, 15) * 200);
                 let backoff_mult = 1_u64 << consecutive_failures.min(2);
                 let wait_secs = interval_secs.saturating_mul(backoff_mult).min(300);
-                tokio::time::sleep(Duration::from_secs(wait_secs) + Duration::from_millis(jitter_ms)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(wait_secs) + Duration::from_millis(jitter_ms)) => {}
+                    changed = job_shutdown.changed() => {
+                        if changed.is_err() || *job_shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 tick_idx = tick_idx.wrapping_add(1);
                 match run_s2_sync_cycle_with_client_and_retries(
                     &db_s2,
@@ -646,8 +712,8 @@ pub fn spawn_background_jobs_with_store(
     }
 
     if let Some(ctx) = fed_ctx {
-        spawn_solar_poll_job(&ctx, &mut handles);
-        spawn_frost_orchestrator_job_with_store(oltp, &ctx, &mut handles);
+        spawn_solar_poll_job(&ctx, &mut handles, shutdown.clone());
+        spawn_frost_orchestrator_job_with_store(oltp, &ctx, &mut handles, shutdown);
     }
 
     handles
@@ -676,6 +742,7 @@ pub fn spawn_background_jobs_with_federation(
 fn spawn_solar_poll_job(
     ctx: &FederationJobContext,
     handles: &mut Vec<tokio::task::JoinHandle<()>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     if ctx.client_cfg.solar_poll_interval_secs == 0 {
         return;
@@ -711,7 +778,18 @@ fn spawn_solar_poll_job(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
-            ticker.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = ticker.tick() => {}
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            }
             match client
                 .run_solar_poll_cycle(&source, &target_urls, &metrics)
                 .await
@@ -740,6 +818,7 @@ fn spawn_frost_orchestrator_job_with_store(
     oltp: Arc<dyn CivicOltpStore>,
     ctx: &FederationJobContext,
     handles: &mut Vec<tokio::task::JoinHandle<()>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     if ctx.client_cfg.ceremony_interval_secs == 0 || ctx.client_cfg.peers.is_empty() {
         return;
@@ -786,7 +865,18 @@ fn spawn_frost_orchestrator_job_with_store(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
-            ticker.tick().await;
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = ticker.tick() => {}
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            }
             if metrics
                 .solar_kappa_scale_millionths
                 .load(std::sync::atomic::Ordering::Acquire)

@@ -292,7 +292,7 @@ pub async fn frost_ceremony_handler(
                 .custody_ledger
                 .advance_ceremony_attempt(&attempt_key, attempt)
                 .map_err(|e| federation_err_to_store(FederationError::from(e)))?;
-            rt.ceremony_attempts.insert(pair, attempt);
+            rt.record_ceremony_attempt(pair, attempt);
             rt.metrics
                 .redb_checkpoints_total
                 .fetch_add(1, Ordering::Relaxed);

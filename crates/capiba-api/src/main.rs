@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use capiba_api::scheduler::{
     FederationJobContext, S2SyncJobContext, backup_custody_and_anchors_once,
-    checkpoint_wal_on_shutdown, checkpoint_wal_on_shutdown_db, spawn_background_jobs_with_store,
+    checkpoint_wal_on_shutdown, checkpoint_wal_on_shutdown_db,
+    spawn_background_jobs_with_store_and_shutdown,
 };
 use capiba_api::security::{is_loopback_bind, validate_startup_secrets};
 use capiba_api::{AppState, create_router};
@@ -222,7 +223,8 @@ async fn run_server(
         }
     };
     let civic_db_for_shutdown = civic_db.clone();
-    let bg_handles = spawn_background_jobs_with_store(
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let bg_handles = spawn_background_jobs_with_store_and_shutdown(
         civic_db,
         Arc::clone(&state.oltp),
         state.db_path.clone(),
@@ -230,6 +232,7 @@ async fn run_server(
         state.scheduler.clone(),
         s2_ctx,
         fed_ctx,
+        shutdown_rx,
     );
 
     let draining_for_shutdown = Arc::clone(&state.draining);
@@ -254,8 +257,15 @@ async fn run_server(
         std::process::exit(1);
     }
 
-    for h in bg_handles {
-        h.abort();
+    let _ = shutdown_tx.send(true);
+    for mut h in bg_handles {
+        if tokio::time::timeout(Duration::from_secs(10), &mut h)
+            .await
+            .is_err()
+        {
+            tracing::warn!("Timeout aguardando tarefa de fundo no shutdown; abortando");
+            h.abort();
+        }
     }
     if !role_for_shutdown.is_read_replica() {
         checkpoint_wal_on_shutdown_db(&civic_db_for_shutdown, Some(&db_path_for_shutdown));

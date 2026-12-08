@@ -108,6 +108,36 @@ pub fn build_http_client_with_extra_der(
     builder.build()
 }
 
+pub const MAX_ETL_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        return Err(format!(
+            "Resposta HTTP de {url} excede limite de {max_bytes} bytes (Content-Length={cl})."
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Erro ao ler corpo HTTP de {url}: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "Corpo HTTP de {url} excede limite máximo de {max_bytes} bytes."
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 pub async fn safe_get_json(client: &reqwest::Client, url: &str) -> Result<Value, String> {
     let resp = client
         .get(url)
@@ -115,7 +145,8 @@ pub async fn safe_get_json(client: &reqwest::Client, url: &str) -> Result<Value,
         .await
         .map_err(|e| e.to_string())?;
     let resp = resp.error_for_status().map_err(|e| e.to_string())?;
-    resp.json::<Value>().await.map_err(|e| e.to_string())
+    let bytes = read_response_bytes_bounded(resp, url, MAX_ETL_HTTP_BODY_BYTES).await?;
+    serde_json::from_slice::<Value>(&bytes).map_err(|e| e.to_string())
 }
 
 /// Realiza `GET` com tentativas e backoff exponencial em respostas transientes
@@ -147,11 +178,8 @@ pub async fn get_bytes_with_retry(
                     last_err = format!("HTTP {status} em {url}");
                     continue;
                 }
-                let bytes = resp
-                    .bytes()
-                    .await
-                    .map_err(|e| format!("Erro ao ler corpo HTTP de {url}: {e}"))?;
-                return Ok((status, bytes.to_vec()));
+                let bytes = read_response_bytes_bounded(resp, url, MAX_ETL_HTTP_BODY_BYTES).await?;
+                return Ok((status, bytes));
             }
             Err(e) => {
                 last_err = format!("Erro de rede/timeout em {url}: {e}");
@@ -344,4 +372,47 @@ pub fn stream_download_ftp_curl(ftp_url: &str, dest_path: &Path) -> Result<Strin
         format!("Erro ao promover cache {}: {e}", dest_path.display())
     })?;
     Ok(sha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn read_response_bytes_bounded_rejects_oversized_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let body = "a".repeat(1024);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let url = format!("http://{addr}/test");
+        let client = reqwest::Client::builder().no_proxy().build().expect("client");
+
+        let resp_too_big = client.get(&url).send().await.expect("send 1");
+        let err = read_response_bytes_bounded(resp_too_big, &url, 128)
+            .await
+            .expect_err("must reject body > 128 bytes");
+        assert!(err.contains("excede limite"));
+
+        let resp_ok = client.get(&url).send().await.expect("send 2");
+        let bytes = read_response_bytes_bounded(resp_ok, &url, 2048)
+            .await
+            .expect("must accept body <= 2048 bytes");
+        assert_eq!(bytes.len(), 1024);
+
+        let _ = srv.await;
+    }
 }

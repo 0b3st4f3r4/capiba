@@ -20,16 +20,18 @@ pub mod sync;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::{Request, State};
+use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use capiba_federation::LockFreeMetrics;
 use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeDir;
+use tower_http::timeout::TimeoutLayer;
 
 pub use crate::error::{ApiError, ApiResult};
 pub use crate::state::AppState;
@@ -470,7 +472,12 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         router = router.fallback_service(ServeDir::new(web_dir).append_index_html_on_directories(true));
     }
 
+    let request_timeout = Duration::from_secs(security_cfg.request_timeout_secs.clamp(5, 300));
     router
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            request_timeout,
+        ))
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(
             role,

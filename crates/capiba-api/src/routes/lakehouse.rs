@@ -8,8 +8,9 @@ use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, RANGE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use tower_http::services::ServeFile;
 use capiba_lakehouse::contextual_layers::{
     CivicPointKind, ContextualLayerKind, GeoreferencedCivicPoint, PointInPolygonLayerReport,
     evaluate_points_against_features,
@@ -650,20 +651,21 @@ pub async fn lakehouse_manifest_handler(
 async fn ensure_csr_graph_loaded(state: &AppState) -> ApiResult<()> {
     if state.lakehouse.graph.stats().node_count == 0 {
         let snap_path = CsrCivicGraph::default_snapshot_path(state.lakehouse.root_dir());
-        let loaded_from_snap = snap_path.is_file()
-            && state.lakehouse.graph.load_binary_snapshot(&snap_path).is_ok();
-        if !loaded_from_snap {
-            let db = state.civic_sql_db().map_err(ApiError)?;
-            let graph = state.lakehouse.graph.clone();
-            tokio::task::spawn_blocking(move || {
+        let db = state.civic_sql_db().map_err(ApiError)?;
+        let graph = state.lakehouse.graph.clone();
+        tokio::task::spawn_blocking(move || -> StoreResult<()> {
+            let loaded_from_snap =
+                snap_path.is_file() && graph.load_binary_snapshot(&snap_path).is_ok();
+            if !loaded_from_snap {
                 graph
                     .rebuild_from_sql(&db)
-                    .map_err(|e| StoreError::BadRequest(e.to_string()))
-            })
-            .await
-            .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))?
-            .map_err(ApiError)?;
-        }
+                    .map_err(|e| StoreError::BadRequest(e.to_string()))?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ApiError(StoreError::Crypto(format!("Erro interno de tarefa: {e}"))))?
+        .map_err(ApiError)?;
     }
     Ok(())
 }
@@ -676,11 +678,13 @@ pub async fn lakehouse_graph_handler(
     let kind = GraphEntityKind::parse(&entity_kind_raw).map_err(map_lakehouse_err)?;
     ensure_csr_graph_loaded(&state).await?;
     let hops = q.max_hops.unwrap_or(3);
-    let report = state
-        .lakehouse
-        .graph
-        .analyze_entity_neighborhood(kind, &entity_id, hops)
-        .map_err(map_lakehouse_err)?;
+    let graph = state.lakehouse.graph.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        graph.analyze_entity_neighborhood(kind, &entity_id, hops)
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::Crypto(format!("Erro interno de tarefa: {e}"))))?
+    .map_err(map_lakehouse_err)?;
     Ok(Json(report))
 }
 
@@ -692,7 +696,7 @@ pub async fn lakehouse_regional_overlap_handler(
     Query(q): Query<RegionalOverlapQuery>,
 ) -> ApiResult<Json<RegionalOverlapReport>> {
     ensure_csr_graph_loaded(&state).await?;
-    let mesh_id = q.mesh_id.as_deref().unwrap_or("");
+    let mesh_id = q.mesh_id.unwrap_or_default();
     let mut territory_ids = Vec::new();
     if let Some(raw) = q.territory_ids.as_deref() {
         for part in raw.split(',') {
@@ -702,11 +706,13 @@ pub async fn lakehouse_regional_overlap_handler(
             }
         }
     }
-    let report = state
-        .lakehouse
-        .graph
-        .analyze_regional_overlap(mesh_id, &territory_ids)
-        .map_err(map_lakehouse_err)?;
+    let graph = state.lakehouse.graph.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        graph.analyze_regional_overlap(&mesh_id, &territory_ids)
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::Crypto(format!("Erro interno de tarefa: {e}"))))?
+    .map_err(map_lakehouse_err)?;
     Ok(Json(report))
 }
 
@@ -786,6 +792,21 @@ pub async fn pmtiles_archive_handler(
 
     if meta.byte_len == 0 {
         return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    if meta.byte_len > 16 * 1024 * 1024 {
+        let pmtiles_path = state.lakehouse.geo.pmtiles_path();
+        let mut resp = ServeFile::new(pmtiles_path)
+            .try_call(axum::http::Request::new(Body::empty()))
+            .await
+            .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro ao transmitir PMTiles: {e}"))))?
+            .map(Body::new);
+        let headers_mut = resp.headers_mut();
+        headers_mut.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        headers_mut.insert(CONTENT_TYPE, HeaderValue::from_static("application/vnd.pmtiles"));
+        if let Ok(hv) = HeaderValue::from_str(&etag_val) {
+            headers_mut.insert(ETAG, hv);
+        }
+        return Ok(resp);
     }
     let full = state
         .lakehouse

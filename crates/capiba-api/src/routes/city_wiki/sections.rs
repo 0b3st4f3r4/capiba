@@ -662,7 +662,15 @@ pub(super) async fn load_or_fetch_external_wiki(
         .or_else(|| sanitize_cache_key(&info.municipality_id))
         .unwrap_or_else(|| String::from("unknown"));
 
-    if let Some(cached) = read_cached_external(&cache_dir, &cache_key) {
+    let cached_initial = {
+        let dir_c = cache_dir.clone();
+        let key_c = cache_key.clone();
+        tokio::task::spawn_blocking(move || read_cached_external(&dir_c, &key_c))
+            .await
+            .ok()
+            .flatten()
+    };
+    if let Some(cached) = cached_initial {
         return (cached, "disk-cache");
     }
 
@@ -672,7 +680,15 @@ pub(super) async fn load_or_fetch_external_wiki(
 
     let lock = state.wiki_fetch_locks.lock_for(&cache_key);
     let _guard = lock.lock().await;
-    if let Some(cached) = read_cached_external(&cache_dir, &cache_key) {
+    let cached_recheck = {
+        let dir_c = cache_dir.clone();
+        let key_c = cache_key.clone();
+        tokio::task::spawn_blocking(move || read_cached_external(&dir_c, &key_c))
+            .await
+            .ok()
+            .flatten()
+    };
+    if let Some(cached) = cached_recheck {
         return (cached, "disk-cache");
     }
 
@@ -752,8 +768,13 @@ pub(super) async fn load_or_fetch_external_wiki(
     }
 
     let status = if data.ibge_live || data.wikidata_live || data.wikipedia_live || data.gbif_live {
-        write_cached_external(&cache_dir, &cache_key, &data);
-        if is_complete_external_cache(&data) {
+        let is_complete = is_complete_external_cache(&data);
+        let data_for_disk = data.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            write_cached_external(&cache_dir, &cache_key, &data_for_disk);
+        })
+        .await;
+        if is_complete {
             "sovereign-live-cached"
         } else {
             "sovereign-partial-cached"
