@@ -22,7 +22,7 @@ use crate::dto::ForkManifestReq;
 use crate::error::{ApiError, ApiResult, federation_err_to_store};
 use crate::mtls::verify_inbound_mtls;
 use crate::security::{
-    authorize_operator_or_citizen_async, has_operator_headers, header_str,
+    OptionalPeerIp, authorize_operator_or_citizen_async, has_operator_headers, header_str,
     verify_operator_headers_async,
 };
 use crate::state::AppState;
@@ -248,10 +248,11 @@ fn exile_phase_str(phase: ExilePhase) -> &'static str {
 /// `LeontiefEpochState::join` semilattices across S3*/federation nodes.
 pub async fn s3star_reconcile_handler(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<S3StarReconcileApiReq>,
 ) -> ApiResult<Json<Value>> {
-    let peer = require_mtls_for_p3(&state, &headers)?;
+    let peer = require_mtls_for_p3(&state, peer_ip, &headers)?;
     let subject_id = match req.subject_id_hex.as_deref() {
         Some(h) if !h.trim().is_empty() => decode_hex_32_store(h, "subject_id_hex")?,
         _ => [0_u8; 32],
@@ -362,10 +363,11 @@ pub struct FederationEventsQuery {
 /// exports signed events from the local outbox (`federation_outbox_events`) for S2 pull.
 pub async fn federation_events_get_handler(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Query(q): Query<FederationEventsQuery>,
 ) -> ApiResult<Json<Value>> {
-    let _peer = verify_inbound_mtls(&state.mtls, state.security.trust_proxy, &headers)?;
+    let _peer = verify_inbound_mtls(&state.mtls, &state.security, peer_ip, &headers)?;
     let since_seq = q.since_seq.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(200).clamp(1, 500);
     let node_id = state.node_id.clone();
@@ -441,10 +443,11 @@ fn verify_received_federated_governance_events(events: &[FederationOutboxEvent])
 /// applies idempotent/CRDT/paraconsistent merge via `CivicOltpStore`, and advances cursors.
 pub async fn federation_events_push_handler(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<FederationEventsPushReq>,
 ) -> ApiResult<Json<Value>> {
-    let peer = verify_inbound_mtls(&state.mtls, state.security.trust_proxy, &headers)?;
+    let peer = verify_inbound_mtls(&state.mtls, &state.security, peer_ip, &headers)?;
     if state.role.is_read_replica() {
         return Err(ApiError(StoreError::Auth {
             status: 403,
@@ -483,10 +486,11 @@ pub struct ReopenLogApiReq {
 /// records or lists immutable, signed (HMAC-SHA256 + escrow) `REOPEN_LOG` entries.
 pub async fn reopen_log_handler(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<ReopenLogApiReq>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let peer = require_mtls_for_p3(&state, &headers)?;
+    let peer = require_mtls_for_p3(&state, peer_ip, &headers)?;
     let federation = Arc::clone(&state.federation);
 
     let (status, out) = tokio::task::spawn_blocking(move || -> Result<(StatusCode, Value), ApiError> {

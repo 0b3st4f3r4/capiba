@@ -88,6 +88,30 @@ fn row_to_pg_account(r: &Row) -> CitizenAccount {
     }
 }
 
+async fn derive_cpf_lookup_argon2id_async(
+    raw_cpf: RawCpf,
+    secret_salt: String,
+) -> StoreResult<String> {
+    tokio::task::spawn_blocking(move || derive_cpf_lookup_argon2id(&raw_cpf, &secret_salt))
+        .await
+        .map_err(|e| StoreError::Crypto(format!("Falha na tarefa Argon2id (CPF): {e}")))?
+}
+
+async fn hash_password_argon2id_async(password: String) -> StoreResult<String> {
+    tokio::task::spawn_blocking(move || hash_password_argon2id(&password))
+        .await
+        .map_err(|e| StoreError::Crypto(format!("Falha na tarefa Argon2id (hash): {e}")))?
+}
+
+async fn verify_password_argon2id_async(
+    password: String,
+    stored_hash: String,
+) -> StoreResult<bool> {
+    tokio::task::spawn_blocking(move || verify_password_argon2id(&password, &stored_hash))
+        .await
+        .map_err(|e| StoreError::Crypto(format!("Falha na tarefa Argon2id (verify): {e}")))
+}
+
 #[derive(Clone)]
 pub struct PostgresIdentityStore {
     pub(crate) identity_pool: Pool,
@@ -469,16 +493,15 @@ async fn pg_check_territory_eligibility<CI: GenericClient + Sync, CP: GenericCli
     })
 }
 
-async fn pg_register_citizen_account_only<CI: GenericClient + Sync, CP: GenericClient + Sync>(
-    id_client: &CI,
-    pub_client: &CP,
+async fn pg_register_citizen_account_only(
+    store: &PostgresIdentityStore,
     input: RegisterCitizenInput,
     secret_salt: &str,
 ) -> StoreResult<CitizenAccount> {
     let raw_cpf = RawCpf::parse(&input.cpf_raw)?;
-    let cpf_hash = derive_cpf_lookup_argon2id(&raw_cpf, secret_salt)?;
     let legacy_hmac = raw_cpf.to_hmac_hash(secret_salt);
     let cpf_masked = raw_cpf.to_masked();
+    let cpf_hash = derive_cpf_lookup_argon2id_async(raw_cpf, secret_salt.to_owned()).await?;
 
     if !matches!(
         input.housing_status.as_str(),
@@ -514,7 +537,6 @@ async fn pg_register_citizen_account_only<CI: GenericClient + Sync, CP: GenericC
         Some(raw_email) => {
             let norm = normalize_and_validate_email(raw_email)?;
             let eh = hash_email(&norm, secret_salt);
-            pg_ensure_email_available(id_client, &eh, None).await?;
             let em = mask_email(&norm);
             (Some(norm), Some(eh), Some(em))
         }
@@ -556,18 +578,25 @@ async fn pg_register_citizen_account_only<CI: GenericClient + Sync, CP: GenericC
         None
     };
 
+    let id_client = store.id_client().await?;
+    let pub_client = store.pub_client().await?;
+
+    if let Some(ref eh) = email_hash_opt {
+        pg_ensure_email_available(&id_client, eh, None).await?;
+    }
+
     let mut resolved_terr_id = input.territory_id.clone();
     if let Some(ref fac_id) = input.reference_facility_id
         && !fac_id.trim().is_empty()
     {
-        let ft = pg_validate_reference_facility(pub_client, fac_id).await?;
+        let ft = pg_validate_reference_facility(&pub_client, fac_id).await?;
         if resolved_terr_id.as_deref().unwrap_or("").is_empty() {
             resolved_terr_id = Some(ft);
         }
     }
 
     let (home_territory_id, home_rpa_id, canonical_nb) = pg_resolve_address_to_territory(
-        pub_client,
+        &pub_client,
         &input.address_neighborhood,
         resolved_terr_id.as_deref(),
     )
@@ -590,7 +619,11 @@ async fn pg_register_citizen_account_only<CI: GenericClient + Sync, CP: GenericC
         });
     }
 
-    let pw_hash = hash_password_argon2id(&input.password)?;
+    let (derived_city, derived_uf) = pg_derive_city_and_uf(&pub_client, &home_territory_id).await?;
+    drop(pub_client);
+    drop(id_client);
+
+    let pw_hash = hash_password_argon2id_async(input.password.clone()).await?;
     let addr_hash = if cep_norm.is_some() || !clean_street.is_empty() {
         Some(hash_address(
             cep_norm.as_deref().unwrap_or(""),
@@ -604,7 +637,6 @@ async fn pg_register_citizen_account_only<CI: GenericClient + Sync, CP: GenericC
 
     let account_id = Uuid::new_v4().to_string();
     let now_str = utc_now_iso();
-    let (derived_city, derived_uf) = pg_derive_city_and_uf(pub_client, &home_territory_id).await?;
     let city_owned = if input.address_city.trim().is_empty() {
         derived_city
     } else {
@@ -619,6 +651,7 @@ async fn pg_register_citizen_account_only<CI: GenericClient + Sync, CP: GenericC
     let cpf_masked_str = cpf_masked.as_str();
     let two_fa_i32 = i32::from(two_fa_enabled);
 
+    let id_client = store.id_client().await?;
     id_client
         .execute(
             "INSERT INTO citizen_accounts (
@@ -777,11 +810,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
         input: RegisterCitizenInput,
         secret_salt: &'a str,
     ) -> BoxFuture<'a, StoreResult<CitizenAccount>> {
-        Box::pin(async move {
-            let id_client = self.id_client().await?;
-            let pub_client = self.pub_client().await?;
-            pg_register_citizen_account_only(&id_client, &pub_client, input, secret_salt).await
-        })
+        Box::pin(async move { pg_register_citizen_account_only(self, input, secret_salt).await })
     }
 
     fn register_citizen<'a>(
@@ -790,11 +819,8 @@ impl IdentityVaultStore for PostgresIdentityStore {
         secret_salt: &'a str,
     ) -> BoxFuture<'a, StoreResult<(CitizenAccount, String, String)>> {
         Box::pin(async move {
+            let account = pg_register_citizen_account_only(self, input, secret_salt).await?;
             let id_client = self.id_client().await?;
-            let pub_client = self.pub_client().await?;
-            let account =
-                pg_register_citizen_account_only(&id_client, &pub_client, input, secret_salt)
-                    .await?;
             let (token, expires_at) = pg_create_session(&id_client, &account.id).await?;
             Ok((account, token, expires_at))
         })
@@ -807,7 +833,6 @@ impl IdentityVaultStore for PostgresIdentityStore {
         secret_salt: &'a str,
     ) -> BoxFuture<'a, StoreResult<CitizenAccount>> {
         Box::pin(async move {
-            let id_client = self.id_client().await?;
             let trimmed_id = identifier_raw.trim();
             if trimmed_id.contains('@') {
                 let email_norm = normalize_and_validate_email(trimmed_id)?;
@@ -815,12 +840,18 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 let sql = format!(
                     "SELECT {CITIZEN_ACCOUNT_COLS}, password_hash FROM citizen_accounts WHERE email_hash = $1"
                 );
+                let id_client = self.id_client().await?;
                 let row = id_client
                     .query_opt(&sql, &[&eh])
                     .await
                     .map_err(|e| pg_err("verify_creds_email", e))?;
+                drop(id_client);
                 let Some(r) = row else {
-                    let _ = verify_password_argon2id(password, DUMMY_ARGON2ID_HASH);
+                    let _ = verify_password_argon2id_async(
+                        password.to_owned(),
+                        DUMMY_ARGON2ID_HASH.to_owned(),
+                    )
+                    .await;
                     return Err(StoreError::Auth {
                         status: 401,
                         message: String::from("CPF/e-mail ou senha inválidos."),
@@ -828,7 +859,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 };
                 let account = row_to_pg_account(&r);
                 let stored_pw: String = r.get(24);
-                if !verify_password_argon2id(password, &stored_pw) {
+                if !verify_password_argon2id_async(password.to_owned(), stored_pw).await? {
                     return Err(StoreError::Auth {
                         status: 401,
                         message: String::from("CPF/e-mail ou senha inválidos."),
@@ -838,12 +869,14 @@ impl IdentityVaultStore for PostgresIdentityStore {
             }
 
             let raw_cpf = RawCpf::parse(trimmed_id)?;
-            let cpf_hash = derive_cpf_lookup_argon2id(&raw_cpf, secret_salt)?;
             let legacy_hmac = raw_cpf.to_hmac_hash(secret_salt);
+            let cpf_hash =
+                derive_cpf_lookup_argon2id_async(raw_cpf, secret_salt.to_owned()).await?;
             let sql = format!(
                 "SELECT {CITIZEN_ACCOUNT_COLS}, password_hash FROM citizen_accounts WHERE cpf_hash = $1"
             );
 
+            let id_client = self.id_client().await?;
             let mut matched_legacy = false;
             let mut row = id_client
                 .query_opt(&sql, &[&cpf_hash])
@@ -857,9 +890,14 @@ impl IdentityVaultStore for PostgresIdentityStore {
                     .map_err(|e| pg_err("verify_creds_legacy_cpf", e))?;
                 matched_legacy = row.is_some();
             }
+            drop(id_client);
 
             let Some(r) = row else {
-                let _ = verify_password_argon2id(password, DUMMY_ARGON2ID_HASH);
+                let _ = verify_password_argon2id_async(
+                    password.to_owned(),
+                    DUMMY_ARGON2ID_HASH.to_owned(),
+                )
+                .await;
                 return Err(StoreError::Auth {
                     status: 401,
                     message: String::from("CPF/e-mail ou senha inválidos."),
@@ -867,7 +905,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
             };
             let account = row_to_pg_account(&r);
             let stored_pw: String = r.get(24);
-            if !verify_password_argon2id(password, &stored_pw) {
+            if !verify_password_argon2id_async(password.to_owned(), stored_pw).await? {
                 return Err(StoreError::Auth {
                     status: 401,
                     message: String::from("CPF/e-mail ou senha inválidos."),
@@ -876,6 +914,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
 
             if matched_legacy {
                 let now_str = utc_now_iso();
+                let id_client = self.id_client().await?;
                 id_client
                     .execute(
                         "UPDATE citizen_accounts SET cpf_hash = $1, updated_at = $2 WHERE id = $3",
@@ -1432,6 +1471,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                         current.address_state.clone(),
                     )
                 };
+            drop(pub_client);
 
             if next_home_terr != current.home_territory_id
                 || next_nb != current.address_neighborhood
@@ -1455,11 +1495,14 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 current_addr_hash
             };
 
-            let next_pw_hash = if let Some(ref new_pw) = input.new_password
+            let (next_pw_hash, id_client) = if let Some(ref new_pw) = input.new_password
                 && !new_pw.is_empty()
             {
+                drop(id_client);
                 let curr_pw = input.current_password.as_deref().unwrap_or("");
-                if curr_pw.is_empty() || !verify_password_argon2id(curr_pw, &current_pw_hash) {
+                if curr_pw.is_empty()
+                    || !verify_password_argon2id_async(curr_pw.to_owned(), current_pw_hash).await?
+                {
                     return Err(StoreError::Auth {
                         status: 401,
                         message: String::from(
@@ -1468,9 +1511,10 @@ impl IdentityVaultStore for PostgresIdentityStore {
                     });
                 }
                 changed_fields.push("password");
-                hash_password_argon2id(new_pw)?
+                let hashed = hash_password_argon2id_async(new_pw.clone()).await?;
+                (hashed, self.id_client().await?)
             } else {
-                current_pw_hash
+                (current_pw_hash, id_client)
             };
 
             let target_exposure_status = input
@@ -1942,9 +1986,10 @@ impl IdentityVaultStore for PostgresIdentityStore {
     ) -> BoxFuture<'a, StoreResult<GovBrLoginOutcome>> {
         Box::pin(async move {
             let raw_cpf = RawCpf::parse(&claims.cpf_raw)?;
-            let cpf_hash = derive_cpf_lookup_argon2id(&raw_cpf, secret_salt)?;
             let legacy_hmac = raw_cpf.to_hmac_hash(secret_salt);
             let cpf_masked = raw_cpf.to_masked().as_str().to_owned();
+            let cpf_hash =
+                derive_cpf_lookup_argon2id_async(raw_cpf, secret_salt.to_owned()).await?;
 
             let clean_sub = claims.govbr_sub.trim();
             if clean_sub.is_empty() {
@@ -2289,8 +2334,13 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 });
             }
 
+            let (derived_city, derived_uf) =
+                pg_derive_city_and_uf(&pub_client, &home_territory_id).await?;
+            drop(pub_client);
+            drop(id_client);
+
             let internal_pw = generate_random_b64url(32);
-            let pw_hash = hash_password_argon2id(&internal_pw)?;
+            let pw_hash = hash_password_argon2id_async(internal_pw).await?;
             let addr_hash = if cep_norm.is_some() || !clean_street.is_empty() {
                 Some(hash_address(
                     cep_norm.as_deref().unwrap_or(""),
@@ -2302,8 +2352,6 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 None
             };
 
-            let (derived_city, derived_uf) =
-                pg_derive_city_and_uf(&pub_client, &home_territory_id).await?;
             let city_owned = if input.address_city.trim().is_empty() {
                 derived_city
             } else {
@@ -2316,6 +2364,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
             };
 
             let account_id = Uuid::new_v4().to_string();
+            let id_client = self.id_client().await?;
             id_client
                 .execute(
                     "UPDATE govbr_pending_signups SET consumed_at = $1 WHERE token_hash = $2 AND consumed_at IS NULL",

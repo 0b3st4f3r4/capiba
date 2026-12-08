@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::{ApiError, ApiResult};
+use crate::security::OptionalPeerIp;
 use crate::state::{AppState, MAX_CARE_LEDGER_KEY_LEN, MAX_CARE_LEDGER_KEYS};
 
 use super::{
@@ -42,10 +43,11 @@ pub struct EmergencyLeaseApiReq {
 /// `external_forum_pk != custodian_pk`, `sunset_epoch > issued_epoch`, and Ed25519 verification).
 pub async fn emergency_lease_handler(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<EmergencyLeaseApiReq>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let peer = require_mtls_for_p3(&state, &headers)?;
+    let peer = require_mtls_for_p3(&state, peer_ip, &headers)?;
     let federation = Arc::clone(&state.federation);
 
     let (status, out) = tokio::task::spawn_blocking(move || -> Result<(StatusCode, Value), ApiError> {
@@ -224,10 +226,11 @@ pub struct CareLedgerApiReq {
 /// and returns the vital-floor breach assessment (`vital_floor_breached`).
 pub async fn care_ledger_handler(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<CareLedgerApiReq>,
 ) -> ApiResult<Json<Value>> {
-    let peer = require_mtls_for_p3(&state, &headers)?;
+    let peer = require_mtls_for_p3(&state, peer_ip, &headers)?;
     if req.psi_t > 0 && req.recovery_units.is_some_and(|r| r > 0) {
         return Err(ApiError(StoreError::BadRequest(String::from(
             "Informe psi_t ou recovery_units separadamente.",
@@ -316,10 +319,11 @@ pub struct SolarReadingApiReq {
 /// `LocalEmergencyController::evaluate_local_survival` (lock-free Regime III-B during brownouts).
 pub async fn solar_reading_handler(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<SolarReadingApiReq>,
 ) -> ApiResult<Json<Value>> {
-    let peer = require_mtls_for_p3(&state, &headers)?;
+    let peer = require_mtls_for_p3(&state, peer_ip, &headers)?;
     let federation = Arc::clone(&state.federation);
 
     let out = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {

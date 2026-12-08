@@ -2,12 +2,19 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use axum::Json;
-use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::body::Body;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use capiba_core::sha256::sha256;
 use capiba_federation::{ContestationRecord, EmergencyLease, ForkManifest, SignedEmergencyLease};
 use capiba_store::error::StoreError;
 use capiba_store::ledger_repo::utc_now_iso;
+use std::net::{IpAddr, SocketAddr};
+use tower::ServiceExt;
+
+use crate::create_router;
+use crate::mtls::{HEADER_MTLS_FINGERPRINT, HEADER_MTLS_SUBJECT};
+use crate::security::OptionalPeerIp;
 
 use super::*;
 
@@ -131,33 +138,53 @@ async fn solar_reading_unlatches_cue_across_schmitt_recovery_and_retrigger() {
     assert_eq!(c0["cue"]["regime"], "BufferedAction");
 
     // 2. Two low readings -> PreLvdShutdown -> Halt active (triggers = 1)
-    let _ = solar_reading_handler(State(state.clone()), headers.clone(), Json(low.clone()))
-        .await
-        .map_err(|e| e.0)
-        .expect("debounce low");
-    let _ = solar_reading_handler(State(state.clone()), headers.clone(), Json(low.clone()))
-        .await
-        .map_err(|e| e.0)
-        .expect("enter pre_lvd_shutdown");
+    let _ = solar_reading_handler(
+        State(state.clone()),
+        OptionalPeerIp(None),
+        headers.clone(),
+        Json(low.clone()),
+    )
+    .await
+    .map_err(|e| e.0)
+    .expect("debounce low");
+    let _ = solar_reading_handler(
+        State(state.clone()),
+        OptionalPeerIp(None),
+        headers.clone(),
+        Json(low.clone()),
+    )
+    .await
+    .map_err(|e| e.0)
+    .expect("enter pre_lvd_shutdown");
     let Json(c1) = federation_cue_handler(State(state.clone())).await;
     assert_eq!(c1["cue"]["regime"], "AlgedonicHalt");
     assert_eq!(c1["metrics"]["local_halt_active"], true);
     assert_eq!(c1["metrics"]["local_halt_triggers_total"], 1);
 
     // 3. Schmitt hysteresis hold below lvd_recover keeps PreLvdShutdown -> Halt stays active
-    let _ = solar_reading_handler(State(state.clone()), headers.clone(), Json(mid_hold))
-        .await
-        .map_err(|e| e.0)
-        .expect("schmitt hold");
+    let _ = solar_reading_handler(
+        State(state.clone()),
+        OptionalPeerIp(None),
+        headers.clone(),
+        Json(mid_hold),
+    )
+    .await
+    .map_err(|e| e.0)
+    .expect("schmitt hold");
     let Json(c2) = federation_cue_handler(State(state.clone())).await;
     assert_eq!(c2["cue"]["regime"], "AlgedonicHalt");
 
     // 4. Recovery readings above lvd_recover -> exits PreLvdShutdown -> cue unlatches (triggers STILL >= 1)
     for _ in 0..8 {
-        let _ = solar_reading_handler(State(state.clone()), headers.clone(), Json(high.clone()))
-            .await
-            .map_err(|e| e.0)
-            .expect("recover solar");
+        let _ = solar_reading_handler(
+            State(state.clone()),
+            OptionalPeerIp(None),
+            headers.clone(),
+            Json(high.clone()),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("recover solar");
     }
     let Json(c3) = federation_cue_handler(State(state.clone())).await;
     assert_ne!(
@@ -168,14 +195,24 @@ async fn solar_reading_unlatches_cue_across_schmitt_recovery_and_retrigger() {
     assert!(c3["metrics"]["local_halt_triggers_total"].as_u64().unwrap() >= 1);
 
     // 5. Second brownout triggers Halt again
-    let _ = solar_reading_handler(State(state.clone()), headers.clone(), Json(low.clone()))
-        .await
-        .map_err(|e| e.0)
-        .expect("second debounce low");
-    let _ = solar_reading_handler(State(state.clone()), headers, Json(low))
-        .await
-        .map_err(|e| e.0)
-        .expect("re-enter pre_lvd_shutdown");
+    let _ = solar_reading_handler(
+        State(state.clone()),
+        OptionalPeerIp(None),
+        headers.clone(),
+        Json(low.clone()),
+    )
+    .await
+    .map_err(|e| e.0)
+    .expect("second debounce low");
+    let _ = solar_reading_handler(
+        State(state.clone()),
+        OptionalPeerIp(None),
+        headers,
+        Json(low),
+    )
+    .await
+    .map_err(|e| e.0)
+    .expect("re-enter pre_lvd_shutdown");
     let Json(c4) = federation_cue_handler(State(state)).await;
     assert_eq!(c4["cue"]["regime"], "AlgedonicHalt");
     assert_eq!(c4["metrics"]["local_halt_active"], true);
@@ -201,11 +238,15 @@ async fn solar_reading_reports_partial_regime_without_fabricating_six_sites() {
         vital_floor_breached: Some(false),
         gov_corrupt: None,
     };
-    let Json(nom_res) =
-        solar_reading_handler(State(state.clone()), headers.clone(), Json(req_nominal))
-            .await
-            .map_err(|e| e.0)
-            .expect("nominal solar reading");
+    let Json(nom_res) = solar_reading_handler(
+        State(state.clone()),
+        OptionalPeerIp(None),
+        headers.clone(),
+        Json(req_nominal),
+    )
+    .await
+    .map_err(|e| e.0)
+    .expect("nominal solar reading");
     assert_eq!(nom_res["local_emergency"]["partial_instrument"], true);
     assert_eq!(nom_res["local_emergency"]["algedonic_halt"], false);
     assert!(
@@ -234,20 +275,26 @@ async fn solar_reading_reports_partial_regime_without_fabricating_six_sites() {
     };
     let mut h2 = HeaderMap::new();
     h2.insert("x-test", HeaderValue::from_static("1"));
-    let Json(lvd_res_1) = solar_reading_handler(State(lvd_state.clone()), h2.clone(), Json(req_lvd.clone()))
-        .await
-        .map_err(|e| e.0)
-        .expect("first low solar reading debounces to conserve");
-    assert_eq!(lvd_res_1["watchdog"]["state"], "conserve");
-
-    let Json(lvd_res) = solar_reading_handler(
+    let Json(lvd_res_1) = solar_reading_handler(
         State(lvd_state.clone()),
+        OptionalPeerIp(None),
         h2.clone(),
         Json(req_lvd.clone()),
     )
     .await
-        .map_err(|e| e.0)
-        .expect("second consecutive low solar reading enters pre-lvd shutdown");
+    .map_err(|e| e.0)
+    .expect("first low solar reading debounces to conserve");
+    assert_eq!(lvd_res_1["watchdog"]["state"], "conserve");
+
+    let Json(lvd_res) = solar_reading_handler(
+        State(lvd_state.clone()),
+        OptionalPeerIp(None),
+        h2.clone(),
+        Json(req_lvd.clone()),
+    )
+    .await
+    .map_err(|e| e.0)
+    .expect("second consecutive low solar reading enters pre-lvd shutdown");
     assert_eq!(lvd_res["watchdog"]["state"], "pre_lvd_shutdown");
     assert_eq!(lvd_res["local_emergency"]["algedonic_halt"], true);
     assert_eq!(
@@ -259,11 +306,15 @@ async fn solar_reading_reports_partial_regime_without_fabricating_six_sites() {
     let mut req_suppress = req_lvd.clone();
     req_suppress.tts = Some(999_999);
     req_suppress.ttr_eff = Some(10);
-    let Json(sup_res) =
-        solar_reading_handler(State(lvd_state.clone()), h2.clone(), Json(req_suppress))
-            .await
-            .map_err(|e| e.0)
-            .expect("suppress attempt in pre-lvd");
+    let Json(sup_res) = solar_reading_handler(
+        State(lvd_state.clone()),
+        OptionalPeerIp(None),
+        h2.clone(),
+        Json(req_suppress),
+    )
+    .await
+    .map_err(|e| e.0)
+    .expect("suppress attempt in pre-lvd");
     assert_eq!(sup_res["watchdog"]["state"], "pre_lvd_shutdown");
     assert_eq!(sup_res["local_emergency"]["algedonic_halt"], true);
 
@@ -284,6 +335,7 @@ async fn solar_reading_reports_partial_regime_without_fabricating_six_sites() {
     let signed_ok = SignedEmergencyLease::sign(lease_ok, &cust_sk, &forum_sk).expect("sig");
     let err_halt = emergency_lease_handler(
         State(lvd_state.clone()),
+        OptionalPeerIp(None),
         h2.clone(),
         Json(EmergencyLeaseApiReq {
             action: Some(String::from("issue")),
@@ -309,6 +361,7 @@ async fn solar_reading_reports_partial_regime_without_fabricating_six_sites() {
         .expect("append control");
     let (st_app, Json(res_app)) = reopen_log_handler(
         State(reopen_state.clone()),
+        OptionalPeerIp(None),
         rh.clone(),
         Json(ReopenLogApiReq {
             action: Some(String::from("append")),
@@ -326,6 +379,7 @@ async fn solar_reading_reports_partial_regime_without_fabricating_six_sites() {
     assert_eq!(res_app["reopen_total"], 1);
     let (st_lst, Json(res_lst)) = reopen_log_handler(
         State(reopen_state.clone()),
+        OptionalPeerIp(None),
         rh,
         Json(ReopenLogApiReq {
             action: Some(String::from("list")),
@@ -358,6 +412,7 @@ async fn solar_reading_reports_partial_regime_without_fabricating_six_sites() {
     let signed_31d = SignedEmergencyLease::sign(lease_31d, &cust_sk, &forum_sk).expect("sig");
     let err_span = emergency_lease_handler(
         State(non_halt_state.clone()),
+        OptionalPeerIp(None),
         HeaderMap::new(),
         Json(EmergencyLeaseApiReq {
             action: Some(String::from("issue")),
@@ -384,6 +439,7 @@ async fn solar_reading_reports_partial_regime_without_fabricating_six_sites() {
     let signed_1 = SignedEmergencyLease::sign(lease_1, &cust_sk, &forum_sk).expect("s1");
     let (st1, _) = emergency_lease_handler(
         State(non_halt_state.clone()),
+        OptionalPeerIp(None),
         HeaderMap::new(),
         Json(EmergencyLeaseApiReq {
             action: Some(String::from("issue")),
@@ -411,6 +467,7 @@ async fn solar_reading_reports_partial_regime_without_fabricating_six_sites() {
     let signed_2 = SignedEmergencyLease::sign(lease_2, &cust_sk, &forum_sk).expect("s2");
     let err_cd = emergency_lease_handler(
         State(non_halt_state),
+        OptionalPeerIp(None),
         HeaderMap::new(),
         Json(EmergencyLeaseApiReq {
             action: Some(String::from("issue")),
@@ -439,6 +496,7 @@ async fn wave7b_multikey_care_monotonic_or_halt_docket_future_lease_and_reopen_l
     // 1. Multi-key AllostaticCareLedger + Monotonic OR in solar_reading_handler + 409 lock on EmergencyLease + 3-phase recovery
     let Json(wear_res) = care_ledger_handler(
         State(state.clone()),
+        OptionalPeerIp(None),
         h.clone(),
         Json(CareLedgerApiReq {
             ledger_key: Some(String::from("team-ops")),
@@ -475,10 +533,15 @@ async fn wave7b_multikey_care_monotonic_or_halt_docket_future_lease_and_reopen_l
         vital_floor_breached: Some(false),
         gov_corrupt: None,
     };
-    let Json(s_masked) = solar_reading_handler(State(state.clone()), h.clone(), Json(masked_solar.clone()))
-        .await
-        .map_err(|e| e.0)
-        .expect("solar with Some(false) override attempt");
+    let Json(s_masked) = solar_reading_handler(
+        State(state.clone()),
+        OptionalPeerIp(None),
+        h.clone(),
+        Json(masked_solar.clone()),
+    )
+    .await
+    .map_err(|e| e.0)
+    .expect("solar with Some(false) override attempt");
     assert_eq!(
         s_masked["local_emergency"]["care_vital_floor_breached"], true,
         "monotonic OR must keep breached floor across non-default key"
@@ -499,6 +562,7 @@ async fn wave7b_multikey_care_monotonic_or_halt_docket_future_lease_and_reopen_l
     let signed_blocked = SignedEmergencyLease::sign(blocked_lease, &cust_sk, &forum_sk).expect("sig");
     let err_care_lease = emergency_lease_handler(
         State(state.clone()),
+        OptionalPeerIp(None),
         h.clone(),
         Json(EmergencyLeaseApiReq {
             action: Some(String::from("issue")),
@@ -516,6 +580,7 @@ async fn wave7b_multikey_care_monotonic_or_halt_docket_future_lease_and_reopen_l
     // Recovery past wake_threshold (300_000) disarms breach for Phase 3
     let Json(rec_res) = care_ledger_handler(
         State(state.clone()),
+        OptionalPeerIp(None),
         h.clone(),
         Json(CareLedgerApiReq {
             ledger_key: Some(String::from("team-ops")),
@@ -531,10 +596,15 @@ async fn wave7b_multikey_care_monotonic_or_halt_docket_future_lease_and_reopen_l
     .expect("recover team-ops");
     assert_eq!(rec_res["evaluation"]["vital_floor_breached"], false);
 
-    let Json(s_cleared) = solar_reading_handler(State(state.clone()), h.clone(), Json(masked_solar))
-        .await
-        .map_err(|e| e.0)
-        .expect("solar after recovery");
+    let Json(s_cleared) = solar_reading_handler(
+        State(state.clone()),
+        OptionalPeerIp(None),
+        h.clone(),
+        Json(masked_solar),
+    )
+    .await
+    .map_err(|e| e.0)
+    .expect("solar after recovery");
     assert_eq!(s_cleared["local_emergency"]["care_vital_floor_breached"], false);
 
     // 2. Pure runtime future pre-issuance rejected with BadRequest
@@ -550,6 +620,7 @@ async fn wave7b_multikey_care_monotonic_or_halt_docket_future_lease_and_reopen_l
     let signed_future = SignedEmergencyLease::sign(future_lease, &cust_sk, &forum_sk).expect("sig");
     let err_future = emergency_lease_handler(
         State(state.clone()),
+        OptionalPeerIp(None),
         h.clone(),
         Json(EmergencyLeaseApiReq {
             action: Some(String::from("issue")),
@@ -573,6 +644,7 @@ async fn wave7b_multikey_care_monotonic_or_halt_docket_future_lease_and_reopen_l
     }
     let err_empty = reopen_log_handler(
         State(state.clone()),
+        OptionalPeerIp(None),
         h.clone(),
         Json(ReopenLogApiReq {
             action: Some(String::from("append")),
@@ -589,6 +661,7 @@ async fn wave7b_multikey_care_monotonic_or_halt_docket_future_lease_and_reopen_l
 
     let (st_r1, Json(r1)) = reopen_log_handler(
         State(state.clone()),
+        OptionalPeerIp(None),
         h.clone(),
         Json(ReopenLogApiReq {
             action: Some(String::from("append")),
@@ -607,6 +680,7 @@ async fn wave7b_multikey_care_monotonic_or_halt_docket_future_lease_and_reopen_l
 
     let err_under = reopen_log_handler(
         State(state.clone()),
+        OptionalPeerIp(None),
         h.clone(),
         Json(ReopenLogApiReq {
             action: Some(String::from("append")),
@@ -635,19 +709,29 @@ async fn wave7b_multikey_care_monotonic_or_halt_docket_future_lease_and_reopen_l
         vital_floor_breached: Some(false),
         gov_corrupt: Some(true),
     };
-    let Json(halt_1) = solar_reading_handler(State(state.clone()), h.clone(), Json(halt_req.clone()))
-        .await
-        .map_err(|e| e.0)
-        .expect("first halt docket");
+    let Json(halt_1) = solar_reading_handler(
+        State(state.clone()),
+        OptionalPeerIp(None),
+        h.clone(),
+        Json(halt_req.clone()),
+    )
+    .await
+    .map_err(|e| e.0)
+    .expect("first halt docket");
     assert_eq!(halt_1["local_emergency"]["algedonic_halt"], true);
     assert_eq!(halt_1["local_emergency"]["halt_cause"], "survival_and_governance");
     assert_eq!(halt_1["local_emergency"]["gov_corrupt"], true);
     let docket_seq = halt_1["local_emergency"]["halt_docket_control_seq"].as_u64().expect("seq");
 
-    let Json(halt_2) = solar_reading_handler(State(state.clone()), h.clone(), Json(halt_req))
-        .await
-        .map_err(|e| e.0)
-        .expect("second identical halt");
+    let Json(halt_2) = solar_reading_handler(
+        State(state.clone()),
+        OptionalPeerIp(None),
+        h.clone(),
+        Json(halt_req),
+    )
+    .await
+    .map_err(|e| e.0)
+    .expect("second identical halt");
     assert!(halt_2["local_emergency"]["halt_docket_control_seq"].is_null(), "steady state must not spam dockets");
 
     {
@@ -662,6 +746,7 @@ async fn wave7b_multikey_care_monotonic_or_halt_docket_future_lease_and_reopen_l
     // During halt, reopen-log append returns 409 Conflict while list remains 200 OK
     let err_reopen_halt = reopen_log_handler(
         State(state.clone()),
+        OptionalPeerIp(None),
         h.clone(),
         Json(ReopenLogApiReq {
             action: Some(String::from("append")),
@@ -678,6 +763,7 @@ async fn wave7b_multikey_care_monotonic_or_halt_docket_future_lease_and_reopen_l
 
     let (st_list_halt, _) = reopen_log_handler(
         State(state),
+        OptionalPeerIp(None),
         h,
         Json(ReopenLogApiReq {
             action: Some(String::from("list")),
@@ -757,6 +843,7 @@ async fn federation_push_verifies_fork_manifest_and_contestation_record_signatur
 
     let Json(push_ok) = federation_events_push_handler(
         State(state.clone()),
+        OptionalPeerIp(None),
         HeaderMap::new(),
         Json(FederationEventsPushReq {
             events: vec![valid_fork_ev],
@@ -787,6 +874,7 @@ async fn federation_push_verifies_fork_manifest_and_contestation_record_signatur
     .expect("enq bad fork");
     let err_bad_fork = federation_events_push_handler(
         State(state.clone()),
+        OptionalPeerIp(None),
         HeaderMap::new(),
         Json(FederationEventsPushReq {
             events: vec![bad_fork_ev],
@@ -829,6 +917,7 @@ async fn federation_push_verifies_fork_manifest_and_contestation_record_signatur
     .expect("enq cont");
     let Json(cont_ok) = federation_events_push_handler(
         State(state.clone()),
+        OptionalPeerIp(None),
         HeaderMap::new(),
         Json(FederationEventsPushReq {
             events: vec![valid_cont_ev],
@@ -840,5 +929,47 @@ async fn federation_push_verifies_fork_manifest_and_contestation_record_signatur
     assert_eq!(cont_ok["applied_count"], 1);
 
     drop(conn);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn mtls_rejects_spoofed_headers_from_untrusted_peer_ip_and_accepts_trusted_proxy() {
+    let (mut state, tmp) = make_test_state("mtls_trusted_proxy_connect_info");
+    let allowed_fp = "aa".repeat(32);
+    state.security.trust_proxy = true;
+    state.mtls.mtls_required = true;
+    state.mtls.allowed_fingerprints = vec![allowed_fp.clone()];
+    let app = create_router(state);
+
+    let send_with_ip = |peer: SocketAddr| {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/federation/solar/reading")
+            .header("content-type", "application/json")
+            .header(HEADER_MTLS_FINGERPRINT, allowed_fp.as_str())
+            .header(HEADER_MTLS_SUBJECT, "CN=capiba-coordinator")
+            .body(Body::from(
+                r#"{"voltage_scaled":900000,"soc_scaled":900000,"bus_powered":true}"#,
+            ))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        app.clone().oneshot(req)
+    };
+
+    let untrusted = SocketAddr::from(([203, 0, 113, 9], 50000));
+    let resp_untrusted = send_with_ip(untrusted).await.expect("oneshot untrusted");
+    assert_eq!(resp_untrusted.status(), StatusCode::UNAUTHORIZED);
+
+    let trusted_v4 = SocketAddr::from(([127, 0, 0, 1], 40000));
+    let resp_v4 = send_with_ip(trusted_v4).await.expect("oneshot v4");
+    assert_eq!(resp_v4.status(), StatusCode::OK);
+
+    let mapped_v6: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+    let trusted_v6_mapped = SocketAddr::new(mapped_v6, 40001);
+    let resp_v6_mapped = send_with_ip(trusted_v6_mapped)
+        .await
+        .expect("oneshot mapped v6");
+    assert_eq!(resp_v6_mapped.status(), StatusCode::OK);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

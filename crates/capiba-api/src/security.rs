@@ -4,7 +4,7 @@
 //! and lightweight in-memory rate-limiting per IP + category (`read` vs `write`).
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -79,26 +79,51 @@ impl IpCidr {
         }
     }
 
+    fn v4_contains(net: Ipv4Addr, prefix_len: u8, ip: Ipv4Addr) -> bool {
+        let shift = 32_u8.saturating_sub(prefix_len);
+        let mask = if shift >= 32 { 0u32 } else { u32::MAX << shift };
+        (u32::from(net) & mask) == (u32::from(ip) & mask)
+    }
+
+    fn v6_contains(net: Ipv6Addr, prefix_len: u8, ip: Ipv6Addr) -> bool {
+        let shift = 128_u8.saturating_sub(prefix_len);
+        let mask = if shift >= 128 { 0u128 } else { u128::MAX << shift };
+        (u128::from(net) & mask) == (u128::from(ip) & mask)
+    }
+
     pub fn contains(&self, candidate: IpAddr) -> bool {
         match (self.addr, candidate) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => {
-                let mask = if self.prefix_len == 0 {
-                    0u32
-                } else {
-                    u32::MAX << (32 - self.prefix_len)
-                };
-                (u32::from(net) & mask) == (u32::from(ip) & mask)
+            (IpAddr::V4(net), IpAddr::V4(ip)) => Self::v4_contains(net, self.prefix_len, ip),
+            (IpAddr::V4(net), IpAddr::V6(ip)) => ip
+                .to_ipv4_mapped()
+                .is_some_and(|v4| Self::v4_contains(net, self.prefix_len, v4)),
+            (IpAddr::V6(net), IpAddr::V6(ip)) => Self::v6_contains(net, self.prefix_len, ip),
+            (IpAddr::V6(net), IpAddr::V4(ip)) => {
+                net.to_ipv4_mapped().is_some()
+                    && Self::v6_contains(net, self.prefix_len, ip.to_ipv6_mapped())
             }
-            (IpAddr::V6(net), IpAddr::V6(ip)) => {
-                let mask = if self.prefix_len == 0 {
-                    0u128
-                } else {
-                    u128::MAX << (128 - self.prefix_len)
-                };
-                (u128::from(net) & mask) == (u128::from(ip) & mask)
-            }
-            _ => false,
         }
+    }
+}
+
+/// Optional peer IP extracted from Axum [`ConnectInfo<SocketAddr>`] when present.
+///
+/// Yields `None` for in-process `oneshot` test requests that do not attach `ConnectInfo`.
+#[derive(Debug, Clone, Copy)]
+pub struct OptionalPeerIp(pub Option<IpAddr>);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for OptionalPeerIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| addr.ip());
+        Ok(Self(ip))
     }
 }
 
@@ -1399,5 +1424,17 @@ mod tests {
             "CAPIBA_SALT=1234567890abcdef1234\nCAPIBA_IDENTITY_PEPPER=abcdef0123456789abcdef0123456789\nCAPIBA_SIGNING_SEED=too-short",
         );
         assert!(validate_startup_secrets("0.0.0.0:8080", &short_seed).is_err());
+
+        let loopback_v4_cidr = IpCidr::parse("127.0.0.0/8").unwrap();
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert!(loopback_v4_cidr.contains(mapped_loopback));
+
+        let lan_v4_cidr = IpCidr::parse("10.0.0.0/8").unwrap();
+        assert!(lan_v4_cidr.contains("::ffff:10.1.2.3".parse().unwrap()));
+        assert!(!lan_v4_cidr.contains("::ffff:203.0.113.5".parse().unwrap()));
+
+        let mapped_v6_cidr = IpCidr::parse("::ffff:10.0.0.0/104").unwrap();
+        assert!(mapped_v6_cidr.contains("10.1.2.3".parse().unwrap()));
+        assert!(!mapped_v6_cidr.contains("203.0.113.5".parse().unwrap()));
     }
 }

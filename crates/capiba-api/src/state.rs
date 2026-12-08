@@ -3,7 +3,7 @@
 //! Shared application state (`AppState`), blocking SQLite runner (`run_db`),
 //! and Bearer token authentication helpers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -385,6 +385,7 @@ pub struct FederationRuntime {
     pub peers: BTreeMap<String, FederationPeerRecord>,
     pub next_proposal_id: u64,
     pub ceremony_attempts: BTreeMap<([u8; 32], [u8; 32]), u64>,
+    pub in_flight_ceremonies: BTreeSet<([u8; 32], [u8; 32], u64)>,
     pub ed_seed: [u8; 32],
     pub pqc_seed: [u8; 32],
 }
@@ -524,6 +525,7 @@ impl FederationRuntime {
             peers: BTreeMap::new(),
             next_proposal_id: 1,
             ceremony_attempts: BTreeMap::new(),
+            in_flight_ceremonies: BTreeSet::new(),
             ed_seed,
             pqc_seed,
         })

@@ -1,9 +1,9 @@
 //! The caller's arena must not overlap the module's own static stores.
 
 use capiba_wasm::{
-    accept_at, capiba_sha256_at, capiba_verify_merkle_root_at, diagnose_at, merkle_store_span,
-    step_at, store_overlaps, store_span, vectors_hash_at, DiagnosisOut, RegimeOut, StateRec,
-    StepTriple, VerdictOut, E_CALLER_CONTRACT, MAX_MERKLE_LEAVES, MAX_STEPS,
+    accept_at, capiba_sha256_at, capiba_verify_merkle_root_at, diagnose_at, host_store_lock,
+    merkle_store_span, step_at, store_overlaps, store_span, vectors_hash_at, DiagnosisOut,
+    RegimeOut, StateRec, StepTriple, VerdictOut, E_CALLER_CONTRACT, MAX_MERKLE_LEAVES, MAX_STEPS,
 };
 
 /// The bytes the trajectory store occupies (`MAX_STEPS` slots of 80 bytes).
@@ -134,13 +134,8 @@ fn the_overlap_predicate_holds_the_boundary_exactly() {
     assert!(store_overlaps(m_end - 1, 1));
 }
 
-fn store_lock() -> std::sync::MutexGuard<'static, ()> {
-    static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    STORE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
-}
-
 fn at_the_floor<R>(place: impl FnOnce(usize), call: impl FnOnce(usize) -> R) -> R {
-    let _guard = store_lock();
+    let _guard = host_store_lock();
     let (start, _) = store_span();
     let mut snapshot = vec![0u8; STORE_BYTES];
     // SAFETY: `start` is the first byte of a live static of `STORE_BYTES` bytes.
@@ -244,7 +239,7 @@ fn vectors_hash_refuses_a_destination_that_overlaps_the_store() {
 
 #[test]
 fn sha256_and_merkle_refuse_pointers_that_overlap_static_stores() {
-    let _guard = store_lock();
+    let _guard = host_store_lock();
     let (m_start, _) = merkle_store_span();
     let mut out = [0u8; 32];
     // SAFETY: testing static-store overlap refusal.
@@ -267,7 +262,6 @@ fn sha256_and_merkle_refuse_pointers_that_overlap_static_stores() {
 
 #[test]
 fn the_same_calls_answer_normally_on_a_clear_heap_arena() {
-    let _guard = store_lock();
     let arena = Arena::new();
     let at = arena.start();
     assert!(!store_overlaps(at, 320), "the heap arena is clear of static stores");

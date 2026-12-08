@@ -461,8 +461,13 @@ pub extern "C" fn abi_version() -> i64 {
 /// Write the 32-byte digest of the normative `vectors.kv` fixture at `out`.
 ///
 /// Returns `0` on success, [`E_CALLER_CONTRACT`] for a null or out-of-memory pointer.
+///
+/// # Safety
+///
+/// `out` must be a valid aligned pointer in linear memory to a writable `[u8; 32]`
+/// outside the module's static scratch stores.
 #[unsafe(no_mangle)]
-pub extern "C" fn vectors_hash(out: i32) -> i32 {
+pub unsafe extern "C" fn vectors_hash(out: i32) -> i32 {
     // SAFETY: the pointer is validated by `vectors_hash_at`.
     unsafe { vectors_hash_at(out as usize as *mut [u8; 32]) }
 }
@@ -471,8 +476,13 @@ pub extern "C" fn vectors_hash(out: i32) -> i32 {
 ///
 /// Returns the regime tag `0 ..= 5` on success, or a negative error code.
 /// On any negative return `out` is untouched.
+///
+/// # Safety
+///
+/// `rec` must point to a valid readable [`StateRec`] and `out` to a writable [`RegimeOut`]
+/// in linear memory outside the module's static scratch stores.
 #[unsafe(no_mangle)]
-pub extern "C" fn step(rec: i32, out: i32) -> i32 {
+pub unsafe extern "C" fn step(rec: i32, out: i32) -> i32 {
     // SAFETY: both pointers are validated inside `step_at`.
     unsafe {
         step_at(
@@ -486,8 +496,13 @@ pub extern "C" fn step(rec: i32, out: i32) -> i32 {
 ///
 /// Returns the verdict tag `0 ..= 3`, or a negative error code.
 /// On any negative return `out` is untouched.
+///
+/// # Safety
+///
+/// `rec` must point to a valid readable [`StateRec`] and `out` to a writable [`VerdictOut`]
+/// in linear memory outside the module's static scratch stores.
 #[unsafe(no_mangle)]
-pub extern "C" fn accept(rec: i32, out: i32) -> i32 {
+pub unsafe extern "C" fn accept(rec: i32, out: i32) -> i32 {
     // SAFETY: both pointers are validated inside `accept_at`.
     unsafe {
         accept_at(
@@ -500,8 +515,13 @@ pub extern "C" fn accept(rec: i32, out: i32) -> i32 {
 /// Fold a finished trajectory and write its diagnosis.
 ///
 /// Returns `0` on success or a negative error code. On any negative return `out` is untouched.
+///
+/// # Safety
+///
+/// `triples` must point to `len` readable [`StepTriple`] records and `out` to a writable
+/// [`DiagnosisOut`] in linear memory outside the module's static scratch stores.
 #[unsafe(no_mangle)]
-pub extern "C" fn diagnose(triples: i32, len: i32, out: i32) -> i32 {
+pub unsafe extern "C" fn diagnose(triples: i32, len: i32, out: i32) -> i32 {
     // SAFETY: all three arguments are validated inside `diagnose_at`.
     unsafe {
         diagnose_at(
@@ -516,8 +536,13 @@ pub extern "C" fn diagnose(triples: i32, len: i32, out: i32) -> i32 {
 /// the 32-byte digest at `out_ptr`.
 ///
 /// Returns `0` on success or [`E_CALLER_CONTRACT`] on negative length / invalid pointers.
+///
+/// # Safety
+///
+/// When `in_len > 0`, `in_ptr` must point to `in_len` readable bytes and `out_ptr` must point
+/// to 32 writable bytes in linear memory outside the module's static scratch stores.
 #[unsafe(no_mangle)]
-pub extern "C" fn capiba_sha256(in_ptr: i32, in_len: i32, out_ptr: i32) -> i32 {
+pub unsafe extern "C" fn capiba_sha256(in_ptr: i32, in_len: i32, out_ptr: i32) -> i32 {
     // SAFETY: pointer and length validation happens inside `capiba_sha256_at`.
     unsafe {
         capiba_sha256_at(
@@ -533,8 +558,14 @@ pub extern "C" fn capiba_sha256(in_ptr: i32, in_len: i32, out_ptr: i32) -> i32 {
 /// against the 32-byte digest at `expected_root_ptr`.
 ///
 /// Returns `1` if valid, `0` if mismatch, or [`E_CALLER_CONTRACT`] (negative) on bounds error.
+///
+/// # Safety
+///
+/// `leaves_ptr` must point to `leaf_count` contiguous 32-byte digests and
+/// `expected_root_ptr` must point to 32 readable bytes in linear memory outside the module's
+/// static scratch stores.
 #[unsafe(no_mangle)]
-pub extern "C" fn capiba_verify_merkle_root(
+pub unsafe extern "C" fn capiba_verify_merkle_root(
     leaves_ptr: i32,
     leaf_count: i32,
     expected_root_ptr: i32,
@@ -717,10 +748,22 @@ fn verdict_from(rec: &StateRec) -> Result<Verdict, i32> {
     accept_core(&transcript).map_err(|error| error.code())
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+compile_error!("capiba-wasm static scratch stores require single-threaded wasm32 without atomics");
+
+/// Serializes access to the static scratch stores (`TRAJECTORY` and `MERKLE_ARENA`)
+/// on multi-threaded non-`wasm32` host targets.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn host_store_lock() -> std::sync::MutexGuard<'static, ()> {
+    static HOST_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HOST_STORE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 /// Static trajectory buffer (no allocator).
 struct TrajectoryBuffer(UnsafeCell<[StepReading; MAX_STEPS]>);
 
-// SAFETY: WASM execution is single-threaded; host tests serialize access with `store_lock`.
+// SAFETY: Single-threaded on `wasm32` (non-atomics enforced above); on non-`wasm32` host
+// targets all accesses to `TRAJECTORY` are serialized by `host_store_lock()`.
 unsafe impl Sync for TrajectoryBuffer {}
 
 const EMPTY_READING: StepReading = StepReading::new(
@@ -737,7 +780,8 @@ static TRAJECTORY: TrajectoryBuffer = TrajectoryBuffer(UnsafeCell::new([EMPTY_RE
 /// Static Merkle scratch buffer (no allocator).
 struct MerkleBuffer(UnsafeCell<[[u8; 32]; MAX_MERKLE_LEAVES + 1]>);
 
-// SAFETY: WASM execution is single-threaded; host tests serialize access with `store_lock`.
+// SAFETY: Single-threaded on `wasm32` (non-atomics enforced above); on non-`wasm32` host
+// targets all accesses to `MERKLE_ARENA` are serialized by `host_store_lock()`.
 unsafe impl Sync for MerkleBuffer {}
 
 static MERKLE_ARENA: MerkleBuffer =
@@ -770,6 +814,8 @@ mod null_alloc {
 ///
 /// `triples` must point to `len` readable [`StepTriple`] records and `out` to a
 /// writable [`DiagnosisOut`]; `len` must be non-negative.
+/// Execution is single-threaded on `wasm32` and serialized via [`host_store_lock`] on
+/// non-`wasm32` targets; callers must not re-enter or externally mutate `TRAJECTORY` concurrently.
 pub unsafe fn diagnose_at(triples: *const StepTriple, len: i32, out: *mut DiagnosisOut) -> i32 {
     if !admissible(out as usize, size_of::<DiagnosisOut>(), align_of::<DiagnosisOut>()) {
         return E_CALLER_CONTRACT;
@@ -791,7 +837,11 @@ pub unsafe fn diagnose_at(triples: *const StepTriple, len: i32, out: *mut Diagno
         return E_CALLER_CONTRACT;
     }
 
-    // SAFETY: `len <= MAX_STEPS` and this is the only borrow of `TRAJECTORY` during the call.
+    #[cfg(not(target_arch = "wasm32"))]
+    let _store_guard = host_store_lock();
+
+    // SAFETY: `len <= MAX_STEPS` and this is the only borrow of `TRAJECTORY` during the call
+    // (single-threaded on `wasm32`, serialized by `_store_guard` on host targets).
     let buffer: &mut [StepReading] = unsafe {
         let base = TRAJECTORY.0.get() as *mut StepReading;
         core::slice::from_raw_parts_mut(base, len)
@@ -907,6 +957,8 @@ pub unsafe fn capiba_sha256_at(
 ///
 /// `leaves_ptr` must point to `leaf_count` contiguous 32-byte digests and
 /// `expected_root_ptr` must point to 32 readable bytes inside this module's memory.
+/// Execution is single-threaded on `wasm32` and serialized via [`host_store_lock`] on
+/// non-`wasm32` targets; callers must not re-enter or externally mutate `MERKLE_ARENA` concurrently.
 pub unsafe fn capiba_verify_merkle_root_at(
     leaves_ptr: *const [u8; 32],
     leaf_count: i32,
@@ -928,11 +980,15 @@ pub unsafe fn capiba_verify_merkle_root_at(
         return E_CALLER_CONTRACT;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let _store_guard = host_store_lock();
+
     // SAFETY: `expected_root_ptr` was checked non-null and in range for 32 bytes.
     let expected = unsafe { core::ptr::read(expected_root_ptr) };
 
     // SAFETY: `count <= MAX_MERKLE_LEAVES` (and buffer has `MAX_MERKLE_LEAVES + 1` slots for
-    // odd-leaf duplication). Only one call accesses `MERKLE_ARENA` at a time.
+    // odd-leaf duplication). Only one call accesses `MERKLE_ARENA` at a time
+    // (single-threaded on `wasm32`, serialized by `_store_guard` on host targets).
     let arena: &mut [[u8; 32]] = unsafe {
         let base = MERKLE_ARENA.0.get() as *mut [u8; 32];
         core::slice::from_raw_parts_mut(base, MAX_MERKLE_LEAVES + 1)

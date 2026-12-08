@@ -76,11 +76,11 @@ use crate::notifications_repo::{
 use crate::official_index::{OfficialOutcomeIndexOut, evaluate_official_outcome_index};
 use crate::ports::{
     ApplyFederatedBatchOut, BoxFuture, CapitalStorePort, CivicOltpStore, FederationStorePort,
-    FrostBeforeCommitHook, IdentityVaultStore, LedgerStorePort, NotificationStorePort,
-    OltpBackendKind, OltpHealthOut, OutboxSignerContext, PreviewRoutingOut, PublicCdcBatch,
-    RegisterOfficialChannelInput, RegisterOfficialChannelOut, RehabGovernancePort,
-    ResolvedMunicipalityOut, SignalDispatchContextOut, SignalRoutingContextOut, SignalStorePort,
-    SurvivalClockInputs, TerritoryFiscalSummaryOut, TerritoryStorePort, VaultStorePort,
+    IdentityVaultStore, LedgerStorePort, NotificationStorePort, OltpBackendKind, OltpHealthOut,
+    OutboxSignerContext, PreviewRoutingOut, PublicCdcBatch, RegisterOfficialChannelInput,
+    RegisterOfficialChannelOut, RehabGovernancePort, ResolvedMunicipalityOut,
+    SignalDispatchContextOut, SignalRoutingContextOut, SignalStorePort, SurvivalClockInputs,
+    TerritoryFiscalSummaryOut, TerritoryStorePort, VaultStorePort,
 };
 use crate::pqc::{HybridKeypair, PqcKeyEpoch, consume_capability};
 use crate::reputation_repo::{
@@ -2097,7 +2097,6 @@ impl FederationStorePort for SqliteCivicStore {
         attempt: u64,
         external_anchor_ref: Option<&'a str>,
         kp: Arc<HybridKeypair>,
-        before_commit: Option<FrostBeforeCommitHook>,
     ) -> BoxFuture<'a, StoreResult<LedgerCheckpointOut>> {
         let cpid = checkpoint_id.to_owned();
         let scope = territory_scope.to_owned();
@@ -2133,9 +2132,6 @@ impl FederationStorePort for SqliteCivicStore {
                 )?;
             }
             let cp = create_signed_checkpoint(&tx, anchor.as_deref(), Some(kp.as_ref()), None)?;
-            if let Some(hook) = before_commit {
-                hook(&cp)?;
-            }
             tx.commit()?;
             Ok(cp)
         }))

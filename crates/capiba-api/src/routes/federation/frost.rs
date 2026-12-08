@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use capiba_core::sha256::{sha256, sha256_hex};
 use capiba_federation::{
-    CeremonyKey, FederatedCheckpointEnvelope, FederationError, FrostRound1Request,
+    CeremonyKey, CustodyHeads, FederatedCheckpointEnvelope, FederationError, FrostRound1Request,
     FrostRound1Response, FrostRound2Request, FrostRound2Response, GuardianEpochState,
     GuardianNodeInfo, SuperCheckpointEnvelope, aggregate_and_verify_super_checkpoint,
     build_frost_signing_package, ceremony_attempt_key, guardian_frost_round1,
@@ -22,10 +22,25 @@ use uuid::Uuid;
 
 use crate::dto::FrostCeremonyApiReq;
 use crate::error::{ApiError, ApiResult, federation_err_to_store};
-use crate::security::{authorize_operator_or_citizen_async, header_str};
-use crate::state::AppState;
+use crate::security::{OptionalPeerIp, authorize_operator_or_citizen_async, header_str};
+use crate::state::{AppState, FederationRuntime};
 
 use super::{decode_hex_32_store, require_mtls_for_p3, unix_now_secs};
+
+struct InFlightCeremonyGuard {
+    federation: Arc<std::sync::Mutex<FederationRuntime>>,
+    key: ([u8; 32], [u8; 32], u64),
+}
+
+impl Drop for InFlightCeremonyGuard {
+    fn drop(&mut self) {
+        let mut rt = self
+            .federation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        rt.in_flight_ceremonies.remove(&self.key);
+    }
+}
 
 /// `POST /api/federation/frost/ceremony`: authenticated by operator (or session in dev),
 /// executes `FROST t-of-n` + `SingleUseNonceStore` + `CustodyLedger` 2PC ceremony
@@ -95,54 +110,68 @@ pub async fn frost_ceremony_handler(
     let pair = (assembly_id, ucan_cid);
     let attempt_key = ceremony_attempt_key(&assembly_id, &ucan_cid);
 
-    let (threshold, total, attempt) = {
-        let rt = state
-            .federation
-            .lock()
-            .map_err(|_| StoreError::Crypto(String::from("Mutex da federação corrompido.")))?;
-        let threshold = req.threshold.unwrap_or(rt.frost_threshold);
-        let total = req.total_signers.unwrap_or(rt.frost_total_signers);
-        if threshold < 2 || total < threshold {
-            return Err(ApiError(StoreError::BadRequest(String::from(
-                "Cerimônia FROST exige 2 <= threshold <= total_signers.",
-            ))));
-        }
-        let durable_prev = rt
-            .custody_ledger
-            .get_ceremony_attempt(&attempt_key)
-            .map_err(|e| federation_err_to_store(FederationError::from(e)))?;
-        let mem_prev = rt.ceremony_attempts.get(&pair).copied().unwrap_or(0);
-        let prev_attempt = durable_prev.max(mem_prev);
-        let attempt = match req.attempt {
-            Some(a) => {
-                if a == 0 {
-                    return Err(ApiError(StoreError::BadRequest(String::from(
-                        "attempt deve ser >= 1.",
-                    ))));
-                }
-                if a <= prev_attempt {
-                    return Err(ApiError(StoreError::Conflict(format!(
-                        "Replay ou tentativa obsoleta bloqueada para ceremony_key (attempt={a} <= {prev_attempt})."
-                    ))));
-                }
-                a
+    let fed_stage1 = Arc::clone(&state.federation);
+    let req_threshold = req.threshold;
+    let req_total_signers = req.total_signers;
+    let req_attempt = req.attempt;
+    let (threshold, total, attempt) =
+        tokio::task::spawn_blocking(move || -> ApiResult<(u16, u16, u64)> {
+            let mut rt = fed_stage1
+                .lock()
+                .map_err(|_| ApiError(StoreError::Crypto(String::from("Mutex da federação corrompido."))))?;
+            let threshold = req_threshold.unwrap_or(rt.frost_threshold);
+            let total = req_total_signers.unwrap_or(rt.frost_total_signers);
+            if threshold < 2 || total < threshold {
+                return Err(ApiError(StoreError::BadRequest(String::from(
+                    "Cerimônia FROST exige 2 <= threshold <= total_signers.",
+                ))));
             }
-            None => prev_attempt.saturating_add(1),
-        };
-        (threshold, total, attempt)
-    };
+            let durable_prev = rt
+                .custody_ledger
+                .get_ceremony_attempt(&attempt_key)
+                .map_err(|e| federation_err_to_store(FederationError::from(e)))?;
+            let mem_prev = rt.ceremony_attempts.get(&pair).copied().unwrap_or(0);
+            let in_flight_prev = rt
+                .in_flight_ceremonies
+                .iter()
+                .filter(|(a, u, _)| *a == assembly_id && *u == ucan_cid)
+                .map(|(_, _, att)| *att)
+                .max()
+                .unwrap_or(0);
+            let prev_attempt = durable_prev.max(mem_prev).max(in_flight_prev);
+            let attempt = match req_attempt {
+                Some(a) => {
+                    if a == 0 {
+                        return Err(ApiError(StoreError::BadRequest(String::from(
+                            "attempt deve ser >= 1.",
+                        ))));
+                    }
+                    if a <= prev_attempt {
+                        return Err(ApiError(StoreError::Conflict(format!(
+                            "Replay ou tentativa obsoleta bloqueada para ceremony_key (attempt={a} <= {prev_attempt})."
+                        ))));
+                    }
+                    a
+                }
+                None => prev_attempt.saturating_add(1),
+            };
+            if !rt
+                .in_flight_ceremonies
+                .insert((assembly_id, ucan_cid, attempt))
+            {
+                return Err(ApiError(StoreError::Conflict(format!(
+                    "Cerimônia FROST já em andamento para ceremony_key (attempt={attempt})."
+                ))));
+            }
+            Ok((threshold, total, attempt))
+        })
+        .await
+        .map_err(|e| ApiError(StoreError::Crypto(format!("Erro interno de tarefa: {e}"))))??;
 
-    let ceremony_key = CeremonyKey {
-        assembly_id,
-        ucan_cid,
-        attempt,
+    let _in_flight_guard = InFlightCeremonyGuard {
+        federation: Arc::clone(&state.federation),
+        key: (assembly_id, ucan_cid, attempt),
     };
-    let envelope_slot: Arc<std::sync::Mutex<Option<FederatedCheckpointEnvelope>>> =
-        Arc::new(std::sync::Mutex::new(None));
-    let fed_for_hook = Arc::clone(&state.federation);
-    let env_for_hook = Arc::clone(&envelope_slot);
-    let scope_for_hook = scope.clone();
-    let cpid_for_hook = checkpoint_id.clone();
 
     let cp = state
         .oltp
@@ -156,54 +185,56 @@ pub async fn frost_ceremony_handler(
             attempt,
             anchor_ref.as_deref(),
             Arc::clone(&state.keypair),
-            Some(Box::new(move |draft_cp| {
-                let rt = fed_for_hook
-                    .lock()
-                    .map_err(|_| StoreError::Crypto(String::from("Mutex da federação corrompido.")))?;
-                let now_ts = unix_now_secs();
-                let envelope = FederatedCheckpointEnvelope::seal_and_sign_local(
-                    &cpid_for_hook,
-                    &scope_for_hook,
-                    &draft_cp.merkle_root,
-                    u64::try_from(draft_cp.seq_end.max(0)).unwrap_or(0),
-                    now_ts,
-                    now_ts,
-                    threshold,
-                    total,
-                    &rt.custody_ledger,
-                    ceremony_key,
-                    &rt.pqc_seed,
-                )
-                .map_err(federation_err_to_store)?;
-                verify_federated_checkpoint(&envelope).map_err(federation_err_to_store)?;
-                let mut slot = env_for_hook
-                    .lock()
-                    .map_err(|_| StoreError::Crypto(String::from("Mutex de envelope FROST corrompido.")))?;
-                *slot = Some(envelope);
-                Ok(())
-            })),
         )
         .await?;
 
-    let envelope = envelope_slot
-        .lock()
-        .map_err(|_| StoreError::Crypto(String::from("Mutex de envelope FROST corrompido.")))?
-        .take()
-        .ok_or_else(|| StoreError::Crypto(String::from("Envelope FROST ausente após commit.")))?;
+    let fed_stage3 = Arc::clone(&state.federation);
+    let cp_id_s3 = checkpoint_id.clone();
+    let scope_s3 = scope.clone();
+    let merkle_root_s3 = cp.merkle_root.clone();
+    let seq_end_s3 = cp.seq_end;
+    let (envelope, heads, tip_hash) = tokio::task::spawn_blocking(
+        move || -> ApiResult<(FederatedCheckpointEnvelope, CustodyHeads, String)> {
+            let mut rt = fed_stage3
+                .lock()
+                .map_err(|_| ApiError(StoreError::Crypto(String::from("Mutex da federação corrompido."))))?;
+            let ceremony_key = CeremonyKey {
+                assembly_id,
+                ucan_cid,
+                attempt,
+            };
+            let now_ts = unix_now_secs();
+            let envelope = FederatedCheckpointEnvelope::seal_and_sign_local(
+                &cp_id_s3,
+                &scope_s3,
+                &merkle_root_s3,
+                u64::try_from(seq_end_s3.max(0)).unwrap_or(0),
+                now_ts,
+                now_ts,
+                threshold,
+                total,
+                &rt.custody_ledger,
+                ceremony_key,
+                &rt.pqc_seed,
+            )
+            .map_err(federation_err_to_store)?;
+            verify_federated_checkpoint(&envelope).map_err(federation_err_to_store)?;
+            let _ = rt
+                .custody_ledger
+                .advance_ceremony_attempt(&attempt_key, attempt)
+                .map_err(|e| federation_err_to_store(FederationError::from(e)))?;
+            rt.ceremony_attempts.insert(pair, attempt);
+            rt.metrics
+                .redb_checkpoints_total
+                .fetch_add(1, Ordering::Relaxed);
+            let (heads, tip_hash) = rt.custody_tip().map_err(federation_err_to_store)?;
+            Ok((envelope, heads, tip_hash))
+        },
+    )
+    .await
+    .map_err(|e| ApiError(StoreError::Crypto(format!("Erro interno de tarefa: {e}"))))??;
 
-    let (heads, tip_hash) = {
-        let mut rt = state
-            .federation
-            .lock()
-            .map_err(|_| StoreError::Crypto(String::from("Mutex da federação corrompido.")))?;
-        let _ = rt
-            .custody_ledger
-            .advance_ceremony_attempt(&attempt_key, attempt)
-            .map_err(|e| federation_err_to_store(FederationError::from(e)))?;
-        rt.ceremony_attempts.insert(pair, attempt);
-        rt.metrics.redb_checkpoints_total.fetch_add(1, Ordering::Relaxed);
-        rt.custody_tip().map_err(federation_err_to_store)?
-    };
+    drop(_in_flight_guard);
 
     let ver = state.oltp.verify_full_chain().await?;
 
@@ -247,10 +278,11 @@ pub struct FrostDkgInitApiReq {
 /// a received `GuardianEpochState`.
 pub async fn frost_dkg_init_handler(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<FrostDkgInitApiReq>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let peer = require_mtls_for_p3(&state, &headers)?;
+    let peer = require_mtls_for_p3(&state, peer_ip, &headers)?;
     let federation = Arc::clone(&state.federation);
 
     let out = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
@@ -325,10 +357,11 @@ pub async fn frost_dkg_init_handler(
 /// generates FROST Round-1 commitments using `GuardianEpochState` sealed in `GUARDIAN_EPOCH_KEYS`.
 pub async fn frost_round1_handler(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<FrostRound1Request>,
 ) -> ApiResult<Json<FrostRound1Response>> {
-    let _peer = require_mtls_for_p3(&state, &headers)?;
+    let _peer = require_mtls_for_p3(&state, peer_ip, &headers)?;
     let federation = Arc::clone(&state.federation);
 
     let resp = tokio::task::spawn_blocking(move || -> Result<FrostRound1Response, ApiError> {
@@ -350,10 +383,11 @@ pub async fn frost_round1_handler(
 /// the FROST Ed25519 share and individual FIPS 204 `ML-DSA-65` co-signature.
 pub async fn frost_round2_handler(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<FrostRound2Request>,
 ) -> ApiResult<Json<FrostRound2Response>> {
-    let _peer = require_mtls_for_p3(&state, &headers)?;
+    let _peer = require_mtls_for_p3(&state, peer_ip, &headers)?;
     let federation = Arc::clone(&state.federation);
 
     let resp = tokio::task::spawn_blocking(move || -> Result<FrostRound2Response, ApiError> {
@@ -402,10 +436,11 @@ pub struct SuperCheckpointApiReq {
 /// - Otherwise: seals draft onto `CONTROL_TAPE` (`prepare_draft`) and returns `draft` + `canonical_message_hex`.
 pub async fn frost_super_checkpoint_handler(
     State(state): State<AppState>,
+    OptionalPeerIp(peer_ip): OptionalPeerIp,
     headers: HeaderMap,
     Json(req): Json<SuperCheckpointApiReq>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let peer = require_mtls_for_p3(&state, &headers)?;
+    let peer = require_mtls_for_p3(&state, peer_ip, &headers)?;
     let federation = Arc::clone(&state.federation);
 
     let (status, out) = tokio::task::spawn_blocking(move || -> Result<(StatusCode, Value), ApiError> {

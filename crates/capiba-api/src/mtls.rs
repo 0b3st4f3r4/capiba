@@ -8,6 +8,7 @@
 //!   Caddy reverse proxy (`X-Capiba-Mtls-Fingerprint` and `X-Capiba-Mtls-Subject`) only when
 //!   `trust_proxy == true`, enforcing fail-closed (`401`/`403`) when `mtls_required == true`.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
 use serde::{Deserialize, Serialize};
 
-use crate::security::header_str;
+use crate::security::{SecurityConfig, header_str};
 
 pub const HEADER_MTLS_FINGERPRINT: &str = "x-capiba-mtls-fingerprint";
 pub const HEADER_MTLS_SUBJECT: &str = "x-capiba-mtls-subject";
@@ -159,20 +160,36 @@ pub fn build_federation_http_client(cfg: &MtlsConfig) -> StoreResult<reqwest::Cl
 /// Verifies inbound mTLS identity propagated by Caddy (`X-Capiba-Mtls-Fingerprint` + `X-Capiba-Mtls-Subject`).
 ///
 /// When `cfg.mtls_required == true`:
-/// - Requires `trust_proxy == true` (otherwise `401`, preventing direct spoofing without trusted proxy);
+/// - Requires `security.trust_proxy == true` (otherwise `401`, preventing direct spoofing without trusted proxy);
+/// - When `peer_ip` is `Some(ip)`, requires `security.is_trusted_proxy(ip)` (otherwise `401`);
 /// - Requires valid `X-Capiba-Mtls-Fingerprint` (64-char SHA-256 hex) and non-empty `X-Capiba-Mtls-Subject`;
 /// - Requires fingerprint to be in `cfg.allowed_fingerprints` (otherwise `403`, fail-closed if list empty).
 pub fn verify_inbound_mtls(
     cfg: &MtlsConfig,
-    trust_proxy: bool,
+    security: &SecurityConfig,
+    peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
 ) -> StoreResult<Option<MtlsPeerIdentity>> {
-    if !trust_proxy {
+    if !security.trust_proxy {
         if cfg.mtls_required {
             return Err(StoreError::Auth {
                 status: 401,
                 message: String::from(
                     "mTLS obrigatório exige CAPIBA_TRUST_PROXY=true para confiar nos cabeçalhos do proxy reverso.",
+                ),
+            });
+        }
+        return Ok(None);
+    }
+
+    if let Some(ip) = peer_ip
+        && !security.is_trusted_proxy(ip)
+    {
+        if cfg.mtls_required {
+            return Err(StoreError::Auth {
+                status: 401,
+                message: String::from(
+                    "Cabeçalhos mTLS rejeitados: conexão não originada de proxy confiável (CAPIBA_TRUSTED_PROXIES).",
                 ),
             });
         }
@@ -300,15 +317,43 @@ mod tests {
         );
 
         // Without trust_proxy, headers are NOT trusted -> 401
-        let err = verify_inbound_mtls(&cfg, false, &hdrs).unwrap_err();
+        let sec_no_proxy = SecurityConfig {
+            trust_proxy: false,
+            ..SecurityConfig::default()
+        };
+        let err = verify_inbound_mtls(&cfg, &sec_no_proxy, None, &hdrs).unwrap_err();
         assert!(matches!(err, StoreError::Auth { status: 401, .. }));
 
         // With trust_proxy and matching allowlist -> Ok(Some(..))
-        let id = verify_inbound_mtls(&cfg, true, &hdrs)
+        let sec_proxy = SecurityConfig {
+            trust_proxy: true,
+            ..SecurityConfig::default()
+        };
+        let id = verify_inbound_mtls(&cfg, &sec_proxy, None, &hdrs)
             .expect("valid mtls")
             .expect("identity");
         assert_eq!(id.fingerprint_sha256, allowed_fp);
         assert_eq!(id.subject, "CN=capiba-regional-ne1");
+
+        // Untrusted peer IP with trust_proxy=true and mtls_required=true -> 401
+        let untrusted_ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let err = verify_inbound_mtls(&cfg, &sec_proxy, Some(untrusted_ip), &hdrs).unwrap_err();
+        assert!(matches!(err, StoreError::Auth { status: 401, .. }));
+
+        // Untrusted peer IP with trust_proxy=true and mtls_required=false -> Ok(None)
+        let mut cfg_opt = cfg.clone();
+        cfg_opt.mtls_required = false;
+        assert!(
+            verify_inbound_mtls(&cfg_opt, &sec_proxy, Some(untrusted_ip), &hdrs)
+                .expect("untrusted non-required")
+                .is_none()
+        );
+
+        // Trusted loopback and IPv4-mapped IPv6 loopback -> Ok(Some(..))
+        let trusted_v4: IpAddr = "127.0.0.1".parse().unwrap();
+        let trusted_v6_mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert!(verify_inbound_mtls(&cfg, &sec_proxy, Some(trusted_v4), &hdrs).is_ok());
+        assert!(verify_inbound_mtls(&cfg, &sec_proxy, Some(trusted_v6_mapped), &hdrs).is_ok());
 
         // Untrusted fingerprint -> 403
         let mut bad_hdrs = HeaderMap::new();
@@ -317,11 +362,11 @@ mod tests {
             HeaderValue::from_str(&"22".repeat(32)).unwrap(),
         );
         bad_hdrs.insert(HEADER_MTLS_SUBJECT, HeaderValue::from_static("CN=rogue"));
-        let err = verify_inbound_mtls(&cfg, true, &bad_hdrs).unwrap_err();
+        let err = verify_inbound_mtls(&cfg, &sec_proxy, None, &bad_hdrs).unwrap_err();
         assert!(matches!(err, StoreError::Auth { status: 403, .. }));
 
         // Missing header when required -> 401
-        let err = verify_inbound_mtls(&cfg, true, &HeaderMap::new()).unwrap_err();
+        let err = verify_inbound_mtls(&cfg, &sec_proxy, None, &HeaderMap::new()).unwrap_err();
         assert!(matches!(err, StoreError::Auth { status: 401, .. }));
     }
 }

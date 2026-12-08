@@ -10,6 +10,7 @@ mod frost;
 #[cfg(test)]
 mod tests;
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -80,6 +81,7 @@ pub(super) fn decode_hex_32_store(raw: &str, field: &str) -> Result<[u8; 32], St
 
 pub(super) fn require_mtls_for_p3(
     state: &AppState,
+    peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
 ) -> Result<Option<MtlsPeerIdentity>, ApiError> {
     if !state.mtls.mtls_required && (state.security.trust_proxy || state.security.hsts_enabled) {
@@ -90,7 +92,7 @@ pub(super) fn require_mtls_for_p3(
             ),
         }));
     }
-    verify_inbound_mtls(&state.mtls, state.security.trust_proxy, headers).map_err(ApiError)
+    verify_inbound_mtls(&state.mtls, &state.security, peer_ip, headers).map_err(ApiError)
 }
 
 pub(super) fn emergency_lease_counts(

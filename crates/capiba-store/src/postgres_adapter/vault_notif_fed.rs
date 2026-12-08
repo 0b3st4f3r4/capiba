@@ -38,8 +38,8 @@ use crate::notifications_repo::{
     VALID_CATEGORIES, VALID_POLARITIES,
 };
 use crate::ports::{
-    ApplyFederatedBatchOut, BoxFuture, FederationStorePort, FrostBeforeCommitHook,
-    NotificationStorePort, OutboxSignerContext, VaultStorePort,
+    ApplyFederatedBatchOut, BoxFuture, FederationStorePort, NotificationStorePort,
+    OutboxSignerContext, VaultStorePort,
 };
 use crate::pqc::{
     HybridKeypair, HybridSignatureEnvelope, verify_ed25519_strict_hex, verify_with_key_epochs,
@@ -2612,7 +2612,6 @@ impl FederationStorePort for PostgresCivicStore {
         attempt: u64,
         external_anchor_ref: Option<&'a str>,
         kp: Arc<HybridKeypair>,
-        before_commit: Option<FrostBeforeCommitHook>,
     ) -> BoxFuture<'a, StoreResult<LedgerCheckpointOut>> {
         Box::pin(async move {
             self.ensure_writable()?;
@@ -2655,9 +2654,6 @@ impl FederationStorePort for PostgresCivicStore {
             }
             let cp = pg_create_signed_checkpoint(&tx, external_anchor_ref, Some(kp.as_ref()), None)
                 .await?;
-            if let Some(hook) = before_commit {
-                hook(&cp)?;
-            }
             tx.commit()
                 .await
                 .map_err(|e| pg_err("frost_cp_commit", e))?;

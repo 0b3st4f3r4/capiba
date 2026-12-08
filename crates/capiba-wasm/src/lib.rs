@@ -40,6 +40,9 @@ pub use abi::{
     MAX_STEPS,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use abi::host_store_lock;
+
 // ---------------------------------------------------------------------------
 // The split, checked at run time against the directory rather than against a
 // pattern someone pasted into a report.
