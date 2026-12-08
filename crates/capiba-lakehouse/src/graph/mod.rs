@@ -9,6 +9,8 @@
 mod builder;
 mod risk;
 
+pub use risk::evaluate_causal_capital_divergence_alert;
+
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +38,7 @@ pub enum GraphEntityKind {
     Mandate,
     Territory,
     Sanction,
+    AuthorityUnit,
 }
 
 impl GraphEntityKind {
@@ -48,8 +51,98 @@ impl GraphEntityKind {
             "mandate" => Ok(Self::Mandate),
             "territory" => Ok(Self::Territory),
             "sanction" => Ok(Self::Sanction),
+            "authority_unit" | "authority" | "foment_entity" => Ok(Self::AuthorityUnit),
             other => Err(LakehouseError::BadRequest(format!(
                 "Tipo de entidade de grafo inválido: '{other}'"
+            ))),
+        }
+    }
+}
+
+/// Mandatory epistemic typing on CSR corporate/fiscal graph edges (`§4.1`).
+///
+/// Enforces by construction that only [`FiscalEdgeKind::DeterministicKey`] carries causal
+/// `weight_cents` or triggers `capital_divergence_alert`. [`FiscalEdgeKind::FungiblePool`]
+/// and [`FiscalEdgeKind::OpaqueGap`] never create causal CSR edges, and
+/// [`FiscalEdgeKind::StructuralAffiliation`] isolates `cnpj_root_8` / QSA / homonymy leads
+/// (`internal_homonymy_lead`) without summing monetary flows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum FiscalEdgeKind {
+    DeterministicKey,
+    StructuralAffiliation,
+    FungiblePool,
+    OpaqueGap,
+}
+
+impl FiscalEdgeKind {
+    pub fn parse(raw: &str) -> LakehouseResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "deterministickey" | "deterministic_key" => Ok(Self::DeterministicKey),
+            "structuralaffiliation" | "structural_affiliation" => Ok(Self::StructuralAffiliation),
+            "fungiblepool" | "fungible_pool" => Ok(Self::FungiblePool),
+            "opaquegap" | "opaque_gap" => Ok(Self::OpaqueGap),
+            other => Err(LakehouseError::BadRequest(format!(
+                "Tipo epistêmico de aresta fiscal inválido: '{other}'"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeterministicKey => "DeterministicKey",
+            Self::StructuralAffiliation => "StructuralAffiliation",
+            Self::FungiblePool => "FungiblePool",
+            Self::OpaqueGap => "OpaqueGap",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_causal(self) -> bool {
+        matches!(self, Self::DeterministicKey)
+    }
+
+    #[must_use]
+    pub const fn creates_csr_edge(self) -> bool {
+        matches!(self, Self::DeterministicKey | Self::StructuralAffiliation)
+    }
+
+    #[must_use]
+    pub const fn can_trigger_capital_divergence_alert(self) -> bool {
+        matches!(self, Self::DeterministicKey)
+    }
+
+    #[must_use]
+    pub const fn causal_weight_cents(self, raw_weight_cents: i64) -> i64 {
+        match self {
+            Self::DeterministicKey => {
+                if raw_weight_cents > 0 {
+                    raw_weight_cents
+                } else {
+                    0
+                }
+            }
+            Self::StructuralAffiliation | Self::FungiblePool | Self::OpaqueGap => 0,
+        }
+    }
+
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::DeterministicKey => 0,
+            Self::StructuralAffiliation => 1,
+            Self::FungiblePool => 2,
+            Self::OpaqueGap => 3,
+        }
+    }
+
+    fn from_u8(v: u8) -> LakehouseResult<Self> {
+        match v {
+            0 => Ok(Self::DeterministicKey),
+            1 => Ok(Self::StructuralAffiliation),
+            2 => Ok(Self::FungiblePool),
+            3 => Ok(Self::OpaqueGap),
+            _ => Err(LakehouseError::BadRequest(format!(
+                "Snapshot CSR corrompido: FiscalEdgeKind inválido ({v})"
             ))),
         }
     }
@@ -66,6 +159,34 @@ pub enum GraphEdgeKind {
     MandateInTerritory,
     NominalMatchHomonymyCheck,
     SanctionedBy,
+    MandateToAuthorityUnit,
+    AuthorityContracted,
+    ContractTargetTerritory,
+    SharedCnpjRoot8,
+    FungiblePoolTransfer,
+    OpaqueFiscalGap,
+}
+
+impl GraphEdgeKind {
+    #[must_use]
+    pub const fn default_fiscal_kind(self) -> FiscalEdgeKind {
+        match self {
+            Self::ContractedBy
+            | Self::ContractInTerritory
+            | Self::FundedByAmendment
+            | Self::AmendmentToTerritory
+            | Self::MandateInTerritory
+            | Self::SanctionedBy
+            | Self::MandateToAuthorityUnit
+            | Self::AuthorityContracted
+            | Self::ContractTargetTerritory => FiscalEdgeKind::DeterministicKey,
+            Self::PartnerOf | Self::NominalMatchHomonymyCheck | Self::SharedCnpjRoot8 => {
+                FiscalEdgeKind::StructuralAffiliation
+            }
+            Self::FungiblePoolTransfer => FiscalEdgeKind::FungiblePool,
+            Self::OpaqueFiscalGap => FiscalEdgeKind::OpaqueGap,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -83,6 +204,56 @@ pub struct GraphEdgeInput {
     pub to_id: String,
     pub edge_kind: GraphEdgeKind,
     pub weight_cents: i64,
+}
+
+/// Epistemically-typed CSR edge input enforcing [`FiscalEdgeKind`] by construction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiscalGraphEdgeInput {
+    pub from_kind: GraphEntityKind,
+    pub from_id: String,
+    pub to_kind: GraphEntityKind,
+    pub to_id: String,
+    pub edge_kind: GraphEdgeKind,
+    pub fiscal_edge_kind: FiscalEdgeKind,
+    pub weight_cents: i64,
+}
+
+impl FiscalGraphEdgeInput {
+    #[must_use]
+    pub fn new(
+        from_kind: GraphEntityKind,
+        from_id: impl Into<String>,
+        to_kind: GraphEntityKind,
+        to_id: impl Into<String>,
+        edge_kind: GraphEdgeKind,
+        fiscal_edge_kind: FiscalEdgeKind,
+        raw_weight_cents: i64,
+    ) -> Self {
+        Self {
+            from_kind,
+            from_id: from_id.into(),
+            to_kind,
+            to_id: to_id.into(),
+            edge_kind,
+            fiscal_edge_kind,
+            weight_cents: fiscal_edge_kind.causal_weight_cents(raw_weight_cents),
+        }
+    }
+}
+
+impl From<GraphEdgeInput> for FiscalGraphEdgeInput {
+    fn from(e: GraphEdgeInput) -> Self {
+        let fk = e.edge_kind.default_fiscal_kind();
+        Self {
+            from_kind: e.from_kind,
+            from_id: e.from_id,
+            to_kind: e.to_kind,
+            to_id: e.to_id,
+            edge_kind: e.edge_kind,
+            fiscal_edge_kind: fk,
+            weight_cents: fk.causal_weight_cents(e.weight_cents),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +284,79 @@ pub struct GraphRiskReport {
     pub graph_sha256_hex: String,
     #[serde(default)]
     pub shared_cnpj_root_branches: Vec<String>,
+    #[serde(default)]
+    pub internal_homonymy_leads: Vec<String>,
+    #[serde(default)]
+    pub structural_affiliation_leads: Vec<String>,
+    #[serde(default)]
+    pub development_intermediary_chains: Vec<String>,
+    #[serde(default)]
+    pub causal_deterministic_edges_traversed: usize,
+    #[serde(default)]
+    pub structural_affiliation_edges_traversed: usize,
+    #[serde(default)]
+    pub fungible_pool_edges_ignored: usize,
+    #[serde(default)]
+    pub opaque_gap_edges_ignored: usize,
+    #[serde(default)]
+    pub capital_divergence_alert_eligible: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionalContractorOverlap {
+    pub contractor_id: String,
+    pub contractor_label: String,
+    pub cnpj_root_8: Option<String>,
+    pub territory_ids: Vec<String>,
+    pub contract_ids: Vec<String>,
+    pub deterministic_flow_cents: i64,
+    pub has_active_sanction: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionalPartnerOverlap {
+    pub partner_id: String,
+    pub partner_label: String,
+    pub territory_ids: Vec<String>,
+    pub contractor_ids: Vec<String>,
+    pub fiscal_edge_kind: FiscalEdgeKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionalCnpjRoot8Overlap {
+    pub cnpj_root_8: String,
+    pub territory_ids: Vec<String>,
+    pub contractor_ids: Vec<String>,
+    pub contractor_labels: Vec<String>,
+    pub any_sanctioned_branch: bool,
+    pub fiscal_edge_kind: FiscalEdgeKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionalIntermediaryOverlap {
+    pub entity_kind: GraphEntityKind,
+    pub entity_id: String,
+    pub entity_label: String,
+    pub territory_ids: Vec<String>,
+    pub deterministic_flow_cents: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionalOverlapReport {
+    pub mesh_id: String,
+    pub requested_territory_ids: Vec<String>,
+    pub indexed_territory_ids: Vec<String>,
+    pub total_regional_deterministic_flow_cents: i64,
+    pub overlapping_deterministic_flow_cents: i64,
+    pub overlap_share_ppm: Option<i64>,
+    pub overlapping_contractors: Vec<RegionalContractorOverlap>,
+    pub overlapping_partners: Vec<RegionalPartnerOverlap>,
+    pub overlapping_cnpj_root8_groups: Vec<RegionalCnpjRoot8Overlap>,
+    pub overlapping_intermediaries: Vec<RegionalIntermediaryOverlap>,
+    pub internal_homonymy_leads: Vec<String>,
+    pub consortium_territories_included: Vec<String>,
+    pub graph_sha256_hex: String,
+    pub overlap_sha256_hex: String,
 }
 
 pub trait CivicGraphPort: Send + Sync {
@@ -122,6 +366,11 @@ pub trait CivicGraphPort: Send + Sync {
         nodes: &[GraphNode],
         edges: &[GraphEdgeInput],
     ) -> LakehouseResult<GraphBuildStats>;
+    fn rebuild_from_epistemic_edges(
+        &self,
+        nodes: &[GraphNode],
+        edges: &[FiscalGraphEdgeInput],
+    ) -> LakehouseResult<GraphBuildStats>;
     fn rebuild_from_sql(&self, db: &CivicSqlDb) -> LakehouseResult<GraphBuildStats>;
     fn rebuild_from_sqlite(&self, conn: &Connection) -> LakehouseResult<GraphBuildStats>;
     fn analyze_entity_neighborhood(
@@ -130,6 +379,11 @@ pub trait CivicGraphPort: Send + Sync {
         entity_id: &str,
         max_hops: u8,
     ) -> LakehouseResult<GraphRiskReport>;
+    fn analyze_regional_overlap(
+        &self,
+        mesh_id: &str,
+        territory_ids: &[String],
+    ) -> LakehouseResult<RegionalOverlapReport>;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -137,10 +391,14 @@ pub(super) struct CsrInner {
     pub(super) nodes: Vec<GraphNode>,
     pub(super) node_index: BTreeMap<(GraphEntityKind, String), u32>,
     pub(super) root8_to_contractors: BTreeMap<String, Vec<u32>>,
+    pub(super) territory_levels: BTreeMap<String, String>,
     pub(super) offsets: Vec<u32>,
     pub(super) neighbors: Vec<u32>,
     pub(super) edge_kinds: Vec<GraphEdgeKind>,
+    pub(super) fiscal_edge_kinds: Vec<FiscalEdgeKind>,
     pub(super) edge_weights_cents: Vec<i64>,
+    pub(super) fungible_pool_edges_ignored: usize,
+    pub(super) opaque_gap_edges_ignored: usize,
     pub(super) graph_sha256_hex: String,
 }
 
@@ -149,7 +407,8 @@ pub struct CsrCivicGraph {
     pub(super) inner: Arc<RwLock<CsrInner>>,
 }
 
-const CSR_SNAPSHOT_MAGIC: &[u8; 10] = b"CAPIBACSR\x01";
+const CSR_SNAPSHOT_MAGIC_V1: &[u8; 10] = b"CAPIBACSR\x01";
+const CSR_SNAPSHOT_MAGIC_V2: &[u8; 10] = b"CAPIBACSR\x02";
 
 impl GraphEntityKind {
     const fn to_u8(self) -> u8 {
@@ -161,6 +420,7 @@ impl GraphEntityKind {
             Self::Mandate => 4,
             Self::Territory => 5,
             Self::Sanction => 6,
+            Self::AuthorityUnit => 7,
         }
     }
 
@@ -173,6 +433,7 @@ impl GraphEntityKind {
             4 => Ok(Self::Mandate),
             5 => Ok(Self::Territory),
             6 => Ok(Self::Sanction),
+            7 => Ok(Self::AuthorityUnit),
             _ => Err(LakehouseError::BadRequest(format!(
                 "Snapshot CSR corrompido: GraphEntityKind inválido ({v})"
             ))),
@@ -191,6 +452,12 @@ impl GraphEdgeKind {
             Self::MandateInTerritory => 5,
             Self::NominalMatchHomonymyCheck => 6,
             Self::SanctionedBy => 7,
+            Self::MandateToAuthorityUnit => 8,
+            Self::AuthorityContracted => 9,
+            Self::ContractTargetTerritory => 10,
+            Self::SharedCnpjRoot8 => 11,
+            Self::FungiblePoolTransfer => 12,
+            Self::OpaqueFiscalGap => 13,
         }
     }
 
@@ -204,6 +471,12 @@ impl GraphEdgeKind {
             5 => Ok(Self::MandateInTerritory),
             6 => Ok(Self::NominalMatchHomonymyCheck),
             7 => Ok(Self::SanctionedBy),
+            8 => Ok(Self::MandateToAuthorityUnit),
+            9 => Ok(Self::AuthorityContracted),
+            10 => Ok(Self::ContractTargetTerritory),
+            11 => Ok(Self::SharedCnpjRoot8),
+            12 => Ok(Self::FungiblePoolTransfer),
+            13 => Ok(Self::OpaqueFiscalGap),
             _ => Err(LakehouseError::BadRequest(format!(
                 "Snapshot CSR corrompido: GraphEdgeKind inválido ({v})"
             ))),
@@ -285,9 +558,9 @@ impl CsrCivicGraph {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut buf = Vec::with_capacity(
-            64 + g.nodes.len() * 32 + g.neighbors.len() * 13 + g.root8_to_contractors.len() * 16,
+            96 + g.nodes.len() * 32 + g.neighbors.len() * 14 + g.root8_to_contractors.len() * 16,
         );
-        buf.extend_from_slice(CSR_SNAPSHOT_MAGIC);
+        buf.extend_from_slice(CSR_SNAPSHOT_MAGIC_V2);
         push_len_str(&mut buf, &g.graph_sha256_hex)?;
 
         let node_cnt = u32::try_from(g.nodes.len())
@@ -332,6 +605,26 @@ impl CsrCivicGraph {
             }
         }
 
+        // V2 epistemic & regional extensions
+        for &fk in &g.fiscal_edge_kinds {
+            buf.push(fk.to_u8());
+        }
+        let t_lvl_cnt = u32::try_from(g.territory_levels.len())
+            .map_err(|_| LakehouseError::BadRequest(String::from("Territory levels excede u32")))?;
+        push_u32_le(&mut buf, t_lvl_cnt);
+        for (tid, lvl) in &g.territory_levels {
+            push_len_str(&mut buf, tid)?;
+            push_len_str(&mut buf, lvl)?;
+        }
+        push_u32_le(
+            &mut buf,
+            u32::try_from(g.fungible_pool_edges_ignored).unwrap_or(u32::MAX),
+        );
+        push_u32_le(
+            &mut buf,
+            u32::try_from(g.opaque_gap_edges_ignored).unwrap_or(u32::MAX),
+        );
+
         let digest = sha256(&buf);
         buf.extend_from_slice(&digest);
 
@@ -353,7 +646,9 @@ impl CsrCivicGraph {
 
     pub fn load_binary_snapshot(&self, path: &Path) -> LakehouseResult<GraphBuildStats> {
         let raw = std::fs::read(path)?;
-        if raw.len() < CSR_SNAPSHOT_MAGIC.len() + 32 || !raw.starts_with(CSR_SNAPSHOT_MAGIC) {
+        let is_v2 = raw.starts_with(CSR_SNAPSHOT_MAGIC_V2);
+        let is_v1 = raw.starts_with(CSR_SNAPSHOT_MAGIC_V1);
+        if raw.len() < CSR_SNAPSHOT_MAGIC_V1.len() + 32 || (!is_v1 && !is_v2) {
             return Err(LakehouseError::BadRequest(String::from(
                 "Cabeçalho ou tamanho de snapshot CSR inválido.",
             )));
@@ -368,7 +663,7 @@ impl CsrCivicGraph {
             )));
         }
 
-        let mut pos = CSR_SNAPSHOT_MAGIC.len();
+        let mut pos = CSR_SNAPSHOT_MAGIC_V1.len();
         let graph_sha256_hex = read_len_string(payload, &mut pos)?;
 
         let node_cnt = usize::try_from(read_u32_le(payload, &mut pos)?)
@@ -451,6 +746,28 @@ impl CsrCivicGraph {
             root8_to_contractors.insert(root8, list);
         }
 
+        let (fiscal_edge_kinds, territory_levels, fungible_pool_edges_ignored, opaque_gap_edges_ignored) =
+            if is_v2 {
+                let mut fks = Vec::with_capacity(edge_cnt.min(65_536));
+                for _ in 0..edge_cnt {
+                    fks.push(FiscalEdgeKind::from_u8(read_u8(payload, &mut pos)?)?);
+                }
+                let tl_cnt = usize::try_from(read_u32_le(payload, &mut pos)?)
+                    .map_err(|_| LakehouseError::BadRequest(String::from("tl_cnt overflow")))?;
+                let mut t_levels = BTreeMap::new();
+                for _ in 0..tl_cnt {
+                    let tid = read_len_string(payload, &mut pos)?;
+                    let lvl = read_len_string(payload, &mut pos)?;
+                    t_levels.insert(tid, lvl);
+                }
+                let fung_cnt = usize::try_from(read_u32_le(payload, &mut pos)?).unwrap_or(0);
+                let opaq_cnt = usize::try_from(read_u32_le(payload, &mut pos)?).unwrap_or(0);
+                (fks, t_levels, fung_cnt, opaq_cnt)
+            } else {
+                let fks = edge_kinds.iter().map(|ek| ek.default_fiscal_kind()).collect();
+                (fks, BTreeMap::new(), 0, 0)
+            };
+
         if pos != payload.len() {
             return Err(LakehouseError::BadRequest(String::from(
                 "Bytes excedentes no snapshot binário CSR.",
@@ -470,13 +787,25 @@ impl CsrCivicGraph {
             nodes,
             node_index,
             root8_to_contractors,
+            territory_levels,
             offsets,
             neighbors,
             edge_kinds,
+            fiscal_edge_kinds,
             edge_weights_cents,
+            fungible_pool_edges_ignored,
+            opaque_gap_edges_ignored,
             graph_sha256_hex,
         };
         Ok(stats)
+    }
+
+    pub fn analyze_regional_overlap(
+        &self,
+        mesh_id: &str,
+        territory_ids: &[String],
+    ) -> LakehouseResult<RegionalOverlapReport> {
+        self.analyze_regional_overlap_sync(mesh_id, territory_ids)
     }
 }
 
@@ -501,6 +830,14 @@ impl CivicGraphPort for CsrCivicGraph {
         self.rebuild_from_edges_sync(raw_nodes, raw_edges)
     }
 
+    fn rebuild_from_epistemic_edges(
+        &self,
+        raw_nodes: &[GraphNode],
+        raw_edges: &[FiscalGraphEdgeInput],
+    ) -> LakehouseResult<GraphBuildStats> {
+        self.rebuild_from_epistemic_edges_sync(raw_nodes, raw_edges, &BTreeMap::new(), &BTreeMap::new())
+    }
+
     fn rebuild_from_sql(&self, db: &CivicSqlDb) -> LakehouseResult<GraphBuildStats> {
         self.rebuild_with_query(|sql| db.query_rows(sql, &[]).map_err(LakehouseError::from))
     }
@@ -518,6 +855,14 @@ impl CivicGraphPort for CsrCivicGraph {
         max_hops: u8,
     ) -> LakehouseResult<GraphRiskReport> {
         self.analyze_entity_neighborhood_sync(kind, entity_id, max_hops)
+    }
+
+    fn analyze_regional_overlap(
+        &self,
+        mesh_id: &str,
+        territory_ids: &[String],
+    ) -> LakehouseResult<RegionalOverlapReport> {
+        self.analyze_regional_overlap_sync(mesh_id, territory_ids)
     }
 }
 

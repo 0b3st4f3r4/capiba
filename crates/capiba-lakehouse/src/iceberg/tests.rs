@@ -1150,3 +1150,195 @@ async fn gold_lpa2v_uses_only_latest_year_window() {
     assert_eq!(gold[0].lpa_contradiction_ppm, -100_000);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn consortium_contracts_and_rollups_isolate_to_consortium_scope_and_interstate_br_uf() {
+    let dir = std::env::temp_dir().join(format!(
+        "capiba_iceberg_consortium_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cat = FileIcebergCatalog::new(dir.clone());
+
+    // Leaf municipality in PE
+    cat.append_silver_rows(
+        SilverTable::OfficialIndicators,
+        "PE",
+        2025,
+        &[SilverRow::OfficialIndicator {
+            territory_id: String::from("br-pe-petrolina"),
+            uf: String::from("PE"),
+            valid_year: 2025,
+            recorded_at: String::from("2025-12-31T00:00:00Z"),
+            s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(800_000)),
+            s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(780_000)),
+            s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(810_000)),
+            theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(750_000)),
+            reserve_i64: 100,
+            reserve_known: true,
+            is_provisional: false,
+            reference_period: None,
+            population_n: Some(380_000),
+            n_obs: 5,
+            absorbed: false,
+            theta_basin_source: None,
+            source_payload_sha256: String::from("h-petrolina"),
+        }],
+        "prov-cons-1",
+    )
+    .await
+    .unwrap();
+
+    // Leaf municipality in BA
+    cat.append_silver_rows(
+        SilverTable::OfficialIndicators,
+        "BA",
+        2025,
+        &[SilverRow::OfficialIndicator {
+            territory_id: String::from("br-ba-juazeiro"),
+            uf: String::from("BA"),
+            valid_year: 2025,
+            recorded_at: String::from("2025-12-31T00:00:00Z"),
+            s_epi_ppm: CoddMetricCell::from_codd(CoddValue::Known(760_000)),
+            s_vital_ppm: CoddMetricCell::from_codd(CoddValue::Known(700_000)),
+            s_gov_ppm: CoddMetricCell::from_codd(CoddValue::Known(740_000)),
+            theta_basin_ppm: CoddMetricCell::from_codd(CoddValue::Known(700_000)),
+            reserve_i64: 100,
+            reserve_known: true,
+            is_provisional: false,
+            reference_period: None,
+            population_n: Some(230_000),
+            n_obs: 5,
+            absorbed: false,
+            theta_basin_source: None,
+            source_payload_sha256: String::from("h-juazeiro"),
+        }],
+        "prov-cons-2",
+    )
+    .await
+    .unwrap();
+
+    // Interstate consortium with contracts spanning PE and BA (must isolate to territory_scope='consortium' & uf='BR')
+    cat.append_silver_rows(
+        SilverTable::ContractsPncp,
+        "PE",
+        2025,
+        &[
+            SilverRow::ContractPncp {
+                contract_id: String::from("ct-cons-1"),
+                territory_id: String::from("ter_cons_sao_francisco"),
+                uf: String::from("PE"),
+                signed_year: 2025,
+                recorded_at: String::from("2025-12-31T00:00:00Z"),
+                contractor_cnpj: String::from("12345678000199"),
+                authority_unit_id: String::from("consortium-sf"),
+                loa_domain_code: String::from("saude"),
+                initial_cents: 1_000_000,
+                amendments_cents: 0,
+                paid_cents: 800_000,
+                source_payload_sha256: String::from("h-cons-1"),
+            },
+            // Consortium contract tagged to leaf territory_id must not pollute leaf municipality snapshot
+            SilverRow::ContractPncp {
+                contract_id: String::from("ct-cons-leaf-leak"),
+                territory_id: String::from("br-pe-petrolina"),
+                uf: String::from("PE"),
+                signed_year: 2025,
+                recorded_at: String::from("2025-12-31T00:00:00Z"),
+                contractor_cnpj: String::from("12345678000199"),
+                authority_unit_id: String::from("consortium-sf"),
+                loa_domain_code: String::from("saude"),
+                initial_cents: 5_000_000,
+                amendments_cents: 0,
+                paid_cents: 100_000,
+                source_payload_sha256: String::from("h-cons-leak"),
+            },
+        ],
+        "prov-cons-3",
+    )
+    .await
+    .unwrap();
+
+    cat.append_silver_rows(
+        SilverTable::ContractsPncp,
+        "BA",
+        2025,
+        &[SilverRow::ContractPncp {
+            contract_id: String::from("ct-cons-2"),
+            territory_id: String::from("ter_cons_sao_francisco"),
+            uf: String::from("BA"),
+            signed_year: 2025,
+            recorded_at: String::from("2025-12-31T00:00:00Z"),
+            contractor_cnpj: String::from("98765432000111"),
+            authority_unit_id: String::from("consortium-sf"),
+            loa_domain_code: String::from("saude"),
+            initial_cents: 2_000_000,
+            amendments_cents: 0,
+            paid_cents: 1_000_000,
+            source_payload_sha256: String::from("h-cons-2"),
+        }],
+        "prov-cons-4",
+    )
+    .await
+    .unwrap();
+
+    // Filtering by UF=PE must NOT include the interstate consortium (`uf=BR`)
+    let pe_snaps = cat.compute_gold_snapshots(None, Some("PE")).await.unwrap();
+    assert_eq!(pe_snaps.len(), 1);
+    assert_eq!(pe_snaps[0].territory_id, "br-pe-petrolina");
+    assert_eq!(pe_snaps[0].territory_scope, TERRITORY_SCOPE_MUNICIPALITY);
+    assert_eq!(pe_snaps[0].bitemporal_kairos_ppm, None);
+
+    // Unfiltered snapshots isolate consortium in territory_scope='consortium' and uf='BR'
+    let all_snaps = cat.compute_gold_snapshots(None, None).await.unwrap();
+    let cons_snap = all_snaps
+        .iter()
+        .find(|s| s.territory_id == "ter_cons_sao_francisco")
+        .expect("consortium snapshot");
+    assert_eq!(cons_snap.territory_scope, TERRITORY_SCOPE_CONSORTIUM);
+    assert_eq!(cons_snap.uf, "BR");
+
+    let rollups = cat
+        .compute_gold_regional_rollups_from_silver(
+            "munic_consortia",
+            &[
+                (
+                    String::from("ter_cons_sao_francisco"),
+                    String::from("intermunicipal_consortium"),
+                    vec![
+                        String::from("br-pe-petrolina"),
+                        String::from("br-ba-juazeiro"),
+                    ],
+                ),
+                (
+                    String::from("ter_reg_ride_sf"),
+                    String::from("metropolitan_region"),
+                    vec![
+                        String::from("br-pe-petrolina"),
+                        String::from("br-ba-juazeiro"),
+                    ],
+                ),
+            ],
+            None,
+        )
+        .unwrap();
+    assert_eq!(rollups.len(), 2);
+    let cons_rollup = rollups
+        .iter()
+        .find(|r| r.territory_id == "ter_cons_sao_francisco")
+        .unwrap();
+    assert_eq!(cons_rollup.territory_scope, TERRITORY_SCOPE_CONSORTIUM);
+    assert_eq!(cons_rollup.uf, "BR");
+    assert_eq!(cons_rollup.consortium_contract_total_cents, 3_000_000);
+    assert_eq!(cons_rollup.consortium_contract_paid_cents, 1_800_000);
+    assert_eq!(cons_rollup.consortium_contracts_count, 2);
+
+    let reg_rollup = rollups
+        .iter()
+        .find(|r| r.territory_id == "ter_reg_ride_sf")
+        .unwrap();
+    assert_eq!(reg_rollup.territory_scope, TERRITORY_SCOPE_REGION);
+    assert_eq!(reg_rollup.consortium_contracts_count, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

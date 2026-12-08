@@ -1,4 +1,5 @@
-//! Gold layer territory snapshot materialization (`compute_gold_snapshots_sync*` and `save_gold_snapshots_json`).
+//! Gold layer territory snapshot and regional rollup materialization
+//! (`compute_gold_snapshots_sync*`, `gold_regional_rollups` partitioned Parquet, and legacy JSON compat).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,13 +12,19 @@ use capiba_stoch::disclosure::{BindingAxisTag, CoddStatusTag, Level1Cue, RegimeT
 use capiba_stoch::math::CoddValue;
 use capiba_stoch::math::governance::Bitemporal;
 use capiba_stoch::math::paraconsistent::AnnotatedEvidence;
+use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::sql_db::CivicSqlDb;
 
 use crate::error::LakehouseResult;
 
 use super::{
-    CoddMetricCell, FileIcebergCatalog, GoldTerritorySnapshot, SilverRow, SilverTable,
-    bitemporal_phase_name, cell_opt, effective_loa_paid_cents, ratio_ppm_i64, score_opt,
+    CoddMetricCell, FileIcebergCatalog, GoldRegionalRollup, GoldTerritorySnapshot, SilverRow,
+    SilverTable, TERRITORY_SCOPE_CONSORTIUM, TERRITORY_SCOPE_MUNICIPALITY, TERRITORY_SCOPE_REGION,
+    bitemporal_phase_name, cell_opt, clean_uf, effective_loa_paid_cents,
+    is_consortium_scope_marker, normalize_consortium_uf, ratio_ppm_i64, score_opt,
 };
+#[cfg(feature = "iceberg-arrow")]
+use super::{GoldRegionalRollupManifestReceipt, sanitize_partition_segment};
 
 impl FileIcebergCatalog {
     pub fn compute_gold_snapshots_sync(
@@ -54,9 +61,9 @@ impl FileIcebergCatalog {
         let uf_norm = uf_filter
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_uppercase());
+            .map(clean_uf);
 
-        let mut territories: BTreeSet<String> = BTreeSet::new();
+        let mut territory_ufs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for r in ind_rows
             .iter()
             .chain(loa_rows.iter())
@@ -64,13 +71,28 @@ impl FileIcebergCatalog {
             .chain(ev_rows.iter())
         {
             if let Some(tid) = r.territory_id() {
-                if let Some(ref target_uf) = uf_norm
-                    && !r.uf().is_some_and(|u| u.eq_ignore_ascii_case(target_uf))
-                {
-                    continue;
+                let entry = territory_ufs.entry(tid.to_owned()).or_default();
+                if let Some(uf) = r.uf() {
+                    let cu = clean_uf(uf);
+                    if !cu.is_empty() {
+                        entry.insert(cu);
+                    }
                 }
-                territories.insert(tid.to_owned());
             }
+        }
+
+        let mut territories: BTreeSet<String> = BTreeSet::new();
+        for (tid, ufs) in &territory_ufs {
+            let is_cons = is_consortium_scope_marker(tid, None, None);
+            let member_ufs: Vec<String> = ufs.iter().cloned().collect();
+            let raw_uf = member_ufs.first().map(String::as_str).unwrap_or("BR");
+            let eff_uf = normalize_consortium_uf(raw_uf, is_cons, &member_ufs);
+            if let Some(ref target_uf) = uf_norm
+                && !eff_uf.eq_ignore_ascii_case(target_uf)
+            {
+                continue;
+            }
+            territories.insert(tid.clone());
         }
 
         let mut snapshots_out = Vec::new();
@@ -86,6 +108,437 @@ impl FileIcebergCatalog {
         }
 
         Ok(snapshots_out)
+    }
+
+    /// Computes [`GoldRegionalRollup`] rows from SQL (`territory_rollup_snapshots`, `territories`,
+    /// `territory_closure`, and `public_contracts` × `authority_units`), strictly isolating public
+    /// consortium metrics/contracts under `territory_scope = 'consortium'` (interstate in `uf = 'BR'`).
+    pub fn compute_gold_regional_rollups_from_sql(
+        &self,
+        db: &CivicSqlDb,
+        mesh_filter: Option<&str>,
+        valid_year_filter: Option<i32>,
+    ) -> LakehouseResult<Vec<GoldRegionalRollup>> {
+        let terr_rows = db.query_rows(
+            "SELECT id, parent_id, level, name, COALESCE(metadata_json, '{}') FROM territories",
+            &[],
+        )?;
+        let mut terr_level: BTreeMap<String, String> = BTreeMap::new();
+        let mut terr_meta: BTreeMap<String, (Option<String>, String)> = BTreeMap::new();
+        for r in &terr_rows {
+            let tid = r.get_string(0)?;
+            let pid = r.get_opt_string(1)?;
+            let lvl = r.get_string(2)?;
+            let meta = r.get_string(4)?;
+            terr_level.insert(tid.clone(), lvl);
+            terr_meta.insert(tid, (pid, meta));
+        }
+
+        let closure_rows = db.query_rows(
+            "SELECT mesh_id, ancestor_id, descendant_id FROM territory_closure",
+            &[],
+        )?;
+        let mut member_ufs_by_region: BTreeMap<(String, String), BTreeSet<String>> =
+            BTreeMap::new();
+        let mut meshes_by_territory: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for r in &closure_rows {
+            let mid = r.get_string(0)?;
+            let anc = r.get_string(1)?;
+            let desc = r.get_string(2)?;
+            meshes_by_territory
+                .entry(anc.clone())
+                .or_default()
+                .insert(mid.clone());
+            if let Some(uf) = resolve_territory_uf(&desc, &terr_meta) {
+                member_ufs_by_region
+                    .entry((mid, anc))
+                    .or_default()
+                    .insert(uf);
+            }
+        }
+
+        let contract_rows = db.query_rows(
+            "SELECT pc.territory_id, pc.authority_unit_id, au.unit_kind, pc.start_date,
+                    pc.initial_value_cents + pc.amendments_value_cents AS total_cents,
+                    pc.paid_value_cents
+             FROM public_contracts pc
+             JOIN authority_units au ON au.id = pc.authority_unit_id",
+            &[],
+        )?;
+        #[derive(Default)]
+        struct ConsortiumContractAgg {
+            total_cents: i64,
+            paid_cents: i64,
+            count: i64,
+            member_ufs: BTreeSet<String>,
+        }
+        let mut consortium_contracts: BTreeMap<(String, i32), ConsortiumContractAgg> =
+            BTreeMap::new();
+        for r in &contract_rows {
+            let tid = r.get_string(0)?;
+            let auth_id = r.get_string(1)?;
+            let auth_kind = r.get_string(2)?;
+            let start_date = r.get_string(3)?;
+            let total_c = r.get_i64(4)?.max(0);
+            let paid_c = r.get_i64(5)?.max(0);
+            let t_lvl = terr_level.get(&tid).map(String::as_str);
+            let is_cons = is_consortium_scope_marker(&tid, t_lvl, Some(&auth_id))
+                || auth_kind.eq_ignore_ascii_case("public_consortium");
+            if !is_cons {
+                continue;
+            }
+            let yr = start_date
+                .trim()
+                .get(..4)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(2025);
+            let cons_tid = if is_consortium_scope_marker(&tid, t_lvl, None) {
+                tid.clone()
+            } else {
+                format!("consortium:{auth_id}")
+            };
+            let entry = consortium_contracts.entry((cons_tid, yr)).or_default();
+            entry.total_cents = entry.total_cents.saturating_add(total_c);
+            entry.paid_cents = entry.paid_cents.saturating_add(paid_c);
+            entry.count = entry.count.saturating_add(1);
+            if let Some(uf) = resolve_territory_uf(&tid, &terr_meta) {
+                entry.member_ufs.insert(uf);
+            }
+        }
+
+        let rollup_rows = db.query_rows(
+            "SELECT mesh_id, territory_id, territory_level, valid_year, metric_code,
+                    n_total, n_known, n_applicable_unknown, n_inapplicable, n_not_askable,
+                    eligible_universe, coverage_ppm, num_sum_text, den_sum_text,
+                    ratio_ppm, ratio_codd_tag, p10_ppm, p50_ppm, p90_ppm, min_ppm, max_ppm,
+                    worst_child_id, best_child_id, intra_regional_leontief_floor_ppm, gini_intra_ppm,
+                    kish_deff_ppm, n_eff, fde_u8, lpa2v_mu, lpa2v_lambda, flags_bitmask,
+                    level1_packed_byte, algedonic_global, algedonic_interior, algedonic_rgi_cluster,
+                    is_provisional, local_membership_manifest_sha256, synced_frost_manifest_sha256,
+                    sync_age_secs, hysteresis_streak_epochs, data_epoch_sha256, computed_at
+             FROM territory_rollup_snapshots
+             ORDER BY mesh_id ASC, valid_year ASC, territory_id ASC, metric_code ASC",
+            &[],
+        )?;
+
+        let mesh_norm = mesh_filter.map(str::trim).filter(|s| !s.is_empty());
+        let mut out: Vec<GoldRegionalRollup> = Vec::with_capacity(rollup_rows.len());
+        let mut seen_consortium_keys: BTreeSet<(String, i32)> = BTreeSet::new();
+
+        for r in &rollup_rows {
+            let mesh_id = r.get_string(0)?;
+            if let Some(mf) = mesh_norm
+                && mesh_id != mf
+            {
+                continue;
+            }
+            let valid_year = r.get_i32(3)?;
+            if let Some(yf) = valid_year_filter
+                && valid_year != yf
+            {
+                continue;
+            }
+            let territory_id = r.get_string(1)?;
+            let territory_level = r.get_string(2)?;
+            let is_cons = is_consortium_scope_marker(&territory_id, Some(&territory_level), None);
+            let territory_scope = if is_cons {
+                String::from(TERRITORY_SCOPE_CONSORTIUM)
+            } else if territory_level == "municipality" {
+                String::from(TERRITORY_SCOPE_MUNICIPALITY)
+            } else {
+                String::from(TERRITORY_SCOPE_REGION)
+            };
+
+            let mut member_ufs: Vec<String> = member_ufs_by_region
+                .get(&(mesh_id.clone(), territory_id.clone()))
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            if let Some(agg) = consortium_contracts.get(&(territory_id.clone(), valid_year)) {
+                for u in &agg.member_ufs {
+                    if !member_ufs.contains(u) {
+                        member_ufs.push(u.clone());
+                    }
+                }
+            }
+            let direct_uf = resolve_territory_uf(&territory_id, &terr_meta)
+                .unwrap_or_else(|| String::from("BR"));
+            let uf = if is_cons {
+                normalize_consortium_uf(&direct_uf, true, &member_ufs)
+            } else if member_ufs.len() == 1 {
+                member_ufs[0].clone()
+            } else if member_ufs.len() > 1
+                || matches!(territory_level.as_str(), "macroregion" | "country")
+            {
+                String::from("BR")
+            } else {
+                direct_uf
+            };
+
+            let (cons_tot, cons_paid, cons_cnt) = if is_cons {
+                seen_consortium_keys.insert((territory_id.clone(), valid_year));
+                consortium_contracts
+                    .get(&(territory_id.clone(), valid_year))
+                    .map(|agg| (agg.total_cents, agg.paid_cents, agg.count))
+                    .unwrap_or((0, 0, 0))
+            } else {
+                (0, 0, 0)
+            };
+
+            out.push(GoldRegionalRollup {
+                mesh_id,
+                territory_id,
+                territory_level,
+                territory_scope,
+                uf,
+                valid_year,
+                metric_code: r.get_string(4)?,
+                n_total: r.get_i64(5)?,
+                n_known: r.get_i64(6)?,
+                n_applicable_unknown: r.get_i64(7)?,
+                n_inapplicable: r.get_i64(8)?,
+                n_not_askable: r.get_i64(9)?,
+                eligible_universe: r.get_i64(10)?,
+                coverage_ppm: r.get_i64(11)?,
+                num_sum_text: r.get_string(12)?,
+                den_sum_text: r.get_string(13)?,
+                ratio_ppm: r.get_opt_i64(14)?,
+                ratio_codd_tag: u8::try_from(r.get_i64(15)?.clamp(0, 3)).unwrap_or(1),
+                p10_ppm: r.get_opt_i64(16)?,
+                p50_ppm: r.get_opt_i64(17)?,
+                p90_ppm: r.get_opt_i64(18)?,
+                min_ppm: r.get_opt_i64(19)?,
+                max_ppm: r.get_opt_i64(20)?,
+                worst_child_id: r.get_opt_string(21)?,
+                best_child_id: r.get_opt_string(22)?,
+                intra_regional_leontief_floor_ppm: r.get_opt_i64(23)?,
+                gini_intra_ppm: r.get_opt_i64(24)?,
+                kish_deff_ppm: r.get_i64(25)?,
+                n_eff: r.get_i64(26)?,
+                fde_u8: u8::try_from(r.get_i64(27)?.clamp(0, 3)).unwrap_or(0),
+                lpa2v_mu: r.get_i64(28)?,
+                lpa2v_lambda: r.get_i64(29)?,
+                flags_bitmask: r.get_i64(30)?,
+                level1_packed_byte: u8::try_from(r.get_i64(31)?.clamp(0, 255)).unwrap_or(0),
+                algedonic_global: r.get_i64(32)? != 0,
+                algedonic_interior: r.get_i64(33)? != 0,
+                algedonic_rgi_cluster: r.get_i64(34)? != 0,
+                is_provisional: r.get_i64(35)? != 0,
+                consortium_contract_total_cents: cons_tot,
+                consortium_contract_paid_cents: cons_paid,
+                consortium_contracts_count: cons_cnt,
+                local_membership_manifest_sha256: r.get_string(36)?,
+                synced_frost_manifest_sha256: r.get_opt_string(37)?,
+                sync_age_secs: r.get_opt_i64(38)?,
+                hysteresis_streak_epochs: r.get_i64(39)?,
+                data_epoch_sha256: r.get_string(40)?,
+                computed_at: r.get_string(41)?,
+            });
+        }
+
+        let now_iso = utc_now_iso();
+        for ((cons_tid, yr), agg) in consortium_contracts {
+            let (tot_c, paid_c, cnt_c, ctr_ufs) =
+                (agg.total_cents, agg.paid_cents, agg.count, agg.member_ufs);
+            if seen_consortium_keys.contains(&(cons_tid.clone(), yr)) {
+                continue;
+            }
+            if let Some(yf) = valid_year_filter
+                && yr != yf
+            {
+                continue;
+            }
+            let mesh_id = meshes_by_territory
+                .get(&cons_tid)
+                .and_then(|s| s.iter().next().cloned())
+                .unwrap_or_else(|| String::from("munic_consortia"));
+            if let Some(mf) = mesh_norm
+                && mesh_id != mf
+            {
+                continue;
+            }
+            let mut member_ufs: Vec<String> = member_ufs_by_region
+                .get(&(mesh_id.clone(), cons_tid.clone()))
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            for u in ctr_ufs {
+                if !member_ufs.contains(&u) {
+                    member_ufs.push(u);
+                }
+            }
+            let direct_uf =
+                resolve_territory_uf(&cons_tid, &terr_meta).unwrap_or_else(|| String::from("BR"));
+            let uf = normalize_consortium_uf(&direct_uf, true, &member_ufs);
+            let ratio = ratio_ppm_i64(paid_c, tot_c);
+            let epoch_sha = sha256_hex(
+                format!("{mesh_id}|{cons_tid}|{yr}|{tot_c}|{paid_c}|{cnt_c}").as_bytes(),
+            );
+            out.push(GoldRegionalRollup {
+                mesh_id,
+                territory_id: cons_tid,
+                territory_level: String::from("intermunicipal_consortium"),
+                territory_scope: String::from(TERRITORY_SCOPE_CONSORTIUM),
+                uf,
+                valid_year: yr,
+                metric_code: String::from("consortium_contracts_execution"),
+                n_total: cnt_c,
+                n_known: if ratio.is_some() { cnt_c } else { 0 },
+                n_applicable_unknown: if ratio.is_none() { cnt_c } else { 0 },
+                n_inapplicable: 0,
+                n_not_askable: 0,
+                eligible_universe: cnt_c,
+                coverage_ppm: if ratio.is_some() { SCALE } else { 0 },
+                num_sum_text: paid_c.to_string(),
+                den_sum_text: tot_c.to_string(),
+                ratio_ppm: ratio,
+                ratio_codd_tag: if ratio.is_some() { 0 } else { 1 },
+                p10_ppm: ratio,
+                p50_ppm: ratio,
+                p90_ppm: ratio,
+                min_ppm: ratio,
+                max_ppm: ratio,
+                worst_child_id: None,
+                best_child_id: None,
+                intra_regional_leontief_floor_ppm: ratio,
+                gini_intra_ppm: None,
+                kish_deff_ppm: SCALE,
+                n_eff: cnt_c,
+                fde_u8: 1,
+                lpa2v_mu: ratio.unwrap_or(0),
+                lpa2v_lambda: 0,
+                flags_bitmask: 0,
+                level1_packed_byte: 0,
+                algedonic_global: false,
+                algedonic_interior: false,
+                algedonic_rgi_cluster: false,
+                is_provisional: false,
+                consortium_contract_total_cents: tot_c,
+                consortium_contract_paid_cents: paid_c,
+                consortium_contracts_count: cnt_c,
+                local_membership_manifest_sha256: epoch_sha.clone(),
+                synced_frost_manifest_sha256: None,
+                sync_age_secs: None,
+                hysteresis_streak_epochs: 0,
+                data_epoch_sha256: epoch_sha,
+                computed_at: now_iso.clone(),
+            });
+        }
+
+        Ok(out)
+    }
+
+    /// Computes [`GoldRegionalRollup`] rows directly from Silver rows and regional/consortium
+    /// memberships in pure integer arithmetic (`i128` accumulators, zero floats), isolating
+    /// public consortia in `territory_scope = 'consortium'` (interstate in `uf = 'BR'`).
+    pub fn compute_gold_regional_rollups_from_silver(
+        &self,
+        mesh_id: &str,
+        regions: &[(String, String, Vec<String>)],
+        as_of_snapshot_id: Option<i64>,
+    ) -> LakehouseResult<Vec<GoldRegionalRollup>> {
+        let gold_snaps = self.compute_gold_snapshots_sync(as_of_snapshot_id, None)?;
+        let (_, ctr_rows) = self.read_table_rows(SilverTable::ContractsPncp, as_of_snapshot_id)?;
+        Ok(build_gold_regional_rollups_from_snapshots(
+            mesh_id,
+            regions,
+            &gold_snaps,
+            &ctr_rows,
+        ))
+    }
+
+    /// Materializes `gold_regional_rollups` into partitioned Parquet (`mesh={mesh_id}/valid_year={year}/part.parquet`)
+    /// with zero dependency on any monolithic `latest.json` and commits an Iceberg v2 manifest snapshot.
+    #[cfg(feature = "iceberg-arrow")]
+    pub fn materialize_gold_regional_rollups_parquet(
+        &self,
+        rollups: &[GoldRegionalRollup],
+        provenance_sha256: &str,
+    ) -> LakehouseResult<GoldRegionalRollupManifestReceipt> {
+        let partitions = crate::iceberg_parquet::write_partitioned_gold_regional_rollups_parquet(
+            &self.root_dir,
+            rollups,
+        )?;
+        self.record_gold_regional_rollup_manifest_sync(&partitions, provenance_sha256)
+    }
+
+    /// Reads materialized `gold_regional_rollups` partitions (`mesh={mesh_id}/valid_year={year}/part.parquet`),
+    /// verifying SHA-256 integrity against the Iceberg metadata manifest when present.
+    #[cfg(feature = "iceberg-arrow")]
+    pub fn load_gold_regional_rollups_parquet(
+        &self,
+        mesh_filter: Option<&str>,
+        valid_year_filter: Option<i32>,
+    ) -> LakehouseResult<Vec<GoldRegionalRollup>> {
+        let meta = self.load_table_metadata_by_name(super::GOLD_REGIONAL_ROLLUPS_TABLE)?;
+        if let Some(snap) = meta.snapshots.last() {
+            let table_dir = self.table_dir_by_name(super::GOLD_REGIONAL_ROLLUPS_TABLE);
+            let mesh_norm = mesh_filter.map(sanitize_partition_segment).transpose()?;
+            let mut out = Vec::new();
+            for df in &snap.data_files {
+                let df_mesh = df.uf.strip_prefix("mesh=").unwrap_or(df.uf.as_str());
+                if let Some(ref mf) = mesh_norm
+                    && df_mesh != mf
+                {
+                    continue;
+                }
+                if let Some(yf) = valid_year_filter
+                    && df.valid_year != yf
+                {
+                    continue;
+                }
+                let abs_path = table_dir.join(&df.relative_path);
+                let raw_bytes = std::fs::read(&abs_path)?;
+                let actual_sha = sha256_hex(&raw_bytes);
+                if actual_sha != df.sha256_hex {
+                    return Err(crate::error::LakehouseError::IntegrityMismatch(format!(
+                        "Partição gold_regional_rollups adulterada ({}): esperado={}, obtido={actual_sha}",
+                        df.relative_path, df.sha256_hex
+                    )));
+                }
+                out.extend(crate::iceberg_parquet::read_gold_regional_rollups_parquet(&abs_path)?);
+            }
+            return Ok(out);
+        }
+        crate::iceberg_parquet::read_partitioned_gold_regional_rollups_parquet(
+            &self.root_dir,
+            mesh_filter,
+            valid_year_filter,
+        )
+    }
+
+    /// Materializes `GoldTerritorySnapshot` rows into partitioned Parquet
+    /// (`gold_territory_stoch_snapshots/uf={uf}/valid_year={year}/part.parquet`),
+    /// isolating interstate consortium snapshots under `uf=BR`.
+    #[cfg(feature = "iceberg-arrow")]
+    pub fn save_gold_snapshots_partitioned_parquet(
+        &self,
+        snapshots: &[GoldTerritorySnapshot],
+    ) -> LakehouseResult<Vec<std::path::PathBuf>> {
+        let mut grouped: BTreeMap<(String, i32), Vec<GoldTerritorySnapshot>> = BTreeMap::new();
+        for s in snapshots {
+            let is_cons = s.territory_scope == TERRITORY_SCOPE_CONSORTIUM
+                || is_consortium_scope_marker(&s.territory_id, None, None);
+            let uf_part = if is_cons {
+                normalize_consortium_uf(&s.uf, true, std::slice::from_ref(&s.uf))
+            } else {
+                sanitize_partition_segment(&clean_uf(&s.uf))
+                    .unwrap_or_else(|_| String::from("BR"))
+            };
+            grouped
+                .entry((uf_part, s.valid_year))
+                .or_default()
+                .push(s.clone());
+        }
+        let base_dir = self.table_dir_by_name(super::GOLD_TERRITORY_SNAPSHOTS_TABLE);
+        let mut paths = Vec::with_capacity(grouped.len());
+        for ((uf_part, yr), rows) in grouped {
+            let part_path = base_dir
+                .join(format!("uf={uf_part}"))
+                .join(format!("valid_year={yr}"))
+                .join("part.parquet");
+            let _ = crate::iceberg_parquet::write_gold_snapshots_parquet(&rows, &part_path)?;
+            paths.push(part_path);
+        }
+        Ok(paths)
     }
 
     /// Atomically persists Gold snapshots during ETL (`lakehouse_sync`), keeping
@@ -118,7 +571,9 @@ fn build_territory_gold_snapshot(
 ) -> GoldTerritorySnapshot {
     let mut ind_by_year: BTreeMap<i32, &SilverRow> = BTreeMap::new();
     let mut uf_code = String::from("BR");
+    let mut observed_ufs: BTreeSet<String> = BTreeSet::new();
     let mut input_hashes: Vec<String> = Vec::new();
+    let is_consortium_tid = is_consortium_scope_marker(&tid, None, None);
 
     for r in ind_rows {
         if let SilverRow::OfficialIndicator {
@@ -130,7 +585,11 @@ fn build_territory_gold_snapshot(
         } = r
             && territory_id == &tid
         {
-            uf_code = uf.clone();
+            let cu = clean_uf(uf);
+            if !cu.is_empty() {
+                observed_ufs.insert(cu.clone());
+                uf_code = cu;
+            }
             ind_by_year.insert(*valid_year, r);
             input_hashes.push(source_payload_sha256.clone());
         }
@@ -151,8 +610,12 @@ fn build_territory_gold_snapshot(
         } = r
             && territory_id == &tid
         {
-            if uf_code == "BR" {
-                uf_code = uf.clone();
+            let cu = clean_uf(uf);
+            if !cu.is_empty() {
+                observed_ufs.insert(cu.clone());
+                if uf_code == "BR" {
+                    uf_code = cu;
+                }
             }
             input_hashes.push(source_payload_sha256.clone());
             if *codd_tag != 0 {
@@ -171,6 +634,7 @@ fn build_territory_gold_snapshot(
             territory_id,
             uf,
             signed_year,
+            authority_unit_id,
             initial_cents,
             amendments_cents,
             paid_cents,
@@ -179,8 +643,17 @@ fn build_territory_gold_snapshot(
         } = r
             && territory_id == &tid
         {
-            if uf_code == "BR" {
-                uf_code = uf.clone();
+            if !is_consortium_tid
+                && is_consortium_scope_marker(territory_id, None, Some(authority_unit_id))
+            {
+                continue;
+            }
+            let cu = clean_uf(uf);
+            if !cu.is_empty() {
+                observed_ufs.insert(cu.clone());
+                if uf_code == "BR" {
+                    uf_code = cu;
+                }
             }
             let e = ctr_by_year.entry(*signed_year).or_insert((0, 0));
             e.0 = e.0.saturating_add(initial_cents.saturating_add(*amendments_cents));
@@ -206,8 +679,12 @@ fn build_territory_gold_snapshot(
         } = r
             && territory_id == &tid
         {
-            if uf_code == "BR" {
-                uf_code = uf.clone();
+            let cu = clean_uf(uf);
+            if !cu.is_empty() {
+                observed_ufs.insert(cu.clone());
+                if uf_code == "BR" {
+                    uf_code = cu;
+                }
             }
             let lpa_entry = ev_lpa_by_year.entry(*valid_year).or_insert((0, 0));
             lpa_entry.0 = lpa_entry.0.max((*favorable_ppm).clamp(0, SCALE));
@@ -514,9 +991,18 @@ fn build_territory_gold_snapshot(
         .as_bytes(),
     );
 
+    let observed_uf_vec: Vec<String> = observed_ufs.into_iter().collect();
+    let territory_scope = if is_consortium_tid {
+        String::from(TERRITORY_SCOPE_CONSORTIUM)
+    } else {
+        String::from(TERRITORY_SCOPE_MUNICIPALITY)
+    };
+    let final_uf = normalize_consortium_uf(&uf_code, is_consortium_tid, &observed_uf_vec);
+
     GoldTerritorySnapshot {
         territory_id: tid,
-        uf: uf_code,
+        uf: final_uf,
+        territory_scope,
         valid_year: latest_year,
         iceberg_snapshot_id: ind_snap,
         level1_packed_byte: cue.pack(),
@@ -547,4 +1033,266 @@ fn build_territory_gold_snapshot(
         theta_basin_source,
         inputs_sha256_hex,
     }
+}
+
+fn extract_uf_prefix(tid: &str) -> Option<String> {
+    let mut parts = tid.split('-');
+    if parts.next() != Some("br") {
+        return None;
+    }
+    let uf = parts.next()?;
+    (uf.len() == 2 && uf.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then(|| uf.to_ascii_uppercase())
+}
+
+fn resolve_territory_uf(
+    tid: &str,
+    terr_meta: &BTreeMap<String, (Option<String>, String)>,
+) -> Option<String> {
+    if let Some(uf) = extract_uf_prefix(tid) {
+        return Some(uf);
+    }
+    let mut cur_opt = Some(tid.to_owned());
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    for _ in 0..16 {
+        let cur = cur_opt.take()?;
+        if !visited.insert(cur.clone()) {
+            break;
+        }
+        if let Some(uf) = extract_uf_prefix(&cur) {
+            return Some(uf);
+        }
+        let Some((parent_opt, meta_raw)) = terr_meta.get(&cur) else {
+            break;
+        };
+        if let Ok(meta) = serde_json::from_str::<serde_json::Value>(meta_raw)
+            && let Some(uf_str) = meta.get("uf").and_then(serde_json::Value::as_str)
+        {
+            let uf_trim = uf_str.trim();
+            if uf_trim.len() == 2 && uf_trim.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return Some(uf_trim.to_ascii_uppercase());
+            }
+        }
+        cur_opt = parent_opt.clone();
+    }
+    None
+}
+
+/// Pure integer aggregation of [`GoldTerritorySnapshot`] + [`SilverRow::ContractPncp`]
+/// into [`GoldRegionalRollup`] rows, isolating public consortium contracts/metrics under
+/// `territory_scope = 'consortium'` (interstate in `uf = 'BR'`).
+#[must_use]
+pub fn build_gold_regional_rollups_from_snapshots(
+    mesh_id: &str,
+    regions: &[(String, String, Vec<String>)],
+    snapshots: &[GoldTerritorySnapshot],
+    contract_rows: &[SilverRow],
+) -> Vec<GoldRegionalRollup> {
+    let snap_by_tid: BTreeMap<&str, &GoldTerritorySnapshot> = snapshots
+        .iter()
+        .map(|s| (s.territory_id.as_str(), s))
+        .collect();
+    let now_iso = utc_now_iso();
+    let mut out = Vec::new();
+
+    for (region_id, region_level, leaf_ids) in regions {
+        let is_cons = is_consortium_scope_marker(region_id, Some(region_level), None);
+        let territory_scope = if is_cons {
+            String::from(TERRITORY_SCOPE_CONSORTIUM)
+        } else if region_level == "municipality" {
+            String::from(TERRITORY_SCOPE_MUNICIPALITY)
+        } else {
+            String::from(TERRITORY_SCOPE_REGION)
+        };
+
+        let mut member_ufs: BTreeSet<String> = BTreeSet::new();
+        let mut by_year_leaves: BTreeMap<i32, Vec<&GoldTerritorySnapshot>> = BTreeMap::new();
+        for leaf in leaf_ids {
+            if let Some(uf_p) = extract_uf_prefix(leaf)
+                && uf_p != "BR"
+            {
+                member_ufs.insert(uf_p);
+            }
+            if let Some(snap) = snap_by_tid.get(leaf.as_str()) {
+                if snap.uf != "BR" && !snap.uf.is_empty() {
+                    member_ufs.insert(snap.uf.clone());
+                }
+                by_year_leaves.entry(snap.valid_year).or_default().push(snap);
+            }
+        }
+        if let Some(reg_snap) = snap_by_tid.get(region_id.as_str()) {
+            by_year_leaves
+                .entry(reg_snap.valid_year)
+                .or_default();
+        }
+
+        // Aggregate isolated consortium contracts matching this consortium or its authority_unit_id
+        let mut cons_ctr_by_year: BTreeMap<i32, (i64, i64, i64)> = BTreeMap::new();
+        if is_cons {
+            for row in contract_rows {
+                if let SilverRow::ContractPncp {
+                    territory_id,
+                    uf,
+                    signed_year,
+                    authority_unit_id,
+                    initial_cents,
+                    amendments_cents,
+                    paid_cents,
+                    ..
+                } = row
+                {
+                    let matches_region = territory_id == region_id
+                        || authority_unit_id == region_id
+                        || region_id
+                            .strip_prefix("consortium:")
+                            .is_some_and(|a| a == authority_unit_id);
+                    if !matches_region {
+                        continue;
+                    }
+                    let cu = clean_uf(uf);
+                    if cu != "BR" && cu.len() == 2 {
+                        member_ufs.insert(cu);
+                    }
+                    let entry = cons_ctr_by_year.entry(*signed_year).or_insert((0, 0, 0));
+                    entry.0 = entry
+                        .0
+                        .saturating_add(initial_cents.saturating_add(*amendments_cents).max(0));
+                    entry.1 = entry.1.saturating_add((*paid_cents).max(0));
+                    entry.2 = entry.2.saturating_add(1);
+                }
+            }
+        }
+
+        let member_ufs_vec: Vec<String> = member_ufs.into_iter().collect();
+        let direct_uf = extract_uf_prefix(region_id).unwrap_or_else(|| String::from("BR"));
+        let uf = if is_cons {
+            normalize_consortium_uf(&direct_uf, true, &member_ufs_vec)
+        } else if member_ufs_vec.len() == 1 {
+            member_ufs_vec[0].clone()
+        } else {
+            String::from("BR")
+        };
+
+        let mut years: BTreeSet<i32> = by_year_leaves.keys().copied().collect();
+        years.extend(cons_ctr_by_year.keys().copied());
+
+        for yr in years {
+            let leaves = by_year_leaves.get(&yr).map(Vec::as_slice).unwrap_or(&[]);
+            let (cons_tot, cons_paid, cons_cnt) =
+                cons_ctr_by_year.get(&yr).copied().unwrap_or((0, 0, 0));
+            let n_total = i64::try_from(leaf_ids.len().max(leaves.len())).unwrap_or(i64::MAX);
+            let mut vals: Vec<(&str, i64)> = Vec::new();
+            let mut num_acc: i128 = 0;
+            let mut den_acc: i128 = 0;
+            let mut n_known = 0_i64;
+            let mut n_app_unk = 0_i64;
+            let mut prov = false;
+            let mut any_alg = false;
+            for s in leaves {
+                prov |= s.is_provisional;
+                any_alg |= s.trajectory_absorbed;
+                if let Some(v) = s.s_vital_ppm {
+                    n_known += 1;
+                    let w = i128::from(s.population_n.unwrap_or(1).max(1));
+                    num_acc += i128::from(v) * w;
+                    den_acc += w;
+                    vals.push((s.territory_id.as_str(), v));
+                } else {
+                    n_app_unk += 1;
+                }
+            }
+            vals.sort_by_key(|&(_, v)| v);
+            let min_entry = vals.first().copied();
+            let max_entry = vals.last().copied();
+            let ratio = if den_acc > 0 {
+                i64::try_from(num_acc / den_acc)
+                    .ok()
+                    .map(|v| v.clamp(0, SCALE))
+            } else if is_cons && cons_tot > 0 {
+                ratio_ppm_i64(cons_paid, cons_tot)
+            } else {
+                None
+            };
+            let p50 = (!vals.is_empty()).then(|| vals[vals.len() / 2].1);
+            let p10 = (!vals.is_empty()).then(|| vals[vals.len() / 10].1);
+            let p90 = (!vals.is_empty()).then(|| vals[(vals.len() * 9) / 10].1);
+            let coverage_ppm = if n_total > 0 {
+                i64::try_from((i128::from(n_known) * i128::from(SCALE)) / i128::from(n_total))
+                    .unwrap_or(SCALE)
+                    .clamp(0, SCALE)
+            } else if is_cons && cons_cnt > 0 {
+                SCALE
+            } else {
+                0
+            };
+            let epoch_sha = sha256_hex(
+                format!(
+                    "{mesh_id}|{region_id}|{yr}|{territory_scope}|{uf}|{cons_tot}|{cons_paid}|{n_known}"
+                )
+                .as_bytes(),
+            );
+            out.push(GoldRegionalRollup {
+                mesh_id: mesh_id.to_owned(),
+                territory_id: region_id.clone(),
+                territory_level: region_level.clone(),
+                territory_scope: territory_scope.clone(),
+                uf: uf.clone(),
+                valid_year: yr,
+                metric_code: if is_cons && leaves.is_empty() {
+                    String::from("consortium_contracts_execution")
+                } else {
+                    String::from("s_vital_ppm")
+                },
+                n_total,
+                n_known,
+                n_applicable_unknown: n_app_unk,
+                n_inapplicable: 0,
+                n_not_askable: 0,
+                eligible_universe: n_total,
+                coverage_ppm,
+                num_sum_text: if num_acc > 0 {
+                    num_acc.to_string()
+                } else {
+                    cons_paid.to_string()
+                },
+                den_sum_text: if den_acc > 0 {
+                    den_acc.to_string()
+                } else {
+                    cons_tot.to_string()
+                },
+                ratio_ppm: ratio,
+                ratio_codd_tag: if ratio.is_some() { 0 } else { 1 },
+                p10_ppm: p10,
+                p50_ppm: p50,
+                p90_ppm: p90,
+                min_ppm: min_entry.map(|x| x.1),
+                max_ppm: max_entry.map(|x| x.1),
+                worst_child_id: min_entry.map(|x| x.0.to_owned()),
+                best_child_id: max_entry.map(|x| x.0.to_owned()),
+                intra_regional_leontief_floor_ppm: min_entry.map(|x| x.1),
+                gini_intra_ppm: None,
+                kish_deff_ppm: SCALE,
+                n_eff: n_known,
+                fde_u8: 1,
+                lpa2v_mu: ratio.unwrap_or(0),
+                lpa2v_lambda: 0,
+                flags_bitmask: if prov { 8 } else { 0 },
+                level1_packed_byte: 0,
+                algedonic_global: any_alg,
+                algedonic_interior: min_entry.is_some_and(|x| x.1 < 750_000),
+                algedonic_rgi_cluster: false,
+                is_provisional: prov,
+                consortium_contract_total_cents: cons_tot,
+                consortium_contract_paid_cents: cons_paid,
+                consortium_contracts_count: cons_cnt,
+                local_membership_manifest_sha256: epoch_sha.clone(),
+                synced_frost_manifest_sha256: None,
+                sync_age_secs: None,
+                hysteresis_streak_epochs: 0,
+                data_epoch_sha256: epoch_sha,
+                computed_at: now_iso.clone(),
+            });
+        }
+    }
+    out
 }

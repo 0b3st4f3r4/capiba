@@ -907,3 +907,528 @@ fn csr_binary_snapshot_roundtrip_preserves_sha256_and_detects_tampering() {
 
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn fiscal_edge_kind_enforces_causal_flow_and_capital_divergence_guarantees_by_construction() {
+    let graph = CsrCivicGraph::new();
+    let nodes = vec![
+        GraphNode {
+            kind: GraphEntityKind::Territory,
+            id: String::from("br-pe-recife"),
+            label: String::from("Recife"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Contractor,
+            id: String::from("ctr-1"),
+            label: String::from("Empresa Alfa (12345678000195)"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Contract,
+            id: String::from("pc-fung"),
+            label: String::from("Fundo Fungivel"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Contract,
+            id: String::from("pc-gap"),
+            label: String::from("Lacuna Opaca"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Partner,
+            id: String::from("p-1"),
+            label: String::from("Fulano de Tal"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Mandate,
+            id: String::from("m-1"),
+            label: String::from("Fulano de Tal (Deputado)"),
+        },
+    ];
+
+    // FungiblePool, OpaqueGap, and StructuralAffiliation (even with non-zero raw_weight_cents!)
+    // must NEVER carry causal cents, NEVER create causal CSR edges, and NEVER trigger capital_divergence_alert.
+    let non_causal_edges = vec![
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Contractor,
+            "ctr-1",
+            GraphEntityKind::Contract,
+            "pc-fung",
+            GraphEdgeKind::FungiblePoolTransfer,
+            FiscalEdgeKind::FungiblePool,
+            9_000_000,
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Contract,
+            "pc-fung",
+            GraphEntityKind::Territory,
+            "br-pe-recife",
+            GraphEdgeKind::ContractInTerritory,
+            FiscalEdgeKind::FungiblePool,
+            9_000_000,
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Contractor,
+            "ctr-1",
+            GraphEntityKind::Contract,
+            "pc-gap",
+            GraphEdgeKind::OpaqueFiscalGap,
+            FiscalEdgeKind::OpaqueGap,
+            8_000_000,
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Partner,
+            "p-1",
+            GraphEntityKind::Contractor,
+            "ctr-1",
+            GraphEdgeKind::PartnerOf,
+            FiscalEdgeKind::StructuralAffiliation,
+            7_000_000, // forced to 0 by construction!
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Partner,
+            "p-1",
+            GraphEntityKind::Mandate,
+            "m-1",
+            GraphEdgeKind::NominalMatchHomonymyCheck,
+            FiscalEdgeKind::StructuralAffiliation,
+            6_000_000, // forced to 0 by construction!
+        ),
+    ];
+
+    // Assert constructor already zeroed non-DeterministicKey weights
+    assert!(non_causal_edges.iter().all(|e| e.weight_cents == 0));
+    assert!(!evaluate_causal_capital_divergence_alert(
+        &non_causal_edges,
+        900_000,
+        250_000,
+        5,
+        2,
+    ));
+
+    let stats = graph
+        .rebuild_from_epistemic_edges(&nodes, &non_causal_edges)
+        .expect("rebuild");
+    // Only the 2 StructuralAffiliation edges (4 directed edges) exist in CSR; FungiblePool & OpaqueGap create 0 edges!
+    assert_eq!(stats.directed_edge_count, 4);
+
+    let rep = graph
+        .analyze_entity_neighborhood(GraphEntityKind::Contractor, "ctr-1", 3)
+        .expect("report");
+    assert_eq!(rep.linked_contract_flow_cents, 0);
+    assert_eq!(rep.total_linked_cents, 0);
+    assert!(!rep.capital_divergence_alert_eligible);
+    assert_eq!(rep.fungible_pool_edges_ignored, 2);
+    assert_eq!(rep.opaque_gap_edges_ignored, 1);
+    assert_eq!(rep.internal_homonymy_leads.len(), 1);
+    assert!(rep.internal_homonymy_leads[0].contains("internal_homonymy_lead"));
+    assert!(rep.structural_affiliation_leads.iter().any(|l| l.contains("StructuralAffiliation/QSA")));
+
+    // Now add a real DeterministicKey contract edge -> causal flow sums and divergence becomes eligible
+    let mut with_det = non_causal_edges;
+    with_det.push(FiscalGraphEdgeInput::new(
+        GraphEntityKind::Contractor,
+        "ctr-1",
+        GraphEntityKind::Contract,
+        "pc-det",
+        GraphEdgeKind::ContractedBy,
+        FiscalEdgeKind::DeterministicKey,
+        1_250_000,
+    ));
+    with_det.push(FiscalGraphEdgeInput::new(
+        GraphEntityKind::Contract,
+        "pc-det",
+        GraphEntityKind::Territory,
+        "br-pe-recife",
+        GraphEdgeKind::ContractInTerritory,
+        FiscalEdgeKind::DeterministicKey,
+        0,
+    ));
+    assert!(evaluate_causal_capital_divergence_alert(
+        &with_det, 800_000, 0, 3, 0,
+    ));
+    graph
+        .rebuild_from_epistemic_edges(&nodes, &with_det)
+        .expect("rebuild with det");
+    let rep_det = graph
+        .analyze_entity_neighborhood(GraphEntityKind::Territory, "br-pe-recife", 3)
+        .expect("rep det");
+    assert_eq!(rep_det.linked_contract_flow_cents, 1_250_000);
+    assert_eq!(rep_det.total_linked_cents, 1_250_000);
+    assert!(rep_det.capital_divergence_alert_eligible);
+}
+
+#[test]
+fn sqlite_rebuild_traces_mandate_codevasf_contract_target_territories_and_cnpj_root8() {
+    let conn = Connection::open_in_memory().expect("mem");
+    let db = CivicSqlDb::from_sqlite_connection(conn);
+    db.init_schema().expect("schema");
+
+    db.in_transaction(|tx| {
+        // Simulate Phase 2 tables & columns inside SQLite test DB
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS contract_target_territories (
+                contract_id TEXT NOT NULL,
+                territory_id TEXT NOT NULL,
+                PRIMARY KEY (contract_id, territory_id)
+            )",
+            &[],
+        )?;
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS fiscal_flow_edges (
+                id TEXT PRIMARY KEY,
+                from_kind TEXT NOT NULL,
+                from_id TEXT NOT NULL,
+                to_kind TEXT NOT NULL,
+                to_id TEXT NOT NULL,
+                edge_kind TEXT NOT NULL,
+                weight_cents INTEGER NOT NULL DEFAULT 0
+            )",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+             VALUES
+                ('br-pe-petrolina', NULL, 'municipality', 'Petrolina', '2611101', '2026-01-01T00:00:00Z'),
+                ('br-ba-juazeiro', NULL, 'municipality', 'Juazeiro', '2918407', '2026-01-01T00:00:00Z'),
+                ('br-sem-ibge', NULL, 'custom_zone', 'Zona Sem IBGE7', NULL, '2026-01-01T00:00:00Z')",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO policy_domains (code, popular_label, loa_function_code)
+             VALUES ('infraestrutura', 'Infraestrutura', '15') ON CONFLICT DO NOTHING",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at)
+             VALUES
+                ('auth-codevasf', 'CODEVASF 3a SR', 'executive', 'autarchy_or_agency', 'federal', '2026-01-01T00:00:00Z'),
+                ('cam-fed', 'Câmara dos Deputados', 'legislative', 'legislative_house', 'federal', '2026-01-01T00:00:00Z')",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO mandates (id, authority_unit_id, holder_name, role_title, term_start, status, created_at)
+             VALUES ('m-fed-1', 'cam-fed', 'Dep. Sertão Exemplo', 'Deputado Federal', '2025-01-01', 'active', '2025-01-01T00:00:00Z')",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO contractors (id, cnpj, legal_name, source_name, created_at)
+             VALUES
+                ('ctr-matriz', '44.555.666/0001-10', 'Obras Rio LTDA Matriz', 'PNCP', '2026-01-01T00:00:00Z'),
+                ('ctr-filial', '44.555.666/0002-91', 'Obras Rio LTDA Filial BA', 'PNCP', '2026-01-01T00:00:00Z')",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, start_date, source_name, metadata_json, updated_at)
+             VALUES
+                ('pc-codevasf-1', 'CV-001/2026', 'ctr-matriz', 'auth-codevasf', 'br-pe-petrolina', 'infraestrutura', 'Adutora regional', 2_500_000, '2026-01-15', 'PNCP', '{\"mandate_id\":\"m-fed-1\"}', '2026-01-15T00:00:00Z')",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO contract_target_territories (contract_id, territory_id)
+             VALUES ('pc-codevasf-1', 'br-ba-juazeiro'), ('pc-codevasf-1', 'br-sem-ibge')",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO fiscal_flow_edges (id, from_kind, from_id, to_kind, to_id, edge_kind, weight_cents)
+             VALUES ('fe-pool-1', 'mandate', 'm-fed-1', 'territory', 'br-ba-juazeiro', 'FungiblePool', 9_999_999)",
+            &[],
+        )?;
+        Ok(())
+    })
+    .expect("seed codevasf");
+
+    let graph = CsrCivicGraph::new();
+    graph.rebuild_from_sql(&db).expect("rebuild");
+
+    let rep = graph
+        .analyze_entity_neighborhood(GraphEntityKind::Mandate, "m-fed-1", 4)
+        .expect("mandate neighborhood");
+    assert_eq!(rep.linked_contract_flow_cents, 2_500_000);
+    assert_eq!(rep.fungible_pool_edges_ignored, 1);
+    assert!(
+        !rep.development_intermediary_chains.is_empty(),
+        "expected Mandate -> CODEVASF -> Contract -> TargetTerritories chain: {rep:?}"
+    );
+    assert!(
+        rep.shared_cnpj_root_branches
+            .iter()
+            .any(|b| b.contains("44555666") && b.contains("Filial BA"))
+    );
+
+    // Target territory without explicit ibge7 must NOT receive a causal ContractTargetTerritory edge (ignored as OpaqueGap)
+    assert!(rep.opaque_gap_edges_ignored >= 1);
+    assert!(graph
+        .analyze_entity_neighborhood(GraphEntityKind::Territory, "br-sem-ibge", 2)
+        .is_err());
+
+    // Target territory with explicit ibge7 (`2918407`) IS deterministically reachable!
+    let rep_ba = graph
+        .analyze_entity_neighborhood(GraphEntityKind::Territory, "br-ba-juazeiro", 3)
+        .expect("juazeiro reachable via ContractTargetTerritory");
+    assert_eq!(rep_ba.linked_contract_flow_cents, 2_500_000);
+}
+
+#[test]
+fn regional_overlap_detects_cross_municipality_and_consortium_corporate_overlap() {
+    let graph = CsrCivicGraph::new();
+    let nodes = vec![
+        GraphNode {
+            kind: GraphEntityKind::Territory,
+            id: String::from("br-pe-petrolina"),
+            label: String::from("Petrolina"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Territory,
+            id: String::from("br-ba-juazeiro"),
+            label: String::from("Juazeiro"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Territory,
+            id: String::from("ter_cons_sao_francisco"),
+            label: String::from("Consórcio São Francisco"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Contractor,
+            id: String::from("ctr-shared"),
+            label: String::from("Shared Construtora (11111111000199)"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Contractor,
+            id: String::from("ctr-r8-pe"),
+            label: String::from("Grupo Norte PE (22222222000111)"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Contractor,
+            id: String::from("ctr-r8-ba"),
+            label: String::from("Grupo Norte BA (22222222000202)"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Contract,
+            id: String::from("pc-1"),
+            label: String::from("CT-1"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Contract,
+            id: String::from("pc-2"),
+            label: String::from("CT-2"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Contract,
+            id: String::from("pc-3"),
+            label: String::from("CT-3"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Contract,
+            id: String::from("pc-4"),
+            label: String::from("CT-4"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Partner,
+            id: String::from("p-common"),
+            label: String::from("Sócio Regional Comum"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Mandate,
+            id: String::from("m-hom"),
+            label: String::from("Sócio Regional Comum (Prefeito)"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::AuthorityUnit,
+            id: String::from("auth-codevasf"),
+            label: String::from("CODEVASF"),
+        },
+        GraphNode {
+            kind: GraphEntityKind::Sanction,
+            id: String::from("cgu:ceis:22222222"),
+            label: String::from("CGU CEIS Impedimento"),
+        },
+    ];
+
+    let edges = vec![
+        // ctr-shared wins contracts in Petrolina AND in the Consortium
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Contractor,
+            "ctr-shared",
+            GraphEntityKind::Contract,
+            "pc-1",
+            GraphEdgeKind::ContractedBy,
+            FiscalEdgeKind::DeterministicKey,
+            1_000_000,
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Contract,
+            "pc-1",
+            GraphEntityKind::Territory,
+            "br-pe-petrolina",
+            GraphEdgeKind::ContractInTerritory,
+            FiscalEdgeKind::DeterministicKey,
+            0,
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Contractor,
+            "ctr-shared",
+            GraphEntityKind::Contract,
+            "pc-2",
+            GraphEdgeKind::ContractedBy,
+            FiscalEdgeKind::DeterministicKey,
+            2_000_000,
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Contract,
+            "pc-2",
+            GraphEntityKind::Territory,
+            "ter_cons_sao_francisco",
+            GraphEdgeKind::ContractInTerritory,
+            FiscalEdgeKind::DeterministicKey,
+            0,
+        ),
+        // CODEVASF intermediary links both pc-1 (PE) and pc-4 (BA)
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::AuthorityUnit,
+            "auth-codevasf",
+            GraphEntityKind::Contract,
+            "pc-1",
+            GraphEdgeKind::AuthorityContracted,
+            FiscalEdgeKind::DeterministicKey,
+            0,
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::AuthorityUnit,
+            "auth-codevasf",
+            GraphEntityKind::Contract,
+            "pc-4",
+            GraphEdgeKind::AuthorityContracted,
+            FiscalEdgeKind::DeterministicKey,
+            0,
+        ),
+        // cnpj_root_8 group (22222222) + shared QSA partner across PE and BA
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Contractor,
+            "ctr-r8-pe",
+            GraphEntityKind::Contract,
+            "pc-3",
+            GraphEdgeKind::ContractedBy,
+            FiscalEdgeKind::DeterministicKey,
+            500_000,
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Contract,
+            "pc-3",
+            GraphEntityKind::Territory,
+            "br-pe-petrolina",
+            GraphEdgeKind::ContractInTerritory,
+            FiscalEdgeKind::DeterministicKey,
+            0,
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Contractor,
+            "ctr-r8-ba",
+            GraphEntityKind::Contract,
+            "pc-4",
+            GraphEdgeKind::ContractedBy,
+            FiscalEdgeKind::DeterministicKey,
+            500_000,
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Contract,
+            "pc-4",
+            GraphEntityKind::Territory,
+            "br-ba-juazeiro",
+            GraphEdgeKind::ContractInTerritory,
+            FiscalEdgeKind::DeterministicKey,
+            0,
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Contractor,
+            "ctr-r8-ba",
+            GraphEntityKind::Sanction,
+            "cgu:ceis:22222222",
+            GraphEdgeKind::SanctionedBy,
+            FiscalEdgeKind::DeterministicKey,
+            0,
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Partner,
+            "p-common",
+            GraphEntityKind::Contractor,
+            "ctr-r8-pe",
+            GraphEdgeKind::PartnerOf,
+            FiscalEdgeKind::StructuralAffiliation,
+            0,
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Partner,
+            "p-common",
+            GraphEntityKind::Contractor,
+            "ctr-r8-ba",
+            GraphEdgeKind::PartnerOf,
+            FiscalEdgeKind::StructuralAffiliation,
+            0,
+        ),
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Partner,
+            "p-common",
+            GraphEntityKind::Mandate,
+            "m-hom",
+            GraphEdgeKind::NominalMatchHomonymyCheck,
+            FiscalEdgeKind::StructuralAffiliation,
+            0,
+        ),
+        // FungiblePool must NOT inflate regional deterministic totals
+        FiscalGraphEdgeInput::new(
+            GraphEntityKind::Contractor,
+            "ctr-shared",
+            GraphEntityKind::Territory,
+            "br-ba-juazeiro",
+            GraphEdgeKind::FungiblePoolTransfer,
+            FiscalEdgeKind::FungiblePool,
+            99_000_000,
+        ),
+    ];
+
+    graph
+        .rebuild_from_epistemic_edges(&nodes, &edges)
+        .expect("rebuild");
+
+    let tids = vec![
+        String::from("br-pe-petrolina"),
+        String::from("br-ba-juazeiro"),
+        String::from("ter_cons_sao_francisco"),
+    ];
+    let rep1 = graph
+        .analyze_regional_overlap("ride_petrolina_juazeiro", &tids)
+        .expect("overlap 1");
+    let rep2 = graph
+        .analyze_regional_overlap("ride_petrolina_juazeiro", &tids)
+        .expect("overlap 2");
+    assert_eq!(rep1, rep2, "analyze_regional_overlap must be 100% deterministic");
+
+    assert_eq!(rep1.total_regional_deterministic_flow_cents, 4_000_000);
+    assert_eq!(rep1.overlapping_deterministic_flow_cents, 3_000_000);
+    assert_eq!(rep1.overlap_share_ppm, Some(750_000));
+    assert_eq!(
+        rep1.consortium_territories_included,
+        vec![String::from("ter_cons_sao_francisco")]
+    );
+    assert_eq!(rep1.overlapping_contractors.len(), 1);
+    assert_eq!(rep1.overlapping_contractors[0].contractor_id, "ctr-shared");
+    assert_eq!(rep1.overlapping_contractors[0].deterministic_flow_cents, 3_000_000);
+
+    assert_eq!(rep1.overlapping_partners.len(), 1);
+    assert_eq!(rep1.overlapping_partners[0].partner_id, "p-common");
+    assert_eq!(
+        rep1.overlapping_partners[0].fiscal_edge_kind,
+        FiscalEdgeKind::StructuralAffiliation
+    );
+
+    assert_eq!(rep1.overlapping_cnpj_root8_groups.len(), 2);
+    assert_eq!(rep1.overlapping_cnpj_root8_groups[0].cnpj_root_8, "22222222");
+    assert!(rep1.overlapping_cnpj_root8_groups[0].any_sanctioned_branch);
+    assert_eq!(rep1.overlapping_cnpj_root8_groups[1].cnpj_root_8, "11111111");
+
+    assert_eq!(rep1.overlapping_intermediaries.len(), 1);
+    assert_eq!(rep1.overlapping_intermediaries[0].entity_id, "auth-codevasf");
+    assert_eq!(rep1.overlapping_intermediaries[0].deterministic_flow_cents, 1_500_000);
+
+    assert_eq!(rep1.internal_homonymy_leads.len(), 1);
+    assert!(rep1.internal_homonymy_leads[0].contains("internal_homonymy_lead"));
+}

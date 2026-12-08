@@ -254,10 +254,108 @@ pub struct IcebergCommitReceipt {
     pub data_file: IcebergDataFile,
 }
 
+pub const GOLD_REGIONAL_ROLLUPS_TABLE: &str = "gold_regional_rollups";
+pub const GOLD_TERRITORY_SNAPSHOTS_TABLE: &str = "gold_territory_stoch_snapshots";
+pub const TERRITORY_SCOPE_MUNICIPALITY: &str = "municipality";
+pub const TERRITORY_SCOPE_REGION: &str = "region";
+pub const TERRITORY_SCOPE_CONSORTIUM: &str = "consortium";
+
+fn default_territory_scope() -> String {
+    String::from(TERRITORY_SCOPE_MUNICIPALITY)
+}
+
+/// Returns `true` when the territory, level, or authority identifier belongs to a public consortium.
+#[must_use]
+pub fn is_consortium_scope_marker(
+    territory_id: &str,
+    territory_level: Option<&str>,
+    authority_unit_id: Option<&str>,
+) -> bool {
+    if let Some(lvl) = territory_level {
+        let low = lvl.trim().to_ascii_lowercase();
+        if low == "intermunicipal_consortium" || low == "public_consortium" || low == "consortium" {
+            return true;
+        }
+    }
+    let tid_low = territory_id.trim().to_ascii_lowercase();
+    if tid_low.starts_with("ter_cons_")
+        || tid_low.starts_with("br-cons-")
+        || tid_low.starts_with("consortium:")
+        || tid_low.starts_with("cons-")
+        || tid_low.contains("consorcio")
+        || tid_low.contains("consortium")
+    {
+        return true;
+    }
+    if let Some(auth) = authority_unit_id {
+        let auth_low = auth.trim().to_ascii_lowercase();
+        if auth_low.starts_with("consortium")
+            || auth_low.starts_with("consorcio")
+            || auth_low.starts_with("cons-")
+            || auth_low.starts_with("cons_")
+            || auth_low.contains("consorcio")
+            || auth_low.contains("consortium")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Normalizes partition UF while ensuring interstate/multi-UF public consortia always land in `BR`
+/// and never pollute a single leaf municipality's UF partition.
+#[must_use]
+pub fn normalize_consortium_uf(raw_uf: &str, is_consortium: bool, member_ufs: &[String]) -> String {
+    let is_valid_state_uf = |s: &str| {
+        s.len() == 2 && s != "BR" && s.bytes().all(|b| b.is_ascii_alphabetic())
+    };
+    let clean_member_ufs: std::collections::BTreeSet<String> = member_ufs
+        .iter()
+        .map(|u| clean_uf(u))
+        .filter(|u| is_valid_state_uf(u))
+        .collect();
+    if is_consortium {
+        if clean_member_ufs.len() > 1 {
+            return String::from("BR");
+        }
+        if clean_member_ufs.len() == 1 {
+            return clean_member_ufs.into_iter().next().unwrap_or_else(|| String::from("BR"));
+        }
+        let cleaned = clean_uf(raw_uf);
+        if is_valid_state_uf(&cleaned) {
+            return cleaned;
+        }
+        return String::from("BR");
+    }
+    let cleaned = clean_uf(raw_uf);
+    if cleaned.is_empty() {
+        String::from("BR")
+    } else {
+        cleaned
+    }
+}
+
+/// Sanitizes a partition path segment (`mesh_id`, `uf`, etc.), rejecting traversal or empty values.
+pub fn sanitize_partition_segment(raw: &str) -> LakehouseResult<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return Err(LakehouseError::BadRequest(format!(
+            "Segmento de partição Iceberg inválido: '{raw}'"
+        )));
+    }
+    Ok(cleaned)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoldTerritorySnapshot {
     pub territory_id: String,
     pub uf: String,
+    #[serde(default = "default_territory_scope")]
+    pub territory_scope: String,
     pub valid_year: i32,
     pub iceberg_snapshot_id: i64,
     pub level1_packed_byte: u8,
@@ -300,6 +398,79 @@ pub struct GoldTerritorySnapshot {
     #[serde(default)]
     pub theta_basin_source: Option<String>,
     pub inputs_sha256_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoldRegionalRollup {
+    pub mesh_id: String,
+    pub territory_id: String,
+    pub territory_level: String,
+    pub territory_scope: String,
+    pub uf: String,
+    pub valid_year: i32,
+    pub metric_code: String,
+    pub n_total: i64,
+    pub n_known: i64,
+    pub n_applicable_unknown: i64,
+    pub n_inapplicable: i64,
+    pub n_not_askable: i64,
+    pub eligible_universe: i64,
+    pub coverage_ppm: i64,
+    pub num_sum_text: String,
+    pub den_sum_text: String,
+    pub ratio_ppm: Option<i64>,
+    pub ratio_codd_tag: u8,
+    pub p10_ppm: Option<i64>,
+    pub p50_ppm: Option<i64>,
+    pub p90_ppm: Option<i64>,
+    pub min_ppm: Option<i64>,
+    pub max_ppm: Option<i64>,
+    pub worst_child_id: Option<String>,
+    pub best_child_id: Option<String>,
+    pub intra_regional_leontief_floor_ppm: Option<i64>,
+    pub gini_intra_ppm: Option<i64>,
+    pub kish_deff_ppm: i64,
+    pub n_eff: i64,
+    pub fde_u8: u8,
+    pub lpa2v_mu: i64,
+    pub lpa2v_lambda: i64,
+    pub flags_bitmask: i64,
+    pub level1_packed_byte: u8,
+    pub algedonic_global: bool,
+    pub algedonic_interior: bool,
+    pub algedonic_rgi_cluster: bool,
+    pub is_provisional: bool,
+    #[serde(default)]
+    pub consortium_contract_total_cents: i64,
+    #[serde(default)]
+    pub consortium_contract_paid_cents: i64,
+    #[serde(default)]
+    pub consortium_contracts_count: i64,
+    pub local_membership_manifest_sha256: String,
+    pub synced_frost_manifest_sha256: Option<String>,
+    pub sync_age_secs: Option<i64>,
+    pub hysteresis_streak_epochs: i64,
+    pub data_epoch_sha256: String,
+    pub computed_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoldRegionalRollupPartitionRef {
+    pub mesh_id: String,
+    pub valid_year: i32,
+    pub relative_path: String,
+    pub record_count: u64,
+    pub byte_len: u64,
+    pub sha256_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoldRegionalRollupManifestReceipt {
+    pub table_name: String,
+    pub snapshot_id: i64,
+    pub metadata_version: u64,
+    pub partitions: Vec<GoldRegionalRollupPartitionRef>,
+    pub total_records: u64,
 }
 
 fn validate_bitemporal_recorded_year(recorded_at: &str, event_year: i32) -> LakehouseResult<()> {
@@ -506,18 +677,29 @@ impl FileIcebergCatalog {
     }
 
     pub(super) fn table_dir(&self, table: SilverTable) -> PathBuf {
+        self.table_dir_by_name(table.table_name())
+    }
+
+    pub(crate) fn table_dir_by_name(&self, table_name: &str) -> PathBuf {
         self.root_dir
             .join("warehouse")
             .join("capiba")
-            .join(table.table_name())
+            .join(table_name)
     }
 
     fn load_table_metadata(&self, table: SilverTable) -> LakehouseResult<IcebergTableMetadata> {
-        let meta_dir = self.table_dir(table).join("metadata");
+        self.load_table_metadata_by_name(table.table_name())
+    }
+
+    pub(crate) fn load_table_metadata_by_name(
+        &self,
+        table_name: &str,
+    ) -> LakehouseResult<IcebergTableMetadata> {
+        let meta_dir = self.table_dir_by_name(table_name).join("metadata");
         let empty_metadata = || IcebergTableMetadata {
             format_version: 2,
-            table_uuid: sha256_hex(format!("capiba:iceberg:{}", table.table_name()).as_bytes()),
-            table_name: String::from(table.table_name()),
+            table_uuid: sha256_hex(format!("capiba:iceberg:{table_name}").as_bytes()),
+            table_name: String::from(table_name),
             current_snapshot_id: -1,
             metadata_version: 0,
             snapshots: Vec::new(),
@@ -586,7 +768,15 @@ impl FileIcebergCatalog {
         table: SilverTable,
         meta: &IcebergTableMetadata,
     ) -> LakehouseResult<()> {
-        let meta_dir = self.table_dir(table).join("metadata");
+        self.persist_table_metadata_by_name(table.table_name(), meta)
+    }
+
+    pub(crate) fn persist_table_metadata_by_name(
+        &self,
+        table_name: &str,
+        meta: &IcebergTableMetadata,
+    ) -> LakehouseResult<()> {
+        let meta_dir = self.table_dir_by_name(table_name).join("metadata");
         std::fs::create_dir_all(&meta_dir)?;
         let abs_meta = meta_dir.join(format!("v{}.metadata.json", meta.metadata_version));
         let tmp_meta = meta_dir.join(format!(
@@ -597,6 +787,72 @@ impl FileIcebergCatalog {
         std::fs::write(&tmp_meta, serde_json::to_string_pretty(meta)?)?;
         std::fs::rename(&tmp_meta, &abs_meta)?;
         Ok(())
+    }
+
+    /// Commits a partitioned Gold `gold_regional_rollups` snapshot into Iceberg v2 metadata
+    /// without relying on a monolithic `latest.json`, preserving the Peaceful Fork manifest.
+    pub fn record_gold_regional_rollup_manifest_sync(
+        &self,
+        partitions: &[GoldRegionalRollupPartitionRef],
+        provenance_sha256: &str,
+    ) -> LakehouseResult<GoldRegionalRollupManifestReceipt> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut meta = self.load_table_metadata_by_name(GOLD_REGIONAL_ROLLUPS_TABLE)?;
+        let parent_id = (meta.current_snapshot_id >= 0).then_some(meta.current_snapshot_id);
+        let next_snapshot_id = if meta.current_snapshot_id < 0 {
+            1
+        } else {
+            meta.current_snapshot_id + 1
+        };
+        let next_version = meta.metadata_version + 1;
+
+        let mut total_records = 0_u64;
+        let mut data_files = Vec::with_capacity(partitions.len());
+        for part in partitions {
+            total_records = total_records.saturating_add(part.record_count);
+            data_files.push(IcebergDataFile {
+                relative_path: part.relative_path.clone(),
+                uf: format!("mesh={}", part.mesh_id),
+                valid_year: part.valid_year,
+                record_count: part.record_count,
+                sha256_hex: part.sha256_hex.clone(),
+            });
+        }
+
+        let mut summary = BTreeMap::new();
+        summary.insert(String::from("operation"), String::from("overwrite"));
+        summary.insert(
+            String::from("capiba.provenance_sha256"),
+            provenance_sha256.to_owned(),
+        );
+        summary.insert(String::from("capiba.zero_float"), String::from("true"));
+        summary.insert(String::from("capiba.partition_scheme"), String::from("mesh_valid_year"));
+        summary.insert(String::from("added-records"), total_records.to_string());
+        summary.insert(String::from("partitions"), data_files.len().to_string());
+
+        let snap = IcebergSnapshot {
+            snapshot_id: next_snapshot_id,
+            parent_snapshot_id: parent_id,
+            timestamp_ms: Utc::now().timestamp_millis(),
+            provenance_sha256: provenance_sha256.to_owned(),
+            data_files,
+            summary,
+        };
+        meta.current_snapshot_id = next_snapshot_id;
+        meta.metadata_version = next_version;
+        meta.snapshots.push(snap);
+        self.persist_table_metadata_by_name(GOLD_REGIONAL_ROLLUPS_TABLE, &meta)?;
+
+        Ok(GoldRegionalRollupManifestReceipt {
+            table_name: String::from(GOLD_REGIONAL_ROLLUPS_TABLE),
+            snapshot_id: next_snapshot_id,
+            metadata_version: next_version,
+            partitions: partitions.to_vec(),
+            total_records,
+        })
     }
 
     pub fn append_silver_rows_sync(
@@ -798,6 +1054,18 @@ impl FileIcebergCatalog {
         let mut refs = Vec::new();
         for table in SilverTable::ALL {
             let meta = self.load_table_metadata(table)?;
+            refs.push(IcebergTableManifestRef {
+                table_name: meta.table_name,
+                current_snapshot_id: meta.current_snapshot_id,
+                metadata_version: meta.metadata_version,
+                snapshot_count: meta.snapshots.len(),
+            });
+        }
+        let gold_rollups_meta_dir = self
+            .table_dir_by_name(GOLD_REGIONAL_ROLLUPS_TABLE)
+            .join("metadata");
+        if gold_rollups_meta_dir.exists() {
+            let meta = self.load_table_metadata_by_name(GOLD_REGIONAL_ROLLUPS_TABLE)?;
             refs.push(IcebergTableManifestRef {
                 table_name: meta.table_name,
                 current_snapshot_id: meta.current_snapshot_id,
