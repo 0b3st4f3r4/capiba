@@ -226,6 +226,8 @@ pub enum MediatedEntityKind {
     Suas,
     ConselhoTutelar,
     ExternalGuarantor,
+    RegulatoryBody,
+    PolicyCouncil,
 }
 
 impl MediatedEntityKind {
@@ -253,10 +255,21 @@ impl MediatedEntityKind {
             | "mpt"
             | "ministerio_publico"
             | "tce"
+            | "tcm"
             | "tcu"
             | "cgu"
-            | "ouvidoria_s3_star"
-            | "agencia_reguladora" => Some(Self::ExternalGuarantor),
+            | "ouvidoria_s3_star" => Some(Self::ExternalGuarantor),
+            "regulatory_body" | "agencia_reguladora" | "orgao_regulador" => {
+                Some(Self::RegulatoryBody)
+            }
+            "policy_council"
+            | "cms"
+            | "cme"
+            | "cmas"
+            | "cmdca"
+            | "condisi"
+            | "conselho_setorial"
+            | "conselho_usuarios" => Some(Self::PolicyCouncil),
             _ => None,
         }
     }
@@ -268,8 +281,16 @@ impl MediatedEntityKind {
             Self::Suas => "suas",
             Self::ConselhoTutelar => "conselho_tutelar",
             Self::ExternalGuarantor => "external_guarantor",
+            Self::RegulatoryBody => "regulatory_body",
+            Self::PolicyCouncil => "policy_council",
         }
     }
+}
+
+fn has_acronym_token(lower: &str, acronyms: &[&str]) -> bool {
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| !tok.is_empty() && acronyms.contains(&tok))
 }
 
 /// Classifies the institutional kind from `kind_hint`, `entity_id`, and `entity_name`.
@@ -284,15 +305,25 @@ pub fn classify_institutional_kind(
     }
     let id_l = entity_id.to_ascii_lowercase();
     let name_l = entity_name.to_ascii_lowercase();
-    if id_l.contains("defensoria")
-        || id_l.contains("dpu")
-        || id_l.contains("dpe")
-        || id_l.contains("mpf")
-        || id_l.contains("mpe")
-        || id_l.contains("mpt")
-        || id_l.contains("tce")
-        || id_l.contains("tcu")
-        || id_l.contains("cgu")
+
+    if id_l.contains("agencia_reguladora")
+        || id_l.contains("agencia-reguladora")
+        || id_l.contains("regulatory_body")
+        || id_l.contains("orgao_regulador")
+        || name_l.contains("agencia reguladora")
+        || name_l.contains("agência reguladora")
+        || name_l.contains("orgao regulador")
+        || name_l.contains("órgão regulador")
+    {
+        return MediatedEntityKind::RegulatoryBody;
+    }
+
+    const EXTERNAL_GUARANTOR_ACRONYMS: &[&str] = &[
+        "dpe", "dpu", "mpf", "mpe", "mpt", "tce", "tcm", "tcu", "cgu",
+    ];
+    if has_acronym_token(&id_l, EXTERNAL_GUARANTOR_ACRONYMS)
+        || has_acronym_token(&name_l, EXTERNAL_GUARANTOR_ACRONYMS)
+        || id_l.contains("defensoria")
         || name_l.contains("defensoria")
         || name_l.contains("ministério público")
         || name_l.contains("ministerio publico")
@@ -300,24 +331,42 @@ pub fn classify_institutional_kind(
     {
         return MediatedEntityKind::ExternalGuarantor;
     }
+
     if id_l.contains("conselho_tutelar")
         || id_l.contains("conselho-tutelar")
         || name_l.contains("conselho tutelar")
     {
         return MediatedEntityKind::ConselhoTutelar;
     }
-    if id_l.contains("suas")
-        || id_l.contains("cras")
-        || id_l.contains("creas")
-        || id_l.contains("sdsdh")
-        || name_l.contains("suas")
-        || name_l.contains("cras")
-        || name_l.contains("creas")
+
+    const POLICY_COUNCIL_ACRONYMS: &[&str] = &["cms", "cme", "cmas", "cmdca", "condisi"];
+    if has_acronym_token(&id_l, POLICY_COUNCIL_ACRONYMS)
+        || has_acronym_token(&name_l, POLICY_COUNCIL_ACRONYMS)
+        || id_l.contains("policy_council")
+        || id_l.contains("conselho_setorial")
+        || id_l.contains("conselho-setorial")
+        || id_l.contains("conselho_usuarios")
+        || id_l.contains("conselho-usuarios")
+        || name_l.contains("conselho setorial")
+        || name_l.contains("conselho de usuarios")
+        || name_l.contains("conselho de usuários")
+    {
+        return MediatedEntityKind::PolicyCouncil;
+    }
+
+    const SUAS_ACRONYMS: &[&str] = &["suas", "cras", "creas", "sdsdh"];
+    if has_acronym_token(&id_l, SUAS_ACRONYMS)
+        || has_acronym_token(&name_l, SUAS_ACRONYMS)
+        || id_l.contains("centro_pop")
+        || id_l.contains("centro-pop")
+        || name_l.contains("centro pop")
         || name_l.contains("desenvolvimento social")
         || name_l.contains("assistencia social")
+        || name_l.contains("assistência social")
     {
         return MediatedEntityKind::Suas;
     }
+
     MediatedEntityKind::Osc
 }
 
@@ -401,14 +450,21 @@ pub fn evaluate_qualified_collective_mediation(
     cfg: AlgedoniaConfig,
 ) -> (&'static str, bool) {
     let elig = evaluate_mediated_halt_eligibility(claims, citizen_corroborations, cfg);
-    let has_external_guarantor = claims
+    let mut distinct_external: BTreeSet<(String, String)> = BTreeSet::new();
+    for claim in claims {
+        if claim.kind == MediatedEntityKind::ExternalGuarantor {
+            let entity_id = claim.entity_id.trim().to_ascii_lowercase();
+            if !entity_id.is_empty() {
+                let municipality_id = claim.municipality_id.trim().to_ascii_lowercase();
+                distinct_external.insert((entity_id, municipality_id));
+            }
+        }
+    }
+    let external_count = distinct_external.len();
+    let has_external_guarantor = external_count >= 1;
+    let has_osc = claims
         .iter()
-        .any(|c| c.kind == MediatedEntityKind::ExternalGuarantor);
-    let has_osc = claims.iter().any(|c| c.kind == MediatedEntityKind::Osc);
-    let external_count = claims
-        .iter()
-        .filter(|c| c.kind == MediatedEntityKind::ExternalGuarantor)
-        .count();
+        .any(|c| c.kind == MediatedEntityKind::Osc && !c.entity_id.trim().is_empty());
     let collective_qualified =
         elig.halt_eligible && ((has_osc && has_external_guarantor) || external_count >= 2);
     let tier = if collective_qualified || citizen_corroborations >= 1 {
@@ -701,5 +757,145 @@ mod tests {
             evaluate_qualified_collective_mediation(&collective, 0, 400_500, cfg);
         assert_eq!(tier, "alert_ready");
         assert!(suppressed);
+    }
+
+    #[test]
+    fn institutional_classification_tokenizes_acronyms_and_separates_regulators_and_councils() {
+        // Regulatory agencies are RegulatoryBody, never ExternalGuarantor.
+        assert_eq!(
+            MediatedEntityKind::parse("agencia_reguladora"),
+            Some(MediatedEntityKind::RegulatoryBody)
+        );
+        assert_eq!(
+            MediatedEntityKind::parse("regulatory_body"),
+            Some(MediatedEntityKind::RegulatoryBody)
+        );
+        assert_eq!(MediatedEntityKind::RegulatoryBody.as_str(), "regulatory_body");
+        assert_eq!(
+            classify_institutional_kind(Some("agencia_reguladora"), "arpe-pe", "ARPE"),
+            MediatedEntityKind::RegulatoryBody
+        );
+        assert_eq!(
+            classify_institutional_kind(None, "arpe-01", "Agência Reguladora de Pernambuco"),
+            MediatedEntityKind::RegulatoryBody
+        );
+
+        // TCM is ExternalGuarantor; policy councils map to PolicyCouncil.
+        assert_eq!(
+            MediatedEntityKind::parse("tcm"),
+            Some(MediatedEntityKind::ExternalGuarantor)
+        );
+        assert_eq!(
+            classify_institutional_kind(None, "tcm-ba", "TCM Bahia"),
+            MediatedEntityKind::ExternalGuarantor
+        );
+        for raw in [
+            "cms",
+            "cme",
+            "cmas",
+            "cmdca",
+            "condisi",
+            "conselho_setorial",
+            "conselho_usuarios",
+            "policy_council",
+        ] {
+            assert_eq!(
+                MediatedEntityKind::parse(raw),
+                Some(MediatedEntityKind::PolicyCouncil),
+                "expected PolicyCouncil for {raw}"
+            );
+        }
+        assert_eq!(MediatedEntityKind::PolicyCouncil.as_str(), "policy_council");
+        assert_eq!(
+            classify_institutional_kind(None, "condisi-yanomami", "CONDISI Yanomami"),
+            MediatedEntityKind::PolicyCouncil
+        );
+
+        // Substring false positives containing `mpe` must NOT match ExternalGuarantor.
+        assert_eq!(
+            classify_institutional_kind(None, "osc-imperatriz", "Associação de Imperatriz"),
+            MediatedEntityKind::Osc
+        );
+        assert_eq!(
+            classify_institutional_kind(None, "coletivo-competencia", "Fórum de Competencia Social"),
+            MediatedEntityKind::Osc
+        );
+        assert_eq!(
+            classify_institutional_kind(None, "rede-empenho", "Movimento de Empenho Comunitário"),
+            MediatedEntityKind::Osc
+        );
+
+        // Tokenized short acronyms still match ExternalGuarantor.
+        assert_eq!(
+            classify_institutional_kind(None, "mpf-ma", "Procuradoria em Imperatriz"),
+            MediatedEntityKind::ExternalGuarantor
+        );
+        assert_eq!(
+            classify_institutional_kind(None, "unit-01", "Atendimento DPE/PE"),
+            MediatedEntityKind::ExternalGuarantor
+        );
+    }
+
+    #[test]
+    fn qualified_collective_mediation_deduplicates_external_guarantors_by_entity_and_municipality() {
+        let cfg = AlgedoniaConfig::default();
+        // Duplicate claims from the same ExternalGuarantor (even alongside a SUAS claim that
+        // makes `halt_eligible == true`) must NOT satisfy `external_count >= 2`.
+        let duplicated_external = [
+            InstitutionalSourceClaim {
+                entity_id: String::from("suas-recife-1"),
+                kind: MediatedEntityKind::Suas,
+                municipality_id: String::from("br-pe-recife"),
+            },
+            InstitutionalSourceClaim {
+                entity_id: String::from("dpe-pe"),
+                kind: MediatedEntityKind::ExternalGuarantor,
+                municipality_id: String::from("br-pe-recife"),
+            },
+            InstitutionalSourceClaim {
+                entity_id: String::from("DPE-PE"),
+                kind: MediatedEntityKind::ExternalGuarantor,
+                municipality_id: String::from("br-pe-recife"),
+            },
+        ];
+        let (tier_dup, suppressed_dup) =
+            evaluate_qualified_collective_mediation(&duplicated_external, 0, 400_500, cfg);
+        assert_eq!(tier_dup, "mediated_institutional");
+        assert!(suppressed_dup);
+
+        // OSC + RegulatoryBody does NOT count as OSC + ExternalGuarantor.
+        let osc_plus_regulator = [
+            InstitutionalSourceClaim {
+                entity_id: String::from("org-ibura"),
+                kind: MediatedEntityKind::Osc,
+                municipality_id: String::from("br-pe-recife"),
+            },
+            InstitutionalSourceClaim {
+                entity_id: String::from("arpe-pe"),
+                kind: MediatedEntityKind::RegulatoryBody,
+                municipality_id: String::from("br-pe-recife"),
+            },
+        ];
+        let (tier_reg, _) =
+            evaluate_qualified_collective_mediation(&osc_plus_regulator, 0, 400_500, cfg);
+        assert_eq!(tier_reg, "mediated_institutional");
+
+        // Two distinct ExternalGuarantors qualify even without citizens.
+        let two_distinct_external = [
+            InstitutionalSourceClaim {
+                entity_id: String::from("dpe-pe"),
+                kind: MediatedEntityKind::ExternalGuarantor,
+                municipality_id: String::from("br-pe-recife"),
+            },
+            InstitutionalSourceClaim {
+                entity_id: String::from("tcm-ba"),
+                kind: MediatedEntityKind::ExternalGuarantor,
+                municipality_id: String::from("br-pe-recife"),
+            },
+        ];
+        let (tier_ok, suppressed_ok) =
+            evaluate_qualified_collective_mediation(&two_distinct_external, 0, 400_500, cfg);
+        assert_eq!(tier_ok, "alert_ready");
+        assert!(suppressed_ok);
     }
 }

@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use capiba_stoch::disclosure::{BindingAxisTag, CoddStatusTag, Level1Cue, RegimeTag};
 use capiba_stoch::math::epistemic::effective_sample;
 use capiba_stoch::math::paraconsistent::FdeState;
-use capiba_stoch::math::{CoddValue, UNIT, integer_root, kish_design_effect};
+use capiba_stoch::math::{CoddValue, ScaleKind, UNIT, integer_root, kish_design_effect};
 
 pub const SCALE: i64 = 1_000_000;
 pub const BASE_COLLAPSE_TERRITORY_PPM: i64 = 20_000;
@@ -18,10 +18,277 @@ pub const POP_EXPOSURE_ENTER_PPM: i64 = 100_000;
 pub const POP_EXPOSURE_EXIT_PPM: i64 = 50_000;
 pub const HUB_DEPENDENCY_ENTER_PPM: i64 = 250_000;
 pub const COVERAGE_KNOWN_FLOOR_PPM: i64 = 800_000;
+pub const COVERAGE_TAIL_FLOOR_PPM: i64 = 900_000;
 pub const BOUNDARY_FLOOR_PPM: i64 = 450_000;
 pub const INTERIOR_FLOOR_PPM: i64 = 750_000;
 pub const SIMPSON_THRESHOLD_PPM: i64 = 500_000;
 pub const PROVISIONAL_MANIFEST_MARGIN_PPM: i64 = 50_000;
+
+/// Canonical aggregation mode for territorial rollups (prevents silent clamping or scale distortion).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricAggregationMode {
+    /// Exact ratio of summed extensive numerators and denominators across leaves.
+    RatioOfSums {
+        numerator_key: &'static str,
+        denominator_key: &'static str,
+        unit_multiplier_ppm: i64,
+        clamp_to_unit: bool,
+    },
+    /// Intensive index weighted by an extensive base key with declared `x10_000` domain scale.
+    WeightedIntensiveIndex {
+        domain_max_x10000: i64,
+        weight_key: &'static str,
+        fallback_weight_key: &'static str,
+        clamp_to_unit: bool,
+    },
+    /// Extensive additive total across leaves.
+    ExtensiveSum {
+        unit_scale_x10000: i64,
+        missing_is_measured_zero_if_ingested: bool,
+    },
+}
+
+/// Canonical aggregation specification for a registered territorial metric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetricAggregationSpec {
+    pub metric_code: &'static str,
+    pub scale_kind: ScaleKind,
+    pub mode: MetricAggregationMode,
+    pub domain_scale_x10k: i64,
+    pub clamp_to_unit: bool,
+    pub missing_is_measured_zero_if_source_ingested: bool,
+}
+
+impl MetricAggregationSpec {
+    /// Returns `true` iff this specification's measurement scale permits cardinal aggregation.
+    #[must_use]
+    pub const fn permits_aggregation(self) -> bool {
+        self.scale_kind.permits_arithmetic_mean()
+    }
+}
+
+/// Canonical catalog of registered territorial rollup metrics.
+///
+/// Ordinal/nominal metrics (such as `capag_nota_score`) and unregistered codes are
+/// intentionally excluded so rollups fail closed instead of silently clamping raw values.
+pub const CANONICAL_METRIC_AGGREGATION_SPECS: &[MetricAggregationSpec] = &[
+    MetricAggregationSpec {
+        metric_code: "saneamento_adequado_pct",
+        scale_kind: ScaleKind::Ratio,
+        mode: MetricAggregationMode::WeightedIntensiveIndex {
+            domain_max_x10000: 1_000_000,
+            weight_key: "domicilios_ocupados",
+            fallback_weight_key: "populacao_total",
+            clamp_to_unit: true,
+        },
+        domain_scale_x10k: 1_000_000,
+        clamp_to_unit: true,
+        missing_is_measured_zero_if_source_ingested: false,
+    },
+    MetricAggregationSpec {
+        metric_code: "sinisa_agua_atendimento_pop_pct",
+        scale_kind: ScaleKind::Ratio,
+        mode: MetricAggregationMode::WeightedIntensiveIndex {
+            domain_max_x10000: 1_000_000,
+            weight_key: "populacao_total",
+            fallback_weight_key: "populacao_total",
+            clamp_to_unit: true,
+        },
+        domain_scale_x10k: 1_000_000,
+        clamp_to_unit: true,
+        missing_is_measured_zero_if_source_ingested: false,
+    },
+    MetricAggregationSpec {
+        metric_code: "sinisa_esgoto_atendimento_pop_pct",
+        scale_kind: ScaleKind::Ratio,
+        mode: MetricAggregationMode::WeightedIntensiveIndex {
+            domain_max_x10000: 1_000_000,
+            weight_key: "populacao_total",
+            fallback_weight_key: "populacao_total",
+            clamp_to_unit: true,
+        },
+        domain_scale_x10k: 1_000_000,
+        clamp_to_unit: true,
+        missing_is_measured_zero_if_source_ingested: false,
+    },
+    MetricAggregationSpec {
+        metric_code: "inep_escolas_esgoto_pct",
+        scale_kind: ScaleKind::Ratio,
+        mode: MetricAggregationMode::WeightedIntensiveIndex {
+            domain_max_x10000: 1_000_000,
+            weight_key: "inep_escolas_total",
+            fallback_weight_key: "populacao_total",
+            clamp_to_unit: true,
+        },
+        domain_scale_x10k: 1_000_000,
+        clamp_to_unit: true,
+        missing_is_measured_zero_if_source_ingested: false,
+    },
+    MetricAggregationSpec {
+        metric_code: "idhm",
+        scale_kind: ScaleKind::IntervalScale,
+        mode: MetricAggregationMode::WeightedIntensiveIndex {
+            domain_max_x10000: 10_000,
+            weight_key: "populacao_total",
+            fallback_weight_key: "populacao_total",
+            clamp_to_unit: true,
+        },
+        domain_scale_x10k: 10_000,
+        clamp_to_unit: true,
+        missing_is_measured_zero_if_source_ingested: false,
+    },
+    MetricAggregationSpec {
+        metric_code: "indice_gini",
+        scale_kind: ScaleKind::Ratio,
+        mode: MetricAggregationMode::WeightedIntensiveIndex {
+            domain_max_x10000: 10_000,
+            weight_key: "populacao_total",
+            fallback_weight_key: "populacao_total",
+            clamp_to_unit: true,
+        },
+        domain_scale_x10k: 10_000,
+        clamp_to_unit: true,
+        missing_is_measured_zero_if_source_ingested: false,
+    },
+    MetricAggregationSpec {
+        metric_code: "ideb_anos_iniciais",
+        scale_kind: ScaleKind::IntervalScale,
+        mode: MetricAggregationMode::WeightedIntensiveIndex {
+            domain_max_x10000: 100_000,
+            weight_key: "inep_matriculas_basica",
+            fallback_weight_key: "populacao_total",
+            clamp_to_unit: true,
+        },
+        domain_scale_x10k: 100_000,
+        clamp_to_unit: true,
+        missing_is_measured_zero_if_source_ingested: false,
+    },
+    MetricAggregationSpec {
+        metric_code: "ideb_anos_finais",
+        scale_kind: ScaleKind::IntervalScale,
+        mode: MetricAggregationMode::WeightedIntensiveIndex {
+            domain_max_x10000: 100_000,
+            weight_key: "inep_matriculas_basica",
+            fallback_weight_key: "populacao_total",
+            clamp_to_unit: true,
+        },
+        domain_scale_x10k: 100_000,
+        clamp_to_unit: true,
+        missing_is_measured_zero_if_source_ingested: false,
+    },
+    MetricAggregationSpec {
+        metric_code: "taxa_mortalidade_infantil",
+        scale_kind: ScaleKind::Ratio,
+        mode: MetricAggregationMode::RatioOfSums {
+            numerator_key: "sim_obitos_infantis",
+            denominator_key: "sinasc_nascidos_vivos",
+            unit_multiplier_ppm: 1_000_000,
+            clamp_to_unit: false,
+        },
+        domain_scale_x10k: 1_000_000,
+        clamp_to_unit: false,
+        missing_is_measured_zero_if_source_ingested: false,
+    },
+    MetricAggregationSpec {
+        metric_code: "pnae_agricultura_familiar_pct",
+        scale_kind: ScaleKind::Ratio,
+        mode: MetricAggregationMode::RatioOfSums {
+            numerator_key: "pnae_valor_agricultura_familiar_brl",
+            denominator_key: "pnae_valor_transferido_brl",
+            unit_multiplier_ppm: 1_000_000,
+            clamp_to_unit: false,
+        },
+        domain_scale_x10k: 1_000_000,
+        clamp_to_unit: false,
+        missing_is_measured_zero_if_source_ingested: false,
+    },
+    MetricAggregationSpec {
+        metric_code: "anatel_sombra_digital_flag",
+        scale_kind: ScaleKind::Ratio,
+        mode: MetricAggregationMode::RatioOfSums {
+            numerator_key: "pop_sombra",
+            denominator_key: "populacao_total",
+            unit_multiplier_ppm: 1_000_000,
+            clamp_to_unit: true,
+        },
+        domain_scale_x10k: 10_000,
+        clamp_to_unit: true,
+        missing_is_measured_zero_if_source_ingested: false,
+    },
+    MetricAggregationSpec {
+        metric_code: "populacao_total",
+        scale_kind: ScaleKind::Ratio,
+        mode: MetricAggregationMode::ExtensiveSum {
+            unit_scale_x10000: 10_000,
+            missing_is_measured_zero_if_ingested: false,
+        },
+        domain_scale_x10k: 10_000,
+        clamp_to_unit: false,
+        missing_is_measured_zero_if_source_ingested: false,
+    },
+    MetricAggregationSpec {
+        metric_code: "mte_lista_suja_empregadores_total",
+        scale_kind: ScaleKind::Ratio,
+        mode: MetricAggregationMode::ExtensiveSum {
+            unit_scale_x10000: 10_000,
+            missing_is_measured_zero_if_ingested: true,
+        },
+        domain_scale_x10k: 10_000,
+        clamp_to_unit: false,
+        missing_is_measured_zero_if_source_ingested: true,
+    },
+    MetricAggregationSpec {
+        metric_code: "emendas_cgu_pago_brl",
+        scale_kind: ScaleKind::Ratio,
+        mode: MetricAggregationMode::ExtensiveSum {
+            unit_scale_x10000: 10_000,
+            missing_is_measured_zero_if_ingested: true,
+        },
+        domain_scale_x10k: 10_000,
+        clamp_to_unit: false,
+        missing_is_measured_zero_if_source_ingested: true,
+    },
+];
+
+/// Looks up the canonical aggregation specification for a metric code.
+///
+/// Rejects ordinal/nominal metrics (e.g., `capag_nota_score`) and unregistered codes by returning `None`.
+#[must_use]
+pub fn lookup_metric_aggregation_spec(metric_code: &str) -> Option<MetricAggregationSpec> {
+    let trimmed = metric_code.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    CANONICAL_METRIC_AGGREGATION_SPECS
+        .iter()
+        .copied()
+        .find(|spec| spec.metric_code.eq_ignore_ascii_case(trimmed) && spec.permits_aggregation())
+}
+
+/// Canonical table of recent Brazilian municipal emancipation years by 7-digit IBGE code.
+pub const EMANCIPATION_YEAR_BY_IBGE: &[(&str, i64)] = &[
+    ("5101837", 2025), // Boa Esperança do Norte (MT)
+    ("1504752", 2013), // Mojuí dos Campos (PA)
+    ("5006275", 2013), // Paraíso das Águas (MS)
+    ("4212650", 2013), // Pescaria Brava (SC)
+    ("4314548", 2013), // Pinto Bandeira (RS)
+    ("4220000", 2013), // Balneário Rincão (SC)
+];
+
+/// Returns the municipal emancipation year for known post-2010 emancipated IBGE municipalities.
+#[must_use]
+pub fn emancipation_year_for_ibge(ibge_code: &str) -> Option<i64> {
+    let code = ibge_code.trim();
+    EMANCIPATION_YEAR_BY_IBGE
+        .iter()
+        .find_map(|&(ibge, year)| (ibge == code).then_some(year))
+}
+
+/// Returns `true` when `valid_year` precedes the official emancipation year of `ibge_code`.
+#[must_use]
+pub fn is_pre_emancipation_for_ibge(ibge_code: &str, valid_year: i64) -> bool {
+    emancipation_year_for_ibge(ibge_code).is_some_and(|year| valid_year < year)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionalScopeKind {
@@ -198,6 +465,21 @@ fn compute_gini_intra_ppm(sorted_nonneg: &[i64]) -> CoddValue {
     CoddValue::Known(i64::try_from(gini).unwrap_or(SCALE).clamp(0, SCALE))
 }
 
+#[inline]
+const fn is_eligible_observation(obs: &ChildMetricObservation) -> bool {
+    if obs.is_pre_emancipation {
+        return false;
+    }
+    match (obs.num, obs.den) {
+        (CoddValue::NotAskable, _)
+        | (_, CoddValue::NotAskable)
+        | (CoddValue::Inapplicable, _)
+        | (_, CoddValue::Inapplicable) => false,
+        (CoddValue::Known(_), CoddValue::Known(d)) if d <= 0 => false,
+        _ => true,
+    }
+}
+
 /// Aggregates child observations directly from atomic leaves without float arithmetic.
 #[must_use]
 pub fn compute_territorial_aggregate_envelope(
@@ -253,7 +535,13 @@ pub fn compute_territorial_aggregate_envelope(
                 n_inapplicable += 1;
             }
             _ => {
+                // Blackout rule: eligible ApplicableUnknown children still participate in
+                // paraconsistent FDE info-join and LPA2v evidence accumulation.
                 n_applicable_unknown += 1;
+                fde = fde.info_join(obs.fde);
+                lpa_mu_sum += i128::from(obs.lpa2v_mu.clamp(0, UNIT));
+                lpa_lam_sum += i128::from(obs.lpa2v_lambda.clamp(0, UNIT));
+                lpa_count += 1;
             }
         }
 
@@ -328,10 +616,12 @@ pub fn compute_territorial_aggregate_envelope(
         _ => false,
     };
 
-    let coverage_regression_alert =
-        prev_coverage_ppm.is_some_and(|prev| prev >= COVERAGE_KNOWN_FLOOR_PPM)
-            && eligible_universe > 0
-            && coverage_ppm < COVERAGE_KNOWN_FLOOR_PPM;
+    // Trigger coverage regression alert on BOTH step thresholds: 90% (MNAR tail gate) and 80% (Codd Known floor).
+    let coverage_regression_alert = eligible_universe > 0
+        && prev_coverage_ppm.is_some_and(|prev| {
+            (prev >= COVERAGE_TAIL_FLOOR_PPM && coverage_ppm < COVERAGE_TAIL_FLOOR_PPM)
+                || (prev >= COVERAGE_KNOWN_FLOOR_PPM && coverage_ppm < COVERAGE_KNOWN_FLOOR_PPM)
+        });
 
     let (intra_regional_leontief_floor_ppm, binding_child_index) = match leontief_floor {
         Some((v, idx)) => (CoddValue::Known(v), Some(idx)),
@@ -400,20 +690,20 @@ pub fn evaluate_adaptive_algedonic(
     let mut pop_elig: i128 = 0;
     let mut pop_vit: i128 = 0;
     let mut hub_contagion = false;
+    let mut observed_overdetermined: i64 = 0;
 
     for obs in children {
-        if obs.is_pre_emancipation
-            || matches!(obs.num, CoddValue::Inapplicable | CoddValue::NotAskable)
-            || matches!(obs.den, CoddValue::Inapplicable | CoddValue::NotAskable)
-        {
+        if !is_eligible_observation(obs) {
             continue;
         }
         let w = i128::from(obs.population.max(0));
         pop_elig += w;
-        if matches!(obs.num, CoddValue::Known(_))
-            && matches!(obs.den, CoddValue::Known(d) if d > 0)
-            && obs.vital_collapsed
-        {
+        if obs.fde == FdeState::Both {
+            observed_overdetermined += 1;
+        }
+        // Blackout rule: eligible children (including ApplicableUnknown) always propagate
+        // vital collapse and hub contagion so omitting official data cannot silence an alarm.
+        if obs.vital_collapsed {
             k_vit += 1;
             pop_vit += w;
             if obs.external_hub_dependency_ppm >= HUB_DEPENDENCY_ENTER_PPM {
@@ -438,10 +728,7 @@ pub fn evaluate_adaptive_algedonic(
 
     if n_elig >= 2 && pop_elig > 0 {
         for obs in children {
-            if obs.is_pre_emancipation
-                || matches!(obs.num, CoddValue::Inapplicable | CoddValue::NotAskable)
-                || matches!(obs.den, CoddValue::Inapplicable | CoddValue::NotAskable)
-            {
+            if !is_eligible_observation(obs) {
                 continue;
             }
             let w = i128::from(obs.population.max(0));
@@ -450,10 +737,7 @@ pub fn evaluate_adaptive_algedonic(
             } else {
                 n_interior += 1;
                 pop_interior += w;
-                if matches!(obs.num, CoddValue::Known(_))
-                    && matches!(obs.den, CoddValue::Known(d) if d > 0)
-                    && obs.vital_collapsed
-                {
+                if obs.vital_collapsed {
                     k_vit_interior += 1;
                     pop_vit_interior += w;
                 }
@@ -516,9 +800,12 @@ pub fn evaluate_adaptive_algedonic(
         (false, 0)
     };
 
+    // Decoupled from `tail_mnar_saturated` (90%): `coverage >= 800_000` stays `Known`,
+    // while `tail_mnar_saturated` only suppresses `p10_ppm`/`p90_ppm` and elevates at most
+    // to `ReversibleFractionalProbe` without dropping to `Quarantine`.
     let codd_status = if n_elig == 0 {
         CoddStatusTag::NotAskable
-    } else if envelope.coverage_ppm >= COVERAGE_KNOWN_FLOOR_PPM && !envelope.tail_mnar_saturated {
+    } else if envelope.coverage_ppm >= COVERAGE_KNOWN_FLOOR_PPM {
         CoddStatusTag::Known
     } else {
         CoddStatusTag::ApplicableUnknown
@@ -527,7 +814,8 @@ pub fn evaluate_adaptive_algedonic(
     let manski_lower_bound_breached =
         (n_elig > 0 && k_vit >= k_enter) || s_pop_ppm_lower >= POP_EXPOSURE_ENTER_PPM;
 
-    let overdetermined = input.overdetermined_units >= k_enter.max(1);
+    let effective_overdetermined = input.overdetermined_units.max(observed_overdetermined);
+    let overdetermined = effective_overdetermined >= k_enter.max(1);
 
     // Strict precedence: Quarantine > AlgedonicHalt under low coverage unless Manski lower bound breached
     let regime = if n_elig >= 2 && codd_status != CoddStatusTag::Known {
@@ -549,7 +837,7 @@ pub fn evaluate_adaptive_algedonic(
         let p10_mid = matches!(envelope.p10_ppm, CoddValue::Known(v) if v < INTERIOR_FLOOR_PPM);
         if floor_low || p10_low {
             RegimeTag::InwardAction
-        } else if p10_mid || envelope.simpson_reversal_alert {
+        } else if p10_mid || envelope.simpson_reversal_alert || envelope.tail_mnar_saturated {
             RegimeTag::ReversibleFractionalProbe
         } else {
             RegimeTag::NoAction
@@ -772,5 +1060,256 @@ mod tests {
         );
         assert!(!d_exit.algedonic);
         assert_eq!(d_exit.next_hysteresis_streak_epochs, 1);
+    }
+
+    #[test]
+    fn coverage_80_to_90_decoupled_from_quarantine_and_regression_fires_on_both_steps() {
+        // 20 eligible municipalities, 17 known (85% = 850_000 ppm):
+        // coverage >= 800_000 -> codd_status = Known, tail_mnar_saturated = true (>10% missing),
+        // p10/p90 suppressed to ApplicableUnknown, regime = ReversibleFractionalProbe (NOT Quarantine).
+        let mut children = Vec::with_capacity(20);
+        for i in 0..20 {
+            children.push(make_obs(i, 20_000, i < 17, 850, 1000, false));
+        }
+
+        // Regression across 90% step (95% -> 85%) fires coverage_regression_alert.
+        let env_from_95 = compute_territorial_aggregate_envelope(&children, Some(950_000));
+        assert_eq!(env_from_95.coverage_ppm, 850_000);
+        assert!(env_from_95.tail_mnar_saturated);
+        assert!(env_from_95.coverage_regression_alert);
+        assert_eq!(env_from_95.ratio_ppm, CoddValue::Known(850_000));
+        assert_eq!(env_from_95.p50_ppm, CoddValue::Known(850_000));
+        assert_eq!(env_from_95.p10_ppm, CoddValue::ApplicableUnknown);
+        assert_eq!(env_from_95.p90_ppm, CoddValue::ApplicableUnknown);
+
+        // Staying inside [80%, 90%) without crossing either step does not alert.
+        let env_within_band = compute_territorial_aggregate_envelope(&children, Some(880_000));
+        assert!(!env_within_band.coverage_regression_alert);
+
+        let decision_85 = evaluate_adaptive_algedonic(
+            &children,
+            &env_from_95,
+            &AdaptiveAlgedonicInput {
+                scope: RegionalScopeKind::ImmediateRegion,
+                p0_ppm: BASE_COLLAPSE_TERRITORY_PPM,
+                prev_algedonic: false,
+                hysteresis_streak_epochs: 0,
+                algedonic_rgi_cluster: false,
+                algedonic_uf_count: 0,
+                corporate_contagion_verified: false,
+                overdetermined_units: 0,
+                binding_axis: BindingAxisTag::Vital,
+            },
+        );
+        assert_eq!(decision_85.codd_status, CoddStatusTag::Known);
+        assert_eq!(decision_85.regime, RegimeTag::ReversibleFractionalProbe);
+
+        // Regression across 80% step (85% -> 75%) fires alert and drops to Quarantine.
+        let mut children_75 = Vec::with_capacity(20);
+        for i in 0..20 {
+            children_75.push(make_obs(i, 20_000, i < 15, 850, 1000, false));
+        }
+        let env_75 = compute_territorial_aggregate_envelope(&children_75, Some(850_000));
+        assert_eq!(env_75.coverage_ppm, 750_000);
+        assert!(env_75.tail_mnar_saturated);
+        assert!(env_75.coverage_regression_alert);
+        let decision_75 = evaluate_adaptive_algedonic(
+            &children_75,
+            &env_75,
+            &AdaptiveAlgedonicInput {
+                scope: RegionalScopeKind::ImmediateRegion,
+                p0_ppm: BASE_COLLAPSE_TERRITORY_PPM,
+                prev_algedonic: false,
+                hysteresis_streak_epochs: 0,
+                algedonic_rgi_cluster: false,
+                algedonic_uf_count: 0,
+                corporate_contagion_verified: false,
+                overdetermined_units: 0,
+                binding_axis: BindingAxisTag::Vital,
+            },
+        );
+        assert_eq!(decision_75.codd_status, CoddStatusTag::ApplicableUnknown);
+        assert_eq!(decision_75.regime, RegimeTag::Quarantine);
+    }
+
+    #[test]
+    fn blackout_applicable_unknown_propagates_fde_lpa2v_vital_collapse_interior_and_hub_contagion() {
+        // 15 eligible municipalities: #0 is a healthy primate capital (>25% pop),
+        // #1 and #2 are interior municipalities in statistical blackout (`ApplicableUnknown`)
+        // experiencing vital collapse + FdeState::Both + external hub dependency.
+        // Plus #15 is pre-emancipation and #16 is Inapplicable (must stay excluded).
+        let mut children = Vec::with_capacity(17);
+        children.push(make_obs(0, 1_000_000, true, 900, 1000, false));
+        for i in 1..15 {
+            if i <= 2 {
+                let mut blackout = make_obs(i, 30_000, false, 0, 0, true);
+                blackout.fde = FdeState::Both;
+                blackout.lpa2v_mu = 0;
+                blackout.lpa2v_lambda = UNIT;
+                blackout.external_hub_dependency_ppm = HUB_DEPENDENCY_ENTER_PPM;
+                children.push(blackout);
+            } else {
+                children.push(make_obs(i, 30_000, true, 850, 1000, false));
+            }
+        }
+        let mut pre_emanc = make_obs(15, 500_000, false, 0, 0, true);
+        pre_emanc.is_pre_emancipation = true;
+        pre_emanc.fde = FdeState::Both;
+        children.push(pre_emanc);
+
+        let mut inapp = make_obs(16, 500_000, false, 0, 0, true);
+        inapp.num = CoddValue::Inapplicable;
+        inapp.den = CoddValue::Inapplicable;
+        inapp.fde = FdeState::Both;
+        children.push(inapp);
+
+        let env = compute_territorial_aggregate_envelope(&children, None);
+        assert_eq!(env.eligible_universe, 15);
+        assert_eq!(env.n_known, 13);
+        assert_eq!(env.n_applicable_unknown, 2);
+        assert_eq!(env.n_not_askable, 1);
+        assert_eq!(env.n_inapplicable, 1);
+        assert_eq!(env.fde, FdeState::Both);
+        // 13 known (mu=800k, lam=100k) + 2 blackout (mu=0, lam=1_000k) over 15 eligible
+        assert_eq!(env.lpa2v_mu, (13 * 800_000) / 15);
+        assert_eq!(env.lpa2v_lambda, (13 * 100_000 + 2 * UNIT) / 15);
+
+        let decision = evaluate_adaptive_algedonic(
+            &children,
+            &env,
+            &AdaptiveAlgedonicInput {
+                scope: RegionalScopeKind::State,
+                p0_ppm: BASE_COLLAPSE_TERRITORY_PPM,
+                prev_algedonic: false,
+                hysteresis_streak_epochs: 0,
+                algedonic_rgi_cluster: false,
+                algedonic_uf_count: 0,
+                corporate_contagion_verified: false,
+                overdetermined_units: 0,
+                binding_axis: BindingAxisTag::Vital,
+            },
+        );
+        assert_eq!(decision.k_vit, 2);
+        assert!(decision.s_pop_ppm_lower > 0);
+        assert!(decision.algedonic_interior);
+        assert!(decision.algedonic_hub_contagion);
+        assert!(decision.algedonic);
+        assert_eq!(decision.regime, RegimeTag::AlgedonicHalt);
+    }
+
+    #[test]
+    fn metric_aggregation_spec_catalog_and_emancipation_years_are_canonical() {
+        let saneamento = lookup_metric_aggregation_spec("saneamento_adequado_pct").expect("saneamento");
+        assert_eq!(saneamento.domain_scale_x10k, 1_000_000);
+        assert!(matches!(
+            saneamento.mode,
+            MetricAggregationMode::WeightedIntensiveIndex {
+                domain_max_x10000: 1_000_000,
+                weight_key: "domicilios_ocupados",
+                ..
+            }
+        ));
+
+        for code in [
+            "sinisa_agua_atendimento_pop_pct",
+            "sinisa_esgoto_atendimento_pop_pct",
+            "inep_escolas_esgoto_pct",
+        ] {
+            let spec = lookup_metric_aggregation_spec(code).expect(code);
+            assert_eq!(spec.domain_scale_x10k, 1_000_000);
+            assert!(spec.clamp_to_unit);
+            assert!(spec.permits_aggregation());
+        }
+
+        for code in ["idhm", "indice_gini"] {
+            let spec = lookup_metric_aggregation_spec(code).expect(code);
+            assert_eq!(spec.domain_scale_x10k, 10_000);
+            assert!(matches!(
+                spec.mode,
+                MetricAggregationMode::WeightedIntensiveIndex {
+                    domain_max_x10000: 10_000,
+                    ..
+                }
+            ));
+        }
+
+        for code in ["ideb_anos_iniciais", "ideb_anos_finais"] {
+            let spec = lookup_metric_aggregation_spec(code).expect(code);
+            assert_eq!(spec.domain_scale_x10k, 100_000);
+            assert!(matches!(
+                spec.mode,
+                MetricAggregationMode::WeightedIntensiveIndex {
+                    domain_max_x10000: 100_000,
+                    weight_key: "inep_matriculas_basica",
+                    ..
+                }
+            ));
+        }
+
+        let mort = lookup_metric_aggregation_spec("taxa_mortalidade_infantil").expect("mort");
+        assert!(!mort.clamp_to_unit);
+        assert!(matches!(
+            mort.mode,
+            MetricAggregationMode::RatioOfSums {
+                numerator_key: "sim_obitos_infantis",
+                denominator_key: "sinasc_nascidos_vivos",
+                clamp_to_unit: false,
+                ..
+            }
+        ));
+
+        let pnae = lookup_metric_aggregation_spec("pnae_agricultura_familiar_pct").expect("pnae");
+        assert!(!pnae.clamp_to_unit);
+        assert!(matches!(
+            pnae.mode,
+            MetricAggregationMode::RatioOfSums {
+                clamp_to_unit: false,
+                ..
+            }
+        ));
+
+        let sombra = lookup_metric_aggregation_spec("anatel_sombra_digital_flag").expect("sombra");
+        assert!(sombra.clamp_to_unit);
+        assert!(matches!(
+            sombra.mode,
+            MetricAggregationMode::RatioOfSums {
+                clamp_to_unit: true,
+                ..
+            }
+        ));
+
+        let pop = lookup_metric_aggregation_spec("populacao_total").expect("pop");
+        assert!(!pop.missing_is_measured_zero_if_source_ingested);
+        assert!(matches!(pop.mode, MetricAggregationMode::ExtensiveSum { .. }));
+
+        let mte = lookup_metric_aggregation_spec("mte_lista_suja_empregadores_total").expect("mte");
+        assert!(mte.missing_is_measured_zero_if_source_ingested);
+        assert!(matches!(
+            mte.mode,
+            MetricAggregationMode::ExtensiveSum {
+                missing_is_measured_zero_if_ingested: true,
+                ..
+            }
+        ));
+
+        let emendas = lookup_metric_aggregation_spec("emendas_cgu_pago_brl").expect("emendas");
+        assert!(emendas.missing_is_measured_zero_if_source_ingested);
+
+        // Ordinal and unknown metrics must be rejected
+        assert!(lookup_metric_aggregation_spec("capag_nota_score").is_none());
+        assert!(lookup_metric_aggregation_spec("cobertura_esgotamento").is_none());
+        assert!(lookup_metric_aggregation_spec("metric_desconhecida").is_none());
+        assert!(lookup_metric_aggregation_spec("").is_none());
+
+        // Canonical emancipation years
+        assert_eq!(emancipation_year_for_ibge("5101837"), Some(2025));
+        assert!(is_pre_emancipation_for_ibge("5101837", 2024));
+        assert!(!is_pre_emancipation_for_ibge("5101837", 2025));
+        for code_2013 in ["1504752", "5006275", "4212650", "4314548", "4220000"] {
+            assert_eq!(emancipation_year_for_ibge(code_2013), Some(2013));
+            assert!(is_pre_emancipation_for_ibge(code_2013, 2012));
+            assert!(!is_pre_emancipation_for_ibge(code_2013, 2013));
+        }
+        assert_eq!(emancipation_year_for_ibge("2611606"), None);
     }
 }

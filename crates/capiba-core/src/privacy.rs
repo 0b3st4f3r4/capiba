@@ -27,6 +27,38 @@ pub const fn requires_small_cell_suppression(population_total: Option<i64>, cell
     small_pop || cell_count < MIN_SIGNAL_DISCLOSURE_K
 }
 
+/// Fail-closed small-cell disclosure guard aware of territorial granularity.
+///
+/// Always suppresses (`true`) when:
+/// - `territory_level` is sub-municipal (`census_tract`, `neighborhood`, `rpa_or_district`, `custom_zone`),
+/// - `population_total` is `None` for any level other than `country`, `state`, or `macroregion`,
+/// - `population_total` is `< MIN_SMALL_CELL_POP` (`5_000`), or
+/// - `eligible_cell_count` is `< MIN_SIGNAL_DISCLOSURE_K` (`5`).
+#[must_use]
+pub fn requires_small_cell_suppression_for_level(
+    population_total: Option<i64>,
+    eligible_cell_count: i64,
+    territory_level: Option<&str>,
+) -> bool {
+    let level_norm = territory_level.map(|lvl| lvl.trim().to_ascii_lowercase());
+    let is_sub_municipal = matches!(
+        level_norm.as_deref(),
+        Some("census_tract" | "neighborhood" | "rpa_or_district" | "custom_zone")
+    );
+    if is_sub_municipal {
+        return true;
+    }
+    let is_macro_or_higher = matches!(
+        level_norm.as_deref(),
+        Some("country" | "state" | "macroregion")
+    );
+    let small_or_unknown_pop = match population_total {
+        Some(p) => p < MIN_SMALL_CELL_POP,
+        None => !is_macro_or_higher,
+    };
+    small_or_unknown_pop || eligible_cell_count < MIN_SIGNAL_DISCLOSURE_K
+}
+
 const ABSOLUTE_BLOCK_TERMS: &[&str] = &[
     "abuso sexual",
     "abuso infantil",
@@ -577,5 +609,38 @@ mod tests {
         assert!(requires_small_cell_suppression(Some(4_999), 10));
         assert!(requires_small_cell_suppression(Some(50_000), 4));
         assert!(!requires_small_cell_suppression(Some(5_000), 5));
+        assert!(!requires_small_cell_suppression(None, 5));
+    }
+
+    #[test]
+    fn small_cell_suppression_for_level_fails_closed_on_sub_municipal_and_unknown_population() {
+        // Sub-municipal levels always suppress regardless of population or signal count.
+        for level in ["census_tract", "neighborhood", "rpa_or_district", "custom_zone"] {
+            assert!(
+                requires_small_cell_suppression_for_level(Some(500_000), 100, Some(level)),
+                "sub-municipal level '{level}' must fail closed"
+            );
+        }
+        assert!(requires_small_cell_suppression_for_level(
+            Some(500_000),
+            100,
+            Some("  Neighborhood ")
+        ));
+
+        // Missing population fails closed for municipality, regional, or unspecified levels.
+        assert!(requires_small_cell_suppression_for_level(None, 50, Some("municipality")));
+        assert!(requires_small_cell_suppression_for_level(None, 50, Some("immediate_region")));
+        assert!(requires_small_cell_suppression_for_level(None, 50, None));
+
+        // Country/state/macroregion may omit population_total, still enforcing k >= 5.
+        for macro_level in ["country", "state", "macroregion"] {
+            assert!(!requires_small_cell_suppression_for_level(None, 5, Some(macro_level)));
+            assert!(requires_small_cell_suppression_for_level(None, 4, Some(macro_level)));
+        }
+
+        // Municipality with known population enforces < 5_000 and k < 5.
+        assert!(requires_small_cell_suppression_for_level(Some(4_999), 10, Some("municipality")));
+        assert!(requires_small_cell_suppression_for_level(Some(5_000), 4, Some("municipality")));
+        assert!(!requires_small_cell_suppression_for_level(Some(5_000), 5, Some("municipality")));
     }
 }

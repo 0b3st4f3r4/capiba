@@ -648,6 +648,30 @@ struct CachedLocalCollection {
     bm25_index: InvertedBm25Index,
 }
 
+const RESPONSES_AND_S3STAR_ALLOWED_PREFIXES: &[&str] = &[
+    "s3:",
+    "s3star:",
+    "equiv:",
+    "omission:",
+    "resolution_confirmed:",
+    "contest_delta_zero:",
+];
+
+fn validate_responses_and_s3star_chunk(chunk: &SanitizedVectorChunk) -> LakehouseResult<()> {
+    let ref_low = chunk.source_ref_id.trim().to_ascii_lowercase();
+    let allowed_prefix = RESPONSES_AND_S3STAR_ALLOWED_PREFIXES
+        .iter()
+        .any(|prefix| ref_low.starts_with(prefix));
+    let verified_provenance = chunk.provenance != EvidenceProvenanceClass::UnverifiedLead;
+    if !allowed_prefix || !verified_provenance {
+        return Err(LakehouseError::BadRequest(format!(
+            "Guarda anti-circularidade (allowlist estrita) em ResponsesAndS3Star rejeitou '{}': requer prefixo auditado (s3:/s3star:/equiv:/omission:/resolution_confirmed:/contest_delta_zero:) e proveniência verificada.",
+            chunk.source_ref_id
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct LocalHybridVectorStore {
     root_dir: PathBuf,
@@ -774,19 +798,7 @@ impl LocalHybridVectorStore {
             .collect();
         for (chunk, vec) in chunks.iter().zip(vectors.iter()) {
             if collection == VectorCollection::ResponsesAndS3Star {
-                let ref_low = chunk.source_ref_id.trim().to_ascii_lowercase();
-                let unverified = chunk.provenance == EvidenceProvenanceClass::UnverifiedLead;
-                let circular_source = (ref_low.starts_with("wiki:")
-                    || ref_low.starts_with("city_wiki:")
-                    || ref_low.starts_with("authority_response:"))
-                    && !ref_low.contains("s3star")
-                    && chunk.provenance != EvidenceProvenanceClass::OfficialPrimary;
-                if unverified || circular_source {
-                    return Err(LakehouseError::BadRequest(format!(
-                        "Guarda anti-circularidade em ResponsesAndS3Star rejeitou '{}': requer S3*/OfficialPrimary independente.",
-                        chunk.source_ref_id
-                    )));
-                }
+                validate_responses_and_s3star_chunk(chunk)?;
             }
             let mut v_norm = vec.clone();
             if spec.normalized_l2 {
@@ -900,19 +912,7 @@ impl LocalHybridVectorStore {
         let mut by_id: BTreeMap<String, StoredVectorRecord> = BTreeMap::new();
         for (chunk, vec) in chunks.iter().zip(vectors.iter()) {
             if collection == VectorCollection::ResponsesAndS3Star {
-                let ref_low = chunk.source_ref_id.trim().to_ascii_lowercase();
-                let unverified = chunk.provenance == EvidenceProvenanceClass::UnverifiedLead;
-                let circular_source = (ref_low.starts_with("wiki:")
-                    || ref_low.starts_with("city_wiki:")
-                    || ref_low.starts_with("authority_response:"))
-                    && !ref_low.contains("s3star")
-                    && chunk.provenance != EvidenceProvenanceClass::OfficialPrimary;
-                if unverified || circular_source {
-                    return Err(LakehouseError::BadRequest(format!(
-                        "Guarda anti-circularidade em ResponsesAndS3Star rejeitou '{}': requer S3*/OfficialPrimary independente.",
-                        chunk.source_ref_id
-                    )));
-                }
+                validate_responses_and_s3star_chunk(chunk)?;
             }
             let mut v_norm = vec.clone();
             if new_spec.normalized_l2 {
@@ -2096,6 +2096,118 @@ mod tests {
                 .upsert_chunks_sync(VectorCollection::ResponsesAndS3Star, emb.spec(), &[s3_audit], &[v_ok])
                 .unwrap(),
             1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn responses_and_s3star_enforces_strict_positive_allowlist_on_upsert_and_reindex() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "capiba_vec_allowlist_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = LocalHybridVectorStore::new(dir.clone());
+        let emb = DeterministicHashEmbedder::new(64);
+        let emb2 = DeterministicHashEmbedder::new(128);
+
+        let make_chunk = |id: &str, ref_id: &str, prov: EvidenceProvenanceClass| {
+            SanitizedVectorChunk::from_official_public_text(
+                String::from(id),
+                String::from(ref_id),
+                sha256_hex(id.as_bytes()),
+                Some(String::from("br-pe-recife")),
+                Some(String::from("PE")),
+                Some(String::from("saude")),
+                Some(2026),
+                "Registro de auditoria territorial independente em unidade de saude municipal",
+                prov,
+            )
+            .unwrap()
+        };
+
+        // Rejected cases (including bypass attempt `authority_response:s3star_stub` with OfficialPrimary)
+        let rejected = [
+            ("rej1", "authority_response:s3star_stub", EvidenceProvenanceClass::OfficialPrimary),
+            ("rej2", "sig_logged:101", EvidenceProvenanceClass::CorroboratedField),
+            ("rej3", "response_under_review:202", EvidenceProvenanceClass::CorroboratedField),
+            ("rej4", "protocol_only:303", EvidenceProvenanceClass::OfficialPrimary),
+            ("rej5", "curation_draft:404", EvidenceProvenanceClass::OfficialPrimary),
+            ("rej6", "city_wiki:br-pe-recife", EvidenceProvenanceClass::OfficialPrimary),
+            ("rej7", "s3:audit_unverified", EvidenceProvenanceClass::UnverifiedLead),
+            ("rej8", "s3star:audit_unverified", EvidenceProvenanceClass::UnverifiedLead),
+        ];
+        for (id, ref_id, prov) in rejected {
+            let ch = make_chunk(id, ref_id, prov);
+            let v1 = emb.embed_sync(ch.text());
+            assert!(
+                store
+                    .upsert_chunks_sync(
+                        VectorCollection::ResponsesAndS3Star,
+                        emb.spec(),
+                        std::slice::from_ref(&ch),
+                        &[v1],
+                    )
+                    .is_err(),
+                "upsert must reject {ref_id} ({prov:?})"
+            );
+            let v2 = emb2.embed_sync(ch.text());
+            assert!(
+                store
+                    .reindex_collection_sync(
+                        VectorCollection::ResponsesAndS3Star,
+                        emb2.spec(),
+                        &[ch],
+                        &[v2],
+                    )
+                    .is_err(),
+                "reindex must reject {ref_id} ({prov:?})"
+            );
+        }
+
+        // Accepted allowlist prefixes (including uppercase `S3:` used by `lakehouse_sync.rs`)
+        let accepted = [
+            ("ok_s3", "S3:aud-001", EvidenceProvenanceClass::CorroboratedField),
+            ("ok_s3star", "  s3star:aud-002 ", EvidenceProvenanceClass::CorroboratedField),
+            ("ok_equiv", "equiv:cert-003", EvidenceProvenanceClass::OfficialPrimary),
+            ("ok_omission", "omission:om-004", EvidenceProvenanceClass::OfficialPrimary),
+            ("ok_res", "resolution_confirmed:res-005", EvidenceProvenanceClass::CorroboratedField),
+            ("ok_cdz", "contest_delta_zero:cdz-006", EvidenceProvenanceClass::CorroboratedField),
+        ];
+        let ok_chunks: Vec<SanitizedVectorChunk> = accepted
+            .iter()
+            .map(|&(id, ref_id, prov)| make_chunk(id, ref_id, prov))
+            .collect();
+        let ok_vecs1: Vec<Vec<f32>> = ok_chunks.iter().map(|c| emb.embed_sync(c.text())).collect();
+        assert_eq!(
+            store
+                .upsert_chunks_sync(
+                    VectorCollection::ResponsesAndS3Star,
+                    emb.spec(),
+                    &ok_chunks,
+                    &ok_vecs1,
+                )
+                .unwrap(),
+            1
+        );
+
+        let ok_vecs2: Vec<Vec<f32>> = ok_chunks.iter().map(|c| emb2.embed_sync(c.text())).collect();
+        assert_eq!(
+            store
+                .reindex_collection_sync(
+                    VectorCollection::ResponsesAndS3Star,
+                    emb2.spec(),
+                    &ok_chunks,
+                    &ok_vecs2,
+                )
+                .unwrap(),
+            2
         );
 
         let _ = std::fs::remove_dir_all(&dir);
