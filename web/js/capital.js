@@ -3,6 +3,7 @@
 import { $, nav, renderErrorState, renderPaginatedList, renderSkeletonRows, showToast, state } from "./state.js";
 import { escapeHtml, formatBrl, formatMathHtml, formatNumber, shortHash } from "./format.js";
 import { apiRequest } from "./api.js";
+import { isPlainGuideActive } from "./accessibility.js";
 import {
   buildS3StarAuditMessage,
   getOrCreateEligibilityPass,
@@ -12,6 +13,232 @@ import {
 } from "./device-crypto.js";
 
 const MIN_CONTRACTS_FOR_CONCENTRATION = 5;
+let latestFiscalTrailState = null;
+
+function formatPpmPct(ppm) {
+  if (ppm === null || ppm === undefined || !Number.isFinite(Number(ppm))) return "—";
+  return `${(Number(ppm) / 10000).toFixed(1)}%`;
+}
+
+function normalizeEdgeKind(raw) {
+  const s = String(raw || "").trim();
+  if (s === "DeterministicKey" || s === "deterministic_key") return "DeterministicKey";
+  if (s === "StructuralAffiliation" || s === "structural_affiliation") return "StructuralAffiliation";
+  if (s === "FungiblePool" || s === "fungible_pool") return "FungiblePool";
+  if (s === "OpaqueGap" || s === "opaque_gap") return "OpaqueGap";
+  return s || "OpaqueGap";
+}
+
+function renderClientelismBadgeHtml(clientelism, auditMode) {
+  if (clientelism === null || clientelism === undefined) return "";
+  const isObj = typeof clientelism === "object";
+  const triggered = isObj ? Boolean(clientelism.alert ?? clientelism.clientelism_risk_alert) : Boolean(clientelism);
+  if (!triggered && !isObj) return "";
+
+  const techParts = [];
+  if (auditMode && isObj) {
+    if (clientelism.electoral_hhi_10000 != null) {
+      techParts.push(`HHI ${formatNumber(clientelism.electoral_hhi_10000)}/10.000`);
+    }
+    if (clientelism.discretionary_rcl_ratio_ppm != null) {
+      techParts.push(`Emendas/RCL ${formatPpmPct(clientelism.discretionary_rcl_ratio_ppm)}`);
+    }
+    if (clientelism.has_opaque_gap_or_s3star) {
+      techParts.push("OpaqueGap/S3*");
+    }
+  }
+  const techSuffix = techParts.length ? ` (${techParts.join(" · ")})` : "";
+  if (triggered) {
+    const label = auditMode
+      ? `clientelism_risk_alert ativo${techSuffix}`
+      : "Alerta: verba sem detalhe concentrada em área com poucos competidores";
+    return `<span class="badge badge-danger">${escapeHtml(label)}</span>`;
+  }
+  const okLabel = auditMode
+    ? `clientelism_risk_alert: sem ocorrência${techSuffix}`
+    : "Sem alerta de concentração eleitoral com verba opaca";
+  return `<span class="badge badge-success">${escapeHtml(okLabel)}</span>`;
+}
+
+function renderRegulatoryInertiaBadgesHtml(inertia, auditMode) {
+  if (!inertia) return "";
+  const isObj = typeof inertia === "object";
+  const gateTriggered = isObj
+    ? Boolean(inertia.parallel_gate_triggered || inertia.regulatory_inertia_active)
+    : Boolean(inertia);
+  const tariffStress = isObj && Boolean(inertia.tariff_hike_under_stress_flag);
+  const badges = [];
+
+  if (gateTriggered) {
+    const tech =
+      auditMode && isObj
+        ? ` (Gate S1→S2/S3: ${inertia.regulator_s3_divergences ?? 0} div. S3* · SLA máx. ${inertia.max_response_sla_days ?? 0}d${inertia.protelatory_response_ppm != null ? ` · protelatórias ${formatPpmPct(inertia.protelatory_response_ppm)}` : ""}${inertia.fine_collection_ppm != null ? ` · multas cobradas ${formatPpmPct(inertia.fine_collection_ppm)}` : ""})`
+        : "";
+    badges.push(
+      `<span class="badge badge-danger">${escapeHtml(
+        auditMode
+          ? `Inércia regulatória ativa${tech}`
+          : "Órgão regulador sem resposta no prazo — encaminhado direto aos órgãos de controle"
+      )}</span>`
+    );
+  } else if (isObj) {
+    const tech = auditMode
+      ? ` (${inertia.regulator_s3_divergences ?? 0} div. S3* · SLA máx. ${inertia.max_response_sla_days ?? 0}d)`
+      : "";
+    badges.push(
+      `<span class="badge badge-primary">${escapeHtml(
+        auditMode ? `Inércia regulatória: normal${tech}` : "Reguladora respondendo dentro do prazo"
+      )}</span>`
+    );
+  }
+
+  if (tariffStress) {
+    badges.push(
+      `<span class="badge badge-danger">${escapeHtml(
+        auditMode
+          ? "tariff_hike_under_stress_flag: reajuste tarifário sob estresse"
+          : "Aumento de tarifa durante crise no serviço"
+      )}</span>`
+    );
+  }
+  return badges.join(" ");
+}
+
+function renderFiscalFlowTrailBanner(trailState) {
+  const bannerEl = $("#capital-fiscal-trail-banner");
+  if (!bannerEl) return;
+  if (!trailState) {
+    bannerEl.hidden = true;
+    bannerEl.innerHTML = "";
+    return;
+  }
+
+  const auditMode = !isPlainGuideActive();
+  const edges = Array.isArray(trailState.fiscalFlowEdges) ? trailState.fiscalFlowEdges : [];
+  const summary = trailState.fiscalFlowSummary || null;
+  const deterministicEdges = edges.filter((e) => normalizeEdgeKind(e.edge_kind) === "DeterministicKey");
+  const nonCausalEdges = edges.filter((e) => normalizeEdgeKind(e.edge_kind) !== "DeterministicKey");
+  const fungibleOrOpaqueEdges = nonCausalEdges.filter((e) => {
+    const k = normalizeEdgeKind(e.edge_kind);
+    return k === "FungiblePool" || k === "OpaqueGap";
+  });
+  const structuralEdges = nonCausalEdges.filter(
+    (e) => normalizeEdgeKind(e.edge_kind) === "StructuralAffiliation"
+  );
+
+  const detCount = summary?.deterministic_edges ?? deterministicEdges.length;
+  const nonCausalCount =
+    summary != null
+      ? Number(summary.fungible_pool_edges || 0) + Number(summary.opaque_gap_edges || 0)
+      : fungibleOrOpaqueEdges.length;
+
+  const detCents =
+    summary?.deterministic_weight_cents != null
+      ? Number(summary.deterministic_weight_cents)
+      : deterministicEdges.reduce((acc, e) => acc + Math.max(0, Number(e.weight_cents || 0)), 0);
+
+  const clientelismBadge = renderClientelismBadgeHtml(trailState.clientelismAlert, auditMode);
+  const inertiaBadges = renderRegulatoryInertiaBadgesHtml(trailState.regulatoryInertia, auditMode);
+
+  const renderEdgeRow = (e, isDeterministic) => {
+    const kind = normalizeEdgeKind(e.edge_kind);
+    const kindBadge = auditMode
+      ? `<span class="badge ${isDeterministic ? "badge-primary" : "badge-gold"}">${escapeHtml(kind)}</span>`
+      : `<span class="badge ${isDeterministic ? "badge-primary" : "badge-muted"}">${isDeterministic ? "Vínculo direto" : "Verba geral / sem vínculo direto"}</span>`;
+    const amountHtml = isDeterministic
+      ? ` · <strong>${escapeHtml(formatBrl(Number(e.weight_cents || 0) / 100))}</strong>`
+      : "";
+    const techLine = auditMode
+      ? `<div class="item-meta mono">ID: ${escapeHtml(e.id || "—")}${e.contract_id ? ` · contrato: ${escapeHtml(e.contract_id)}` : ""}${e.cnpj_root_8 ? ` · raiz8: ${escapeHtml(e.cnpj_root_8)}` : ""}${e.evidence_ref ? ` · ref: ${escapeHtml(e.evidence_ref)}` : ""}</div>`
+      : "";
+    return `
+      <li class="item-row">
+        <div class="item-head">
+          <strong>${escapeHtml(e.source_node_id || e.source_node_type || "Origem")} &rarr; ${escapeHtml(e.target_node_id || e.target_node_type || "Destino")}</strong>
+          ${kindBadge}
+        </div>
+        <div class="item-meta">
+          ${escapeHtml(e.source_name || "Fonte oficial")} (${escapeHtml(e.fiscal_year || "—")})${amountHtml}
+        </div>
+        ${techLine}
+      </li>
+    `;
+  };
+
+  bannerEl.hidden = false;
+  bannerEl.innerHTML = `
+    <div class="item-head">
+      <div>
+        <strong>${escapeHtml(
+          auditMode
+            ? "Trilha Fiscal Epistêmica (fiscal_flow_edges) & Alertas de Captura"
+            : "De onde vem o dinheiro e o que tem ligação direta comprovada"
+        )}</strong>
+        <p class="item-meta u-m-0">
+          ${escapeHtml(
+            auditMode
+              ? "Separação normativa entre arestas causais somáveis (DeterministicKey) e contexto orçamentário fungível/opaco (FungiblePool / OpaqueGap)."
+              : "Separamos o que tem ligação direta comprovada com um contrato daquilo que é verba geral do orçamento, para evitar conclusões erradas."
+          )}
+        </p>
+      </div>
+      <div class="chip-list u-m-0">
+        ${clientelismBadge}
+        ${inertiaBadges}
+      </div>
+    </div>
+
+    ${
+      auditMode && summary
+        ? `<div class="chip-list u-mt-xs">
+            <span class="badge badge-primary">Total somável (DeterministicKey): ${escapeHtml(formatBrl(detCents / 100))}</span>
+            <span class="badge badge-muted">hub_capture_ratio: ${escapeHtml(formatPpmPct(summary.hub_capture_ratio_ppm))}</span>
+            ${summary.top_hub_node_key ? `<span class="badge badge-muted mono">top_hub: ${escapeHtml(summary.top_hub_node_key)}</span>` : ""}
+          </div>`
+        : ""
+    }
+
+    <div class="fiscal-trail-grid">
+      <section class="fiscal-trail-card fiscal-trail-card--deterministic" aria-label="Vínculo Direto Comprovado">
+        <div class="item-head">
+          <strong>${escapeHtml(auditMode ? "Vínculo Direto Comprovado (DeterministicKey)" : "Vínculo Direto Comprovado")}</strong>
+          <span class="badge badge-primary">${escapeHtml(detCount)} registro(s)${detCents > 0 ? ` · ${escapeHtml(formatBrl(detCents / 100))}` : ""}</span>
+        </div>
+        <p class="item-meta u-mt-xs">
+          ${escapeHtml(
+            auditMode
+              ? "Arestas com chave determinística verificada (únicas autorizadas a somar valores e disparar divergência)."
+              : "Recursos ligados diretamente a um contrato ou empresa específica por documento oficial."
+          )}
+        </p>
+        ${
+          deterministicEdges.length
+            ? `<ul class="item-list u-mt-xs">${deterministicEdges.slice(0, 8).map((e) => renderEdgeRow(e, true)).join("")}</ul>`
+            : `<p class="empty-state">Nenhum fluxo com vínculo direto comprovado ingerido para este recorte ainda.</p>`
+        }
+      </section>
+
+      <section class="fiscal-trail-card fiscal-trail-card--noncausal" aria-label="Verba Geral / Sem Vínculo Causal Direto">
+        <div class="item-head">
+          <strong>${escapeHtml(auditMode ? "Verba Geral / Sem Vínculo Causal Direto (FungiblePool / OpaqueGap)" : "Verba Geral / Sem Vínculo Causal Direto")}</strong>
+          <span class="badge badge-gold">${escapeHtml(nonCausalCount)} verba(s) geral(is)${structuralEdges.length ? ` · ${escapeHtml(structuralEdges.length)} vínculo(s) societário(s)` : ""}</span>
+        </div>
+        <p class="item-meta u-mt-xs">
+          ${escapeHtml(
+            auditMode
+              ? "FPM/FUNDEB/LOA fungível ou transferências opacas sem plano de ação (nunca somadas a contratos)."
+              : "Dinheiro do caixa geral (como FPM/FUNDEB) ou repasse sem plano detalhado. Não comprova ligação direta com um contrato."
+          )}
+        </p>
+        ${
+          nonCausalEdges.length
+            ? `<ul class="item-list u-mt-xs">${nonCausalEdges.slice(0, 8).map((e) => renderEdgeRow(e, false)).join("")}</ul>`
+            : `<p class="empty-state">Nenhuma verba geral ou repasse sem vínculo direto listado neste recorte.</p>`
+        }
+      </section>
+    </div>
+  `;
+}
 
 function isPncpDisbursementUnknown(c) {
   return (
@@ -226,13 +453,14 @@ export async function loadCapitalTraceability() {
   if (loaEl) renderSkeletonRows(loaEl, 2);
   if (equivEl) renderSkeletonRows(equivEl, 2);
 
-  const [contractsRes, qsaRes, amendRes, provRes, loaRes, equivRes] = await Promise.allSettled([
+  const [contractsRes, qsaRes, amendRes, provRes, loaRes, equivRes, repRes] = await Promise.allSettled([
     apiRequest(`/api/capital/contracts${contractsQs}`),
     apiRequest(`/api/capital/qsa-alerts${qs}`),
     apiRequest(`/api/capital/amendments${qs}`),
     munId ? apiRequest(`/api/territories/${encodeURIComponent(munId)}/provenance`) : Promise.resolve(null),
     apiRequest(`/api/capital/loa${qs}`),
-    apiRequest(`/api/capital/equivocations${qs}`)
+    apiRequest(`/api/capital/equivocations${qs}`),
+    munId ? apiRequest(`/api/reputation/territory/${encodeURIComponent(munId)}`) : Promise.resolve(null)
   ]);
 
   const contractsPayload = contractsRes.status === "fulfilled" ? contractsRes.value : null;
@@ -270,6 +498,38 @@ export async function loadCapitalTraceability() {
   const amendments = amendOk ? amendRes.value : [];
   const loaItems = loaOk ? loaRes.value : [];
   const equivItems = equivOk ? equivRes.value : [];
+  const territoryRep = repRes.status === "fulfilled" ? repRes.value : null;
+
+  const fiscalFlowEdges = Array.isArray(contractsPayload?.fiscal_flow_edges)
+    ? contractsPayload.fiscal_flow_edges
+    : Array.isArray(contractsPayload?.fiscal_flow?.edges)
+      ? contractsPayload.fiscal_flow.edges
+      : [];
+  const fiscalFlowSummary =
+    (!Array.isArray(contractsPayload) &&
+      (contractsPayload?.fiscal_flow_summary || contractsPayload?.fiscal_flow?.summary)) ||
+    null;
+  const clientelismAlert =
+    (!Array.isArray(contractsPayload) &&
+      (contractsPayload?.clientelism_risk_alert ?? contractsPayload?.clientelism_risk)) ??
+    territoryRep?.clientelism_risk_alert ??
+    qsaAlerts.find((a) => a?.clientelism_risk_alert !== undefined)?.clientelism_risk_alert ??
+    null;
+  const regulatoryInertia =
+    (!Array.isArray(contractsPayload) &&
+      (contractsPayload?.regulatory_inertia ?? contractsPayload?.regulatory_inertia_metrics)) ??
+    territoryRep?.regulatory_inertia ??
+    territoryRep?.related?.regulatory_inertia ??
+    null;
+
+  latestFiscalTrailState = {
+    munId,
+    fiscalFlowEdges,
+    fiscalFlowSummary,
+    clientelismAlert,
+    regulatoryInertia
+  };
+  renderFiscalFlowTrailBanner(latestFiscalTrailState);
 
   if ($("#cap-count-contracts")) $("#cap-count-contracts").textContent = contractsOk ? String(contracts.length) : "!";
   if ($("#cap-count-qsa")) $("#cap-count-qsa").textContent = qsaOk ? String(qsaAlerts.length) : "!";
@@ -902,5 +1162,10 @@ export function bindCapitalEvents() {
   $("#btn-refresh-capital")?.addEventListener("click", loadCapitalTraceability);
   document.querySelectorAll(".js-capital-subtab").forEach((btn) => {
     btn.addEventListener("click", () => switchCapitalSubtab(btn.dataset.capitalTab));
+  });
+  document.addEventListener("capiba:prefs-changed", () => {
+    if (latestFiscalTrailState) {
+      renderFiscalFlowTrailBanner(latestFiscalTrailState);
+    }
   });
 }

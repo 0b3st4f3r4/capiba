@@ -731,6 +731,7 @@
             <button type="button" class="chip js-capital-subtab" data-capital-tab="loa" aria-selected="false">Execução LOA (<span id="cap-count-loa">0</span>)</button>
             <button type="button" class="chip js-capital-subtab" data-capital-tab="equivocations" aria-selected="false">Equivocações (<span id="cap-count-equivocations">0</span>)</button>
           </div>
+          <div id="capital-fiscal-trail-banner" class="fiscal-trail-section" hidden aria-live="polite"></div>
           <div id="capital-panel-contracts" aria-live="polite">
             <p class="empty-state">Carregando contratos públicos reais…</p>
           </div>
@@ -765,6 +766,36 @@
               <p class="empty-state">Carregando panorama nacional das 27 UFs…</p>
             </div>
             <div id="brazil-uf-detail" class="item-meta u-mt-sm" aria-live="polite"></div>
+            <section id="brazil-regional-explorer" class="regional-explorer-section u-mt-md" aria-label="Exploração de malhas regionais e sobreposição">
+              <div class="item-head">
+                <strong class="regional-explorer-title">Escalas &amp; Malhas Regionais Transversais</strong>
+              </div>
+              <div class="form-grid two-col u-mt-xs">
+                <div class="field">
+                  <label for="regional-mesh-select">Malha territorial</label>
+                  <select id="regional-mesh-select">
+                    <option value="ibge_macro_5">Macrorregiões IBGE (5)</option>
+                    <option value="ibge_2017">Regiões Geográficas IBGE 2017</option>
+                    <option value="rm_ride">Regiões Metropolitanas e RIDEs (rm_ride)</option>
+                    <option value="sus_cir">Regiões de Saúde — SUS / CIR (sus_cir)</option>
+                    <option value="munic_consortia">Consórcios Intermunicipais (munic_consortia)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="regional-region-select">Recorte regional na malha</label>
+                  <select id="regional-region-select">
+                    <option value="">Selecione uma região desta malha…</option>
+                  </select>
+                </div>
+              </div>
+              <div class="btn-row u-mt-xs">
+                <button type="button" id="btn-regional-overlap" class="btn btn-secondary btn-sm">
+                  Analisar sobreposição regional
+                </button>
+              </div>
+              <div id="regional-mesh-summary" class="item-meta u-mt-xs" aria-live="polite"></div>
+              <div id="regional-overlap-result" class="u-mt-xs" aria-live="polite"></div>
+            </section>
           </article>
 
           <article class="card" id="municipality-comparator-card">
@@ -839,6 +870,15 @@
                   </button>
                   <span id="signal-gps-status" class="field-hint">Opcional · coordenadas nunca são gravadas no servidor (LGPD).</span>
                 </div>
+              </div>
+
+              <div class="field">
+                <label for="signal-contracted-subject">Empresa contratada ou concessionária (opcional)</label>
+                <select id="signal-contracted-subject" name="contracted_subject_id">
+                  <option value="">Nenhuma empresa ou concessionária específica</option>
+                </select>
+                <span id="signal-subject-lock-hint" class="field-hint" hidden></span>
+                <div id="signal-subject-quorum-notice" class="protective-quorum-notice" hidden role="note" aria-live="polite"></div>
               </div>
 
               <div class="field">

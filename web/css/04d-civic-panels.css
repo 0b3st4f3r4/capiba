@@ -674,3 +674,82 @@
   align-items: center;
   gap: 0.4rem;
 }
+
+/* ============================================================================
+   PHASE 2: PROTECTIVE QUORUM, FISCAL FLOW TRAIL, CONTEXTUAL PACK & OVERLAP
+   ============================================================================ */
+.protective-quorum-notice {
+  margin-top: 0.45rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--gold);
+  border-left: 4px solid var(--gold);
+  background: var(--gold-soft);
+  color: var(--ink);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
+.fiscal-trail-section {
+  margin-bottom: 0.9rem;
+  padding: 0.85rem 0.95rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.fiscal-trail-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.75rem;
+  margin-top: 0.65rem;
+}
+
+@media (min-width: 780px) {
+  .fiscal-trail-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.fiscal-trail-card {
+  padding: 0.75rem 0.85rem;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.fiscal-trail-card--deterministic {
+  border-left: 4px solid var(--primary-ui);
+}
+
+.fiscal-trail-card--noncausal {
+  border-left: 4px solid var(--gold);
+  border-style: solid;
+}
+
+.contextual-evidence-pack-box {
+  margin-top: 0.75rem;
+  padding: 0.78rem 0.9rem;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--gold);
+}
+
+.regional-explorer-section {
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--border);
+}
+
+.regional-explorer-title {
+  font-size: var(--text-sm);
+  color: var(--primary-ink);
+}
+
+.regional-overlap-card {
+  padding: 0.75rem 0.85rem;
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--primary-ui);
+}

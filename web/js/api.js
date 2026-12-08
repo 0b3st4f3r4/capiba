@@ -278,3 +278,88 @@ export async function fetchRegionDrilldown(
   qs.set("metric", String(metric));
   return apiRequest(`/api/regions/${encodeURIComponent(regionId)}/drilldown?${qs.toString()}`);
 }
+
+export async function fetchTerritoryContractedSubjects(
+  territoryId,
+  policyDomainCode = "",
+  options = {}
+) {
+  const tid = String(territoryId || "").trim();
+  if (!tid) {
+    return {
+      territory_id: "",
+      policy_domain_filter: null,
+      municipal_contracts: [],
+      state_or_consortium_contracts: [],
+      federal_local_contracts: [],
+      concession_operators: [],
+      total_count: 0
+    };
+  }
+  const qs = new URLSearchParams();
+  if (policyDomainCode && String(policyDomainCode).trim()) {
+    qs.set("policy_domain_code", String(policyDomainCode).trim());
+  }
+  const basePath = `/api/territories/${encodeURIComponent(tid)}/contracted-subjects`;
+  const qsStr = qs.toString();
+  return apiRequest(qsStr ? `${basePath}?${qsStr}` : basePath, options);
+}
+
+export async function fetchLakehouseRegionalOverlap(meshId, territoryIds = [], options = {}) {
+  const qs = new URLSearchParams();
+  if (meshId && String(meshId).trim()) {
+    qs.set("mesh_id", String(meshId).trim());
+  }
+  if (Array.isArray(territoryIds)) {
+    const cleaned = territoryIds.map((id) => String(id || "").trim()).filter(Boolean);
+    if (cleaned.length) {
+      qs.set("territory_ids", cleaned.join(","));
+    }
+  } else if (territoryIds && String(territoryIds).trim()) {
+    qs.set("territory_ids", String(territoryIds).trim());
+  }
+  const basePath = "/api/lakehouse/graph/regional-overlap";
+  const qsStr = qs.toString();
+  return apiRequest(qsStr ? `${basePath}?${qsStr}` : basePath, options);
+}
+
+export async function submitSignal(signalPayload = {}, options = {}) {
+  const body = {
+    territory_id: signalPayload.territory_id,
+    facility_id: signalPayload.facility_id ?? null,
+    policy_domain_code: signalPayload.policy_domain_code ?? null,
+    demand_nature: signalPayload.demand_nature,
+    federative_sphere: signalPayload.federative_sphere ?? null,
+    severity: signalPayload.severity,
+    summary: signalPayload.summary,
+    external_protocol_channel: signalPayload.external_protocol_channel ?? null,
+    external_protocol_code: signalPayload.external_protocol_code ?? null
+  };
+
+  for (const field of [
+    "target_subject_kind",
+    "contract_id",
+    "contractor_id",
+    "contractor_cnpj",
+    "cnpj_root_8",
+    "concession_id",
+    "protective_mode",
+    "eligibility_pass",
+    "ephemeral_pubkey_hex",
+    "nonce",
+    "signature_hex",
+    "device_lat",
+    "device_lon",
+    "device_accuracy_m"
+  ]) {
+    if (signalPayload[field] !== undefined && signalPayload[field] !== null && signalPayload[field] !== "") {
+      body[field] = signalPayload[field];
+    }
+  }
+
+  return apiRequest("/api/signals", {
+    ...options,
+    method: "POST",
+    body
+  });
+}

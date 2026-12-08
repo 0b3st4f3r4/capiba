@@ -32,6 +32,7 @@ import {
   signMessageHex
 } from "./device-crypto.js";
 import { getSignalTerm } from "./uf-theme.js";
+import { isPlainGuideActive } from "./accessibility.js";
 import {
   loadCapibaWasm,
   verifyWasmAbiHandshake,
@@ -47,6 +48,7 @@ import {
   handleCorroborate,
   handleGenerateDispatchPack,
   handleGenerateDossier,
+  renderContextualEvidencePackHtml,
   renderWasmVerificationBadge
 } from "./curation-dispatch.js";
 
@@ -54,7 +56,8 @@ export {
   handleCitizenWitnessAttestation,
   handleCorroborate,
   handleGenerateDispatchPack,
-  handleGenerateDossier
+  handleGenerateDossier,
+  renderContextualEvidencePackHtml
 };
 
 let ledgerAuditRunId = 0;
@@ -400,6 +403,73 @@ export async function loadSignalsList() {
   }
 }
 
+function renderPrecedentsAccordionHtml(detail) {
+  const rawList =
+    detail?.precedents ||
+    detail?.memories ||
+    detail?.institutional_memories ||
+    detail?.similar_precedents ||
+    detail?.precedent_cases ||
+    [];
+  const list = Array.isArray(rawList) ? rawList : [];
+  const plainGuide = isPlainGuideActive();
+
+  const bodyHtml = list.length
+    ? `<ul class="item-list">
+        ${list
+          .map((item) => {
+            const title =
+              item?.protocol_code || item?.title || item?.case_id || item?.id || "Precedente";
+            const summary = item?.summary || item?.outcome || item?.description || "";
+            const metaParts = [];
+            if (item?.territory_name || item?.territory_id) {
+              metaParts.push(item.territory_name || item.territory_id);
+            }
+            if (item?.trust_tier || item?.verdict) {
+              metaParts.push(TIER_LABELS[item.trust_tier] || item.trust_tier || item.verdict);
+            }
+            if (item?.created_at || item?.year) {
+              metaParts.push(item.created_at ? formatDateTime(item.created_at) : String(item.year));
+            }
+            return `
+              <li class="item-row">
+                <div class="item-head">
+                  <strong>${escapeHtml(title)}</strong>
+                  ${item?.similarity_score != null ? `<span class="badge badge-muted">${escapeHtml(item.similarity_score)}</span>` : ""}
+                </div>
+                ${summary ? `<div>${escapeHtml(summary)}</div>` : ""}
+                ${metaParts.length ? `<div class="item-meta">${escapeHtml(metaParts.join(" · "))}</div>` : ""}
+              </li>
+            `;
+          })
+          .join("")}
+      </ul>`
+    : `<p class="empty-state">Nenhum precedente ou memória institucional encontrado para este caso.</p>`;
+
+  return `
+    <details class="dossier-accordion u-mt-sm" id="signal-precedents-panel">
+      <summary class="dossier-accordion-summary">
+        <span>${escapeHtml(
+          plainGuide
+            ? "Precedentes & Memória Institucional (somente consulta)"
+            : "Precedentes / Memórias Institucionais (referência independente)"
+        )}</span>
+        <span class="badge badge-muted">${escapeHtml(list.length)}</span>
+      </summary>
+      <div class="dossier-accordion-body">
+        <p class="item-meta u-mt-0 u-mb-sm">
+          ${escapeHtml(
+            plainGuide
+              ? "Estes registros passados servem apenas para leitura. Eles nunca preenchem nem decidem o veredito oficial deste chamado."
+              : "Consulta estritamente informativa: precedentes históricos não pré-preenchem nem vinculam o formulário de veredito oficial."
+          )}
+        </p>
+        ${bodyHtml}
+      </div>
+    </details>
+  `;
+}
+
 export async function loadSignalDetail(signalId, { scrollIntoViewOnMobile = false } = {}) {
   const card = $("#signal-detail-card");
   if (!card || !signalId) return;
@@ -584,6 +654,8 @@ export async function loadSignalDetail(signalId, { scrollIntoViewOnMobile = fals
           ${eventsHtml}
         </div>
       </details>
+
+      ${renderPrecedentsAccordionHtml(detail)}
     `;
 
     let witnessEvidenceHash = null;

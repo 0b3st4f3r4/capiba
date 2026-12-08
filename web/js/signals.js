@@ -21,7 +21,12 @@ import {
   state
 } from "./state.js";
 import { escapeHtml, formatAlgedonicPriority, renderTargetsByStage, tierBadgeClass } from "./format.js";
-import { apiRequest, createSlotSignal } from "./api.js";
+import {
+  apiRequest,
+  createSlotSignal,
+  fetchTerritoryContractedSubjects,
+  submitSignal
+} from "./api.js";
 import {
   buildCorroborateMessage,
   buildSignalMessage,
@@ -37,9 +42,163 @@ import { isPlainGuideActive } from "./accessibility.js";
 const UNHOUSED_PUBLIC_ANCHOR_VALUE = "__unhoused_public_anchor__";
 const UNHOUSED_PUBLIC_ANCHOR_OPTION = `<option value="${UNHOUSED_PUBLIC_ANCHOR_VALUE}" data-domain="assistencia_social" data-anchor-kind="unhoused_public">Rede de Acolhimento / Espaço Público Central (Centro POP / CRAS / Abrigo)</option>`;
 
+const CONTRACTED_SUBJECT_GROUPS = [
+  { key: "municipal_contracts", label: "Contratos Municipais" },
+  { key: "state_or_consortium_contracts", label: "Estaduais Multi-Municipais & Consórcios" },
+  { key: "federal_local_contracts", label: "Federais Locais" },
+  { key: "concession_operators", label: "Concessionárias" }
+];
+
+let contractedSubjectsByOption = new Map();
+
+function renderContractedSubjectNotices(item) {
+  const lockHint = $("#signal-subject-lock-hint");
+  const quorumNotice = $("#signal-subject-quorum-notice");
+  if (!item) {
+    if (lockHint) {
+      lockHint.hidden = true;
+      lockHint.textContent = "";
+    }
+    if (quorumNotice) {
+      quorumNotice.hidden = true;
+      quorumNotice.innerHTML = "";
+    }
+    return;
+  }
+
+  const plainGuide = isPlainGuideActive();
+  const isConcessionOrContinuous =
+    item.subject_kind === "concession_operator" || item.group === "concession_operators";
+
+  if (lockHint) {
+    lockHint.hidden = false;
+    lockHint.textContent = plainGuide
+      ? "Tema e esfera foram preenchidos e travados automaticamente com base no contrato ou concessionária selecionada."
+      : `policy_domain_code (${item.policy_domain_code || "—"}) e federative_sphere (${item.federative_sphere || "—"}) travados pelo registro oficial.`;
+  }
+
+  if (quorumNotice) {
+    quorumNotice.hidden = false;
+    quorumNotice.innerHTML = plainGuide
+      ? `<strong>Aviso de proteção antes da vitrine pública:</strong> relatos sobre contratos e concessionárias são encaminhados aos órgãos responsáveis, mas ficam protegidos antes da vitrine pública até reunir <strong>pelo menos 5 relatos independentes</strong> ao longo de <strong>48 horas</strong>${isConcessionOrContinuous ? " em pelo menos <strong>2 locais distintos</strong>" : ""} (ou quando já houver divergência verificada em vistoria).`
+      : `<strong>Quórum protetivo dual (Súmula 227 STJ):</strong> exposição pública suprimida para <code>${escapeHtml(item.subject_kind || "public_contract")}</code> até <strong>K ≥ 5</strong> nulificadores distintos e janela <strong>≥ 48h</strong>${isConcessionOrContinuous ? " + <strong>≥ 2 localidades</strong>" : ""} (ou divergência S3* verificada).`;
+  }
+}
+
+export function applySelectedContractedSubject(item) {
+  const domainSel = $("#signal-domain");
+  const sphereSel = $("#signal-sphere");
+
+  if (!item) {
+    state.selectedContractedSubject = null;
+    if (domainSel) {
+      domainSel.disabled = false;
+      domainSel.removeAttribute("aria-disabled");
+    }
+    if (sphereSel) {
+      sphereSel.disabled = false;
+      sphereSel.removeAttribute("aria-disabled");
+    }
+    renderContractedSubjectNotices(null);
+    return;
+  }
+
+  state.selectedContractedSubject = item;
+  if (domainSel && item.policy_domain_code) {
+    const hasOpt = Array.from(domainSel.options).some((o) => o.value === item.policy_domain_code);
+    if (!hasOpt) {
+      const opt = document.createElement("option");
+      opt.value = item.policy_domain_code;
+      opt.textContent = item.policy_domain_code;
+      domainSel.appendChild(opt);
+    }
+    domainSel.value = item.policy_domain_code;
+    if (item.policy_domain_locked !== false) {
+      domainSel.disabled = true;
+      domainSel.setAttribute("aria-disabled", "true");
+    }
+  }
+  if (sphereSel && item.federative_sphere) {
+    const hasSphereOpt = Array.from(sphereSel.options).some((o) => o.value === item.federative_sphere);
+    if (!hasSphereOpt) {
+      const opt = document.createElement("option");
+      opt.value = item.federative_sphere;
+      opt.textContent = SPHERE_LABELS[item.federative_sphere] || item.federative_sphere;
+      sphereSel.appendChild(opt);
+    }
+    sphereSel.value = item.federative_sphere;
+    if (item.federative_sphere_locked !== false) {
+      sphereSel.disabled = true;
+      sphereSel.setAttribute("aria-disabled", "true");
+    }
+  }
+  renderContractedSubjectNotices(item);
+}
+
+export async function populateContractedSubjects(territoryId, policyDomainCode = "") {
+  const select = $("#signal-contracted-subject");
+  if (!select) return;
+  const prevValue = select.value;
+  contractedSubjectsByOption = new Map();
+
+  if (!territoryId) {
+    state.contractedSubjects = null;
+    select.innerHTML = `<option value="">Nenhuma empresa ou concessionária específica</option>`;
+    applySelectedContractedSubject(null);
+    return;
+  }
+
+  try {
+    const data = await fetchTerritoryContractedSubjects(territoryId, policyDomainCode, {
+      signal: createSlotSignal("contracted-subjects")
+    });
+    state.contractedSubjects = data;
+
+    const groupsHtml = CONTRACTED_SUBJECT_GROUPS.map(({ key, label }) => {
+      const items = Array.isArray(data?.[key]) ? data[key] : [];
+      if (!items.length) return "";
+      const optionsHtml = items
+        .map((item, idx) => {
+          const optVal = `${key}:${item.subject_id || item.contract_id || item.concession_id || idx}`;
+          contractedSubjectsByOption.set(optVal, item);
+          const display = item.label || item.contractor_name || item.subject_id;
+          const domainMeta = item.policy_domain_code ? ` · ${item.policy_domain_code}` : "";
+          const sphereMeta = item.federative_sphere
+            ? ` · ${SPHERE_LABELS[item.federative_sphere] || item.federative_sphere}`
+            : "";
+          return `<option value="${escapeHtml(optVal)}">${escapeHtml(display)}${escapeHtml(domainMeta)}${escapeHtml(sphereMeta)}</option>`;
+        })
+        .join("");
+      return `<optgroup label="${escapeHtml(label)}">${optionsHtml}</optgroup>`;
+    })
+      .filter(Boolean)
+      .join("");
+
+    select.innerHTML =
+      `<option value="">Nenhuma empresa ou concessionária específica</option>` + groupsHtml;
+
+    if (prevValue && contractedSubjectsByOption.has(prevValue)) {
+      select.value = prevValue;
+      applySelectedContractedSubject(contractedSubjectsByOption.get(prevValue));
+    } else {
+      select.value = "";
+      applySelectedContractedSubject(null);
+    }
+  } catch (err) {
+    if (err?.kind === "aborted") return;
+    state.contractedSubjects = null;
+    select.innerHTML = `<option value="">Nenhuma empresa ou concessionária específica</option>`;
+    applySelectedContractedSubject(null);
+  }
+}
+
 export async function populateSignalFacilities(territoryId, preselectFacilityId = "") {
   const select = $("#signal-facility");
-  if (!select) return;
+  const contractedPromise = populateContractedSubjects(territoryId);
+  if (!select) {
+    await contractedPromise;
+    return;
+  }
   const isUnhoused = state.citizen?.housing_status === "unhoused_vulnerability";
   if (!territoryId) {
     select.innerHTML =
@@ -48,6 +207,7 @@ export async function populateSignalFacilities(territoryId, preselectFacilityId 
     if (isUnhoused && !preselectFacilityId) {
       select.value = UNHOUSED_PUBLIC_ANCHOR_VALUE;
     }
+    await contractedPromise;
     return;
   }
   try {
@@ -84,6 +244,7 @@ export async function populateSignalFacilities(territoryId, preselectFacilityId 
       select.value = UNHOUSED_PUBLIC_ANCHOR_VALUE;
     }
   }
+  await contractedPromise;
 }
 
 export async function prefillSignalForm({ territoryId, facilityId = "", domainCode = "" }) {
@@ -98,14 +259,17 @@ export async function prefillSignalForm({ territoryId, facilityId = "", domainCo
 }
 
 export function collectSignalFormPayload() {
+  const subj = state.selectedContractedSubject;
   const territory_id = $("#signal-territory").value;
   const rawFacilityValue = $("#signal-facility").value || "";
   const isUnhousedAnchor = rawFacilityValue === UNHOUSED_PUBLIC_ANCHOR_VALUE;
   const facility_id = !rawFacilityValue || isUnhousedAnchor ? null : rawFacilityValue;
   const policy_domain_code =
-    $("#signal-domain").value || (isUnhousedAnchor ? "assistencia_social" : null);
+    subj?.policy_domain_code ||
+    $("#signal-domain").value ||
+    (isUnhousedAnchor ? "assistencia_social" : null);
   const demand_nature = $("#signal-nature").value;
-  const federative_sphere = $("#signal-sphere").value || null;
+  const federative_sphere = subj?.federative_sphere || $("#signal-sphere").value || null;
   const severityInput = document.querySelector('input[name="severity"]:checked');
   const severity = severityInput ? Number(severityInput.value) : 3;
   const summary = $("#signal-summary").value.trim();
@@ -121,7 +285,17 @@ export function collectSignalFormPayload() {
     severity,
     summary,
     external_protocol_channel,
-    external_protocol_code
+    external_protocol_code,
+    ...(subj
+      ? {
+          target_subject_kind: subj.subject_kind || null,
+          contract_id: subj.contract_id || null,
+          contractor_id: subj.contractor_id || null,
+          contractor_cnpj: subj.contractor_cnpj || null,
+          cnpj_root_8: subj.cnpj_root_8 || null,
+          concession_id: subj.concession_id || null
+        }
+      : {})
   };
 }
 
@@ -195,7 +369,13 @@ export async function handleSubmitSignal(event) {
     severity: payload.severity,
     summary: payload.summary,
     external_protocol_channel: payload.external_protocol_channel,
-    external_protocol_code: payload.external_protocol_code
+    external_protocol_code: payload.external_protocol_code,
+    ...(payload.target_subject_kind ? { target_subject_kind: payload.target_subject_kind } : {}),
+    ...(payload.contract_id ? { contract_id: payload.contract_id } : {}),
+    ...(payload.contractor_id ? { contractor_id: payload.contractor_id } : {}),
+    ...(payload.contractor_cnpj ? { contractor_cnpj: payload.contractor_cnpj } : {}),
+    ...(payload.cnpj_root_8 ? { cnpj_root_8: payload.cnpj_root_8 } : {}),
+    ...(payload.concession_id ? { concession_id: payload.concession_id } : {})
   };
 
   if (navigator.onLine === false) {
@@ -259,23 +439,24 @@ export async function handleSubmitSignal(event) {
       apiRequestFn: apiRequest
     });
 
-    const receipt = await apiRequest("/api/signals", {
-      method: "POST",
-      body: {
-        ...baseBody,
-        eligibility_pass: signed.eligibility_pass,
-        ephemeral_pubkey_hex: signed.ephemeral_pubkey_hex,
-        nonce: signed.nonce,
-        signature_hex: signed.signature_hex,
-        ...(state.deviceLocation
-          ? {
-              device_lat: state.deviceLocation.lat,
-              device_lon: state.deviceLocation.lon,
-              device_accuracy_m: state.deviceLocation.accuracy_m
-            }
-          : {})
-      }
+    const receipt = await submitSignal({
+      ...baseBody,
+      eligibility_pass: signed.eligibility_pass,
+      ephemeral_pubkey_hex: signed.ephemeral_pubkey_hex,
+      nonce: signed.nonce,
+      signature_hex: signed.signature_hex,
+      ...(state.deviceLocation
+        ? {
+            device_lat: state.deviceLocation.lat,
+            device_lon: state.deviceLocation.lon,
+            device_accuracy_m: state.deviceLocation.accuracy_m
+          }
+        : {})
     });
+
+    const isContractTarget =
+      baseBody.target_subject_kind === "public_contract" ||
+      baseBody.target_subject_kind === "concession_operator";
 
     receiptBox.hidden = false;
     receiptBox.innerHTML = `
@@ -286,6 +467,11 @@ export async function handleSubmitSignal(event) {
         Prioridade: <strong>${escapeHtml(formatAlgedonicPriority(receipt.algedonic_score))}</strong>
         ${receipt.reporter_pep_declared ? ` · <span class="badge badge-gold">Indicador anônimo: vínculo público / PEP</span>` : ""}
       </p>
+      ${
+        isContractTarget
+          ? `<p class="protective-quorum-notice">Registro protegido: antes da vitrine pública, relatos contra contratadas e concessionárias aguardam o quórum protetivo (pelo menos 5 relatos independentes ao longo de 48h).</p>`
+          : ""
+      }
       <p class="mono" style="margin:0 0 0.6rem;">
         SHA-256 (seq #${escapeHtml(receipt.ledger_seq)}): ${escapeHtml(receipt.entry_hash)}
       </p>
@@ -321,6 +507,10 @@ export async function handleSubmitSignal(event) {
 
     $("#signal-summary").value = "";
     if ($("#signal-ext-code")) $("#signal-ext-code").value = "";
+    if ($("#signal-contracted-subject")) {
+      $("#signal-contracted-subject").value = "";
+      applySelectedContractedSubject(null);
+    }
     nav.refreshLedgerAudit();
     loadSimilarSignals();
     showToast(`${t.Singular} ${receipt.protocol_code} ${t.registrado} com sucesso.`);
@@ -729,15 +919,12 @@ export async function handleSyncOfflineQueue({ manual = false } = {}) {
   try {
     const res = await syncPendingSignals(async (payload, item) => {
       if (item?.signed_envelope?.ephemeral_pubkey_hex && item?.signed_envelope?.signature_hex && item?.signed_envelope?.nonce && item?.signed_envelope?.eligibility_pass) {
-        return apiRequest("/api/signals", {
-          method: "POST",
-          body: {
-            ...payload,
-            eligibility_pass: item.signed_envelope.eligibility_pass,
-            ephemeral_pubkey_hex: item.signed_envelope.ephemeral_pubkey_hex,
-            nonce: item.signed_envelope.nonce,
-            signature_hex: item.signed_envelope.signature_hex
-          }
+        return submitSignal({
+          ...payload,
+          eligibility_pass: item.signed_envelope.eligibility_pass,
+          ephemeral_pubkey_hex: item.signed_envelope.ephemeral_pubkey_hex,
+          nonce: item.signed_envelope.nonce,
+          signature_hex: item.signed_envelope.signature_hex
         });
       }
       if (!state.citizen) {
@@ -753,15 +940,12 @@ export async function handleSyncOfflineQueue({ manual = false } = {}) {
         eligibilityPass,
         apiRequestFn: apiRequest
       });
-      return apiRequest("/api/signals", {
-        method: "POST",
-        body: {
-          ...payload,
-          eligibility_pass: signed.eligibility_pass,
-          ephemeral_pubkey_hex: signed.ephemeral_pubkey_hex,
-          nonce: signed.nonce,
-          signature_hex: signed.signature_hex
-        }
+      return submitSignal({
+        ...payload,
+        eligibility_pass: signed.eligibility_pass,
+        ephemeral_pubkey_hex: signed.ephemeral_pubkey_hex,
+        nonce: signed.nonce,
+        signature_hex: signed.signature_hex
       });
     });
     await refreshOfflineQueueBar();
@@ -796,13 +980,24 @@ export function bindSignalEvents() {
     await populateSignalFacilities(ev.target.value);
     loadSimilarSignals();
   });
+  $("#signal-contracted-subject")?.addEventListener("change", (ev) => {
+    const val = ev.target.value || "";
+    const item = val ? contractedSubjectsByOption.get(val) || null : null;
+    applySelectedContractedSubject(item);
+    loadSimilarSignals();
+  });
   $("#signal-facility")?.addEventListener("change", (ev) => {
     const opt = ev.target.selectedOptions?.[0];
     const inferredDomain = opt?.dataset?.domain;
-    if (inferredDomain && $("#signal-domain")) {
+    if (!state.selectedContractedSubject && inferredDomain && $("#signal-domain")) {
       $("#signal-domain").value = inferredDomain;
     }
     loadSimilarSignals();
+  });
+  document.addEventListener("capiba:prefs-changed", () => {
+    if (state.selectedContractedSubject) {
+      renderContractedSubjectNotices(state.selectedContractedSubject);
+    }
   });
   $("#signal-domain")?.addEventListener("change", loadSimilarSignals);
   $("#btn-preview-routing")?.addEventListener("click", handlePreviewRouting);

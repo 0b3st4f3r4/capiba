@@ -24,6 +24,7 @@ import {
   signMessageHex
 } from "./device-crypto.js";
 import { getSignalTerm } from "./uf-theme.js";
+import { isPlainGuideActive } from "./accessibility.js";
 import {
   loadCapibaWasm,
   verifyWasmAbiHandshake,
@@ -33,6 +34,117 @@ import {
 } from "./wasm-verifier.js";
 
 export const attestationProgress = new Map();
+
+export function renderContextualEvidencePackHtml(cep) {
+  if (!cep || typeof cep !== "object") return "";
+  const plainGuide = isPlainGuideActive();
+  const detLinks = Array.isArray(cep.deterministic_edges)
+    ? cep.deterministic_edges
+    : Array.isArray(cep.deterministic_links)
+      ? cep.deterministic_links
+      : Array.isArray(cep.deterministic_flows)
+        ? cep.deterministic_flows
+        : Array.isArray(cep.deterministic_key_edges)
+          ? cep.deterministic_key_edges
+          : [];
+  const disasters = Array.isArray(cep.s2id_disasters) ? cep.s2id_disasters : [];
+  const diaries = Array.isArray(cep.official_diaries)
+    ? cep.official_diaries
+    : Array.isArray(cep.diaries)
+      ? cep.diaries
+      : [];
+  const excluded = Array.isArray(cep.excluded_attribution)
+    ? cep.excluded_attribution
+    : Array.isArray(cep.excluded_edge_kinds)
+      ? cep.excluded_edge_kinds
+      : [];
+
+  const contextChips = [];
+  if (cep.territory_id) {
+    contextChips.push(`<span class="badge badge-muted">Território: ${escapeHtml(cep.territory_id)}</span>`);
+  }
+  if (cep.population_estimate != null) {
+    contextChips.push(`<span class="badge badge-muted">População est.: ${escapeHtml(cep.population_estimate)}</span>`);
+  }
+  if (cep.small_cell_protection_active) {
+    contextChips.push(`<span class="badge badge-gold">Proteção de célula pequena ativa</span>`);
+  }
+  if (cep.digital_coercion_shadow_flag || cep.anatel_sombra_digital_flag) {
+    contextChips.push(`<span class="badge badge-gold">Risco de sombra digital no território</span>`);
+  }
+  if (cep.mte_lista_suja_empregadores_total != null && Number(cep.mte_lista_suja_empregadores_total) > 0) {
+    contextChips.push(`<span class="badge badge-danger">MTE Lista Suja no território: ${escapeHtml(cep.mte_lista_suja_empregadores_total)}</span>`);
+  }
+  if (detLinks.length) {
+    contextChips.push(`<span class="badge badge-primary">${escapeHtml(detLinks.length)} vínculo(s) direto(s) comprovado(s)</span>`);
+  }
+  if (disasters.length) {
+    contextChips.push(`<span class="badge badge-gold">${escapeHtml(disasters.length)} registro(s) S2iD / Defesa Civil</span>`);
+  }
+  if (diaries.length) {
+    contextChips.push(`<span class="badge badge-muted">${escapeHtml(diaries.length)} registro(s) de diário oficial</span>`);
+  }
+
+  const detListHtml = detLinks.length
+    ? `<ul class="item-list u-mt-xs">
+        ${detLinks
+          .slice(0, 6)
+          .map((edge) => {
+            const label =
+              typeof edge === "string"
+                ? edge
+                : `${edge.source_node_id || edge.from_id || "Origem"} → ${edge.target_node_id || edge.to_id || "Destino"}${edge.contract_id ? ` (${edge.contract_id})` : ""}`;
+            return `<li class="item-row"><strong>Vínculo Direto:</strong> ${escapeHtml(label)}</li>`;
+          })
+          .join("")}
+      </ul>`
+    : "";
+
+  const ctxItems = [
+    ...disasters.map((d) =>
+      typeof d === "string" ? `S2iD: ${d}` : `S2iD (${d.year || d.date || "—"}): ${d.title || d.disaster_type || d.summary || JSON.stringify(d)}`
+    ),
+    ...diaries.map((d) =>
+      typeof d === "string" ? `Diário: ${d}` : `Diário (${d.date || "—"}): ${d.title || d.summary || JSON.stringify(d)}`
+    )
+  ];
+  const ctxListHtml = ctxItems.length
+    ? `<ul class="item-list u-mt-xs">
+        ${ctxItems
+          .slice(0, 6)
+          .map((line) => `<li class="item-row">${escapeHtml(line)}</li>`)
+          .join("")}
+      </ul>`
+    : "";
+
+  const noteText =
+    cep.note ||
+    (plainGuide
+      ? "Contexto territorial de apoio (não atribui culpa automática nem inclui verbas gerais sem vínculo direto)."
+      : "Pacote contextual não-causal: contém apenas vínculos diretos comprovados (DeterministicKey) e contexto territorial (S2iD/diários); Emenda Pix/OpaqueGap e FungiblePool são excluídos.");
+
+  return `
+    <section class="contextual-evidence-pack-box" aria-label="Pacote de Evidências Contextuais (Não-Causal)">
+      <div class="item-head">
+        <strong>${escapeHtml(
+          plainGuide
+            ? "Contexto Territorial de Apoio (Não-Causal)"
+            : "contextual_evidence_pack · DeterministicKey + Contexto Territorial (Não-Causal)"
+        )}</strong>
+        <span class="badge badge-gold">${escapeHtml(plainGuide ? "Apenas apoio · não-causal" : "Não-causal · zero OpaqueGap/FungiblePool")}</span>
+      </div>
+      <p class="item-meta u-mt-xs u-mb-0">${escapeHtml(noteText)}</p>
+      ${contextChips.length ? `<div class="chip-list u-mt-xs">${contextChips.join("")}</div>` : ""}
+      ${
+        excluded.length
+          ? `<p class="item-meta u-mt-xs u-mb-0">Excluídos da atribuição causal: ${excluded.map((x) => `<code>${escapeHtml(x)}</code>`).join(", ")}</p>`
+          : ""
+      }
+      ${detListHtml}
+      ${ctxListHtml}
+    </section>
+  `;
+}
 
 export function renderWasmVerificationBadge(meta) {
   const isWasm = meta?.verified_by === "wasm" && meta?.ok !== false && meta?.valid !== false;
@@ -298,6 +410,8 @@ export async function handleGenerateDispatchPack(signalId) {
         </div>`
       : "";
 
+    const contextualEvidenceHtml = renderContextualEvidencePackHtml(pack.contextual_evidence_pack);
+
     box.innerHTML = `
       <div class="item-head">
         <strong>Peças Jurídicas 1-Toque &amp; Ofício PQC</strong>
@@ -305,6 +419,7 @@ export async function handleGenerateDispatchPack(signalId) {
       </div>
       ${structuralLoadHtml}
       ${topLegislatorsHtml}
+      ${contextualEvidenceHtml}
       <div class="subtab-bar legal-pack-tabs" role="tablist" aria-label="Peças jurídicas prontas para protocolo">
         ${tabs
           .map(

@@ -2,7 +2,13 @@
 
 import { $, TERRITORY_LEVEL_LABELS, nav, openModalDialog, renderErrorState, showToast, state } from "./state.js";
 import { escapeHtml, formatBrl, formatMathHtml, formatNumber } from "./format.js";
-import { apiRequest, fetchRegionDrilldown, fetchRegionRollup, fetchRegions } from "./api.js";
+import {
+  apiRequest,
+  fetchLakehouseRegionalOverlap,
+  fetchRegionDrilldown,
+  fetchRegionRollup,
+  fetchRegions
+} from "./api.js";
 import { formatSignalCount } from "./uf-theme.js";
 import { renderMethodologyBadgeHtml } from "./methodology.js";
 import { isPlainGuideActive } from "./accessibility.js";
@@ -95,9 +101,294 @@ export function populateCompareCitySelects() {
   });
 }
 
+export const REGIONAL_MESH_OPTIONS = Object.freeze([
+  { id: "ibge_macro_5", label: "Macrorregiões IBGE (5)", plainLabel: "Grandes Regiões (IBGE)" },
+  { id: "ibge_2017", label: "Regiões Geográficas IBGE 2017", plainLabel: "Regiões Geográficas IBGE" },
+  { id: "rm_ride", label: "Regiões Metropolitanas e RIDEs (rm_ride)", plainLabel: "Regiões Metropolitanas e RIDEs" },
+  { id: "sus_cir", label: "Regiões de Saúde SUS / CIR (sus_cir)", plainLabel: "Regiões de Saúde (SUS / CIR)" },
+  { id: "munic_consortia", label: "Consórcios Intermunicipais (munic_consortia)", plainLabel: "Consórcios entre Municípios" }
+]);
+
+let latestRegionalDrilldown = null;
+
+function formatOverlapPct(ppm) {
+  if (ppm === null || ppm === undefined || !Number.isFinite(Number(ppm))) return "—";
+  return `${(Number(ppm) / 10000).toFixed(1)}%`;
+}
+
+function getMeshLabel(meshId, plainGuide = isPlainGuideActive()) {
+  const found = REGIONAL_MESH_OPTIONS.find((m) => m.id === meshId);
+  if (!found) return meshId || "ibge_macro_5";
+  return plainGuide ? found.plainLabel : found.label;
+}
+
+export function syncRegionalMeshSelectLabels() {
+  const sel = $("#regional-mesh-select");
+  if (!sel) return;
+  const plainGuide = isPlainGuideActive();
+  Array.from(sel.options).forEach((opt) => {
+    const meta = REGIONAL_MESH_OPTIONS.find((m) => m.id === opt.value);
+    if (meta) {
+      opt.textContent = plainGuide ? meta.plainLabel : meta.label;
+    }
+  });
+  if (state.regionalMeshId && Array.from(sel.options).some((o) => o.value === state.regionalMeshId)) {
+    sel.value = state.regionalMeshId;
+  }
+}
+
+export async function loadRegionalMeshCatalog(meshId = state.regionalMeshId || "ibge_macro_5") {
+  const validMesh = REGIONAL_MESH_OPTIONS.some((m) => m.id === meshId) ? meshId : "ibge_macro_5";
+  state.regionalMeshId = validMesh;
+  syncRegionalMeshSelectLabels();
+
+  const regionSel = $("#regional-region-select");
+  const summaryEl = $("#regional-mesh-summary");
+  const overlapEl = $("#regional-overlap-result");
+  if (overlapEl && !state.activeRegionalOverlap) {
+    overlapEl.innerHTML = "";
+  }
+
+  try {
+    const regions = await fetchRegions({ meshId: validMesh });
+    const list = Array.isArray(regions) ? regions : [];
+    state.regionalRegions = list;
+
+    if (regionSel) {
+      const prev = regionSel.value;
+      regionSel.innerHTML =
+        `<option value="">Selecione uma região desta malha…</option>` +
+        list
+          .map((r) => {
+            const leaves = Number(r.leaf_municipality_count ?? 0);
+            const leafText = leaves > 0 ? ` (${leaves} mun.)` : "";
+            return `<option value="${escapeHtml(r.id)}">${escapeHtml(r.name || r.id)}${escapeHtml(leafText)}</option>`;
+          })
+          .join("");
+      if (prev && list.some((r) => r.id === prev)) {
+        regionSel.value = prev;
+      }
+    }
+
+    if (summaryEl) {
+      const plainGuide = isPlainGuideActive();
+      const meshLabel = getMeshLabel(validMesh, plainGuide);
+      summaryEl.textContent = list.length
+        ? `${meshLabel}: ${list.length} recorte(s) disponível(is). Escolha um recorte ou clique em "Analisar sobreposição regional".`
+        : `${meshLabel}: nenhum recorte sincronizado nesta malha ainda.`;
+    }
+    return list;
+  } catch (err) {
+    if (summaryEl) {
+      summaryEl.textContent = `Não foi possível listar recortes da malha ${validMesh}: ${err.message}`;
+    }
+    return [];
+  }
+}
+
+export function renderRegionalOverlapSummary(report) {
+  const outEl = $("#regional-overlap-result");
+  if (!outEl) return;
+  if (!report) {
+    outEl.innerHTML = "";
+    return;
+  }
+
+  const plainGuide = isPlainGuideActive();
+  const auditMode = !plainGuide;
+  const contractors = Array.isArray(report.overlapping_contractors)
+    ? report.overlapping_contractors
+    : [];
+  const partners = Array.isArray(report.overlapping_partners) ? report.overlapping_partners : [];
+  const roots8 = Array.isArray(report.overlapping_cnpj_root8_groups)
+    ? report.overlapping_cnpj_root8_groups
+    : [];
+  const intermediaries = Array.isArray(report.overlapping_intermediaries)
+    ? report.overlapping_intermediaries
+    : [];
+  const homonymyLeads = Array.isArray(report.internal_homonymy_leads)
+    ? report.internal_homonymy_leads
+    : [];
+  const consortiaTerritories = Array.isArray(report.consortium_territories_included)
+    ? report.consortium_territories_included
+    : [];
+
+  const shareText = formatOverlapPct(report.overlap_share_ppm);
+  const overlapBrl = formatBrl(Number(report.overlapping_deterministic_flow_cents || 0) / 100);
+  const totalBrl = formatBrl(Number(report.total_regional_deterministic_flow_cents || 0) / 100);
+
+  const itemsHtml = [
+    ...contractors.slice(0, 4).map(
+      (c) => `
+      <li class="item-row">
+        <div class="item-head">
+          <strong>${escapeHtml(c.contractor_label || c.contractor_id)}</strong>
+          <span class="badge ${c.has_active_sanction ? "badge-danger" : "badge-gold"}">
+            ${escapeHtml((c.territory_ids || []).length)} município(s)${c.has_active_sanction ? " · Sanção ativa" : ""}
+          </span>
+        </div>
+        <div class="item-meta">
+          ${escapeHtml((c.contract_ids || []).length)} contrato(s) · Fluxo direto: <strong>${escapeHtml(formatBrl(Number(c.deterministic_flow_cents || 0) / 100))}</strong>
+          ${auditMode && c.cnpj_root_8 ? ` · Raiz CNPJ: <span class="mono">${escapeHtml(c.cnpj_root_8)}</span>` : ""}
+        </div>
+      </li>
+    `
+    ),
+    ...roots8.slice(0, 3).map(
+      (g) => `
+      <li class="item-row">
+        <div class="item-head">
+          <strong>Grupo empresarial (mesma raiz CNPJ ${escapeHtml(g.cnpj_root_8)})</strong>
+          <span class="badge ${g.any_sanctioned_branch ? "badge-danger" : "badge-gold"}">
+            ${escapeHtml((g.territory_ids || []).length)} município(s)${g.any_sanctioned_branch ? " · Filial sancionada" : ""}
+          </span>
+        </div>
+        <div class="item-meta">${escapeHtml((g.contractor_labels || g.contractor_ids || []).join(", "))}</div>
+      </li>
+    `
+    ),
+    ...partners.slice(0, 3).map(
+      (p) => `
+      <li class="item-row">
+        <div class="item-head">
+          <strong>Sócio em mais de um município: ${escapeHtml(p.partner_label || p.partner_id)}</strong>
+          <span class="badge badge-primary">${escapeHtml((p.territory_ids || []).length)} município(s)</span>
+        </div>
+        <div class="item-meta">
+          Empresas ligadas: ${escapeHtml((p.contractor_ids || []).length)}
+          ${auditMode && p.fiscal_edge_kind ? ` · ${escapeHtml(p.fiscal_edge_kind)}` : ""}
+        </div>
+      </li>
+    `
+    ),
+    ...intermediaries.slice(0, 3).map(
+      (im) => `
+      <li class="item-row">
+        <div class="item-head">
+          <strong>Intermediário regional: ${escapeHtml(im.entity_label || im.entity_id)}</strong>
+          <span class="badge badge-muted">${escapeHtml((im.territory_ids || []).length)} município(s)</span>
+        </div>
+        <div class="item-meta">Fluxo direto: <strong>${escapeHtml(formatBrl(Number(im.deterministic_flow_cents || 0) / 100))}</strong></div>
+      </li>
+    `
+    )
+  ].join("");
+
+  outEl.innerHTML = `
+    <div class="regional-overlap-card">
+      <div class="item-head">
+        <strong>${escapeHtml(
+          plainGuide
+            ? "Resumo de Sobreposição Regional"
+            : `RegionalOverlapReport (${report.mesh_id || "—"})`
+        )}</strong>
+        <span class="badge badge-primary">
+          Sobreposição: ${escapeHtml(shareText)}
+        </span>
+      </div>
+      <p class="item-meta u-mt-xs u-mb-xs">
+        ${escapeHtml(
+          plainGuide
+            ? `Nos ${(report.indexed_territory_ids || []).length} municípios analisados, ${overlapBrl} de um total de ${totalBrl} em contratos diretos envolve empresas, sócios ou grupos atuando em mais de uma cidade.`
+            : `Territórios indexados: ${(report.indexed_territory_ids || []).length}/${(report.requested_territory_ids || []).length} · Fluxo sobreposto: ${overlapBrl} / ${totalBrl} (${shareText}).`
+        )}
+      </p>
+      <div class="chip-list u-mt-0">
+        <span class="badge badge-muted">Contratadas sobrepostas: ${escapeHtml(contractors.length)}</span>
+        <span class="badge badge-muted">Grupos CNPJ raiz-8: ${escapeHtml(roots8.length)}</span>
+        <span class="badge badge-muted">Sócios compartilhados: ${escapeHtml(partners.length)}</span>
+        <span class="badge badge-muted">Intermediários: ${escapeHtml(intermediaries.length)}</span>
+        ${consortiaTerritories.length ? `<span class="badge badge-primary">Consórcios incluídos: ${escapeHtml(consortiaTerritories.length)}</span>` : ""}
+      </div>
+      ${
+        homonymyLeads.length
+          ? `<p class="item-meta u-mt-xs">
+              <span class="badge badge-gold">Conferência de homonímia necessária (${escapeHtml(homonymyLeads.length)})</span>
+              Coincidência de nome não prova mesma pessoa — confirmar documento antes de concluir vínculo.
+            </p>`
+          : ""
+      }
+      ${
+        itemsHtml
+          ? `<ul class="item-list u-mt-xs">${itemsHtml}</ul>`
+          : `<p class="empty-state u-mt-xs">Nenhuma empresa, sócio ou grupo com atuação sobreposta detectado entre os territórios consultados.</p>`
+      }
+      ${
+        auditMode
+          ? `<p class="item-meta mono u-mt-xs u-mb-0">overlap_sha256: ${escapeHtml(report.overlap_sha256_hex || "—")} · graph_sha256: ${escapeHtml(report.graph_sha256_hex || "—")}</p>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+export async function handleAnalyzeRegionalOverlap() {
+  const outEl = $("#regional-overlap-result");
+  if (!outEl) return;
+
+  const meshId = $("#regional-mesh-select")?.value || state.regionalMeshId || "ibge_macro_5";
+  const selectedRegionId = $("#regional-region-select")?.value || "";
+  let territoryIds = [];
+
+  if (selectedRegionId) {
+    try {
+      const drill = await fetchRegionDrilldown(selectedRegionId, { meshId });
+      latestRegionalDrilldown = drill;
+      const children = Array.isArray(drill?.children)
+        ? drill.children
+        : Array.isArray(drill?.leaves)
+          ? drill.leaves
+          : Array.isArray(drill?.municipalities)
+            ? drill.municipalities
+            : [];
+      territoryIds = children.map((c) => c.territory_id || c.id).filter(Boolean);
+    } catch {
+      // Fall back to region id or active municipalities below
+    }
+    if (!territoryIds.length) {
+      territoryIds = [selectedRegionId];
+    }
+  }
+
+  if (!territoryIds.length && state.selectedOverviewUf) {
+    territoryIds = (state.municipalities || [])
+      .filter((m) => String(m.uf || "").toUpperCase() === state.selectedOverviewUf)
+      .map((m) => m.id);
+  }
+  if (!territoryIds.length) {
+    territoryIds = Array.from(document.querySelectorAll(".js-compare-select"))
+      .map((s) => s.value)
+      .filter(Boolean);
+  }
+  if (!territoryIds.length && state.activeMunicipality?.id) {
+    territoryIds = [state.activeMunicipality.id];
+  }
+  territoryIds = [...new Set(territoryIds)];
+
+  if (!territoryIds.length) {
+    showToast("Selecione uma UF, região ou cidade ativa para analisar a sobreposição regional.");
+    return;
+  }
+
+  outEl.innerHTML = `<p class="empty-state">Calculando sobreposição regional na malha…</p>`;
+  try {
+    const report = await fetchLakehouseRegionalOverlap(meshId, territoryIds);
+    state.activeRegionalOverlap = report;
+    renderRegionalOverlapSummary(report);
+  } catch (err) {
+    renderErrorState(outEl, {
+      title: "Sobreposição regional indisponível",
+      message: err.message,
+      kind: err?.kind || "",
+      onRetry: handleAnalyzeRegionalOverlap
+    });
+  }
+}
+
 export async function loadStatesOverview() {
   const mapEl = $("#brazil-uf-map");
   if (!mapEl) return;
+  void loadRegionalMeshCatalog(state.regionalMeshId || "ibge_macro_5");
   try {
     const items = await apiRequest("/api/states/overview");
     state.statesOverview = Array.isArray(items) ? items : [];
@@ -754,9 +1045,12 @@ export function renderRegionalScaleBreadcrumbHtml(
 
 export async function loadRegionalScaleOverview(regionId, { meshId = state.regionalMeshId || "ibge_macro_5" } = {}) {
   try {
+    state.regionalMeshId = meshId;
     const regions = await fetchRegions({ meshId });
+    state.regionalRegions = Array.isArray(regions) ? regions : [];
     const rollup = regionId ? await fetchRegionRollup(regionId, { meshId }) : null;
     const drill = regionId ? await fetchRegionDrilldown(regionId, { meshId }) : null;
+    latestRegionalDrilldown = drill;
     state.activeRegionRollup = rollup;
     const selectedUf = String(state.selectedOverviewUf || state.activeMunicipality?.uf || "").toUpperCase();
     const macro = getMacroregionForUf(selectedUf);
@@ -784,9 +1078,37 @@ export async function loadRegionalScaleOverview(regionId, { meshId = state.regio
 export function bindMapBrEvents() {
   $("#btn-refresh-states-overview")?.addEventListener("click", loadStatesOverview);
   $("#btn-run-compare")?.addEventListener("click", handleCompareMunicipalities);
-  document.addEventListener("capiba:prefs-changed", () => {
+  $("#regional-mesh-select")?.addEventListener("change", async (ev) => {
+    const nextMesh = ev.target.value || "ibge_macro_5";
+    state.regionalMeshId = nextMesh;
+    state.activeRegionRollup = null;
+    state.activeRegionalOverlap = null;
+    latestRegionalDrilldown = null;
+    const overlapEl = $("#regional-overlap-result");
+    if (overlapEl) overlapEl.innerHTML = "";
+    await loadRegionalMeshCatalog(nextMesh);
     if (state.selectedOverviewUf && $("#brazil-uf-detail")) {
       renderSelectedUfDetail(state.selectedOverviewUf, latestUfByCode.get(state.selectedOverviewUf));
+    }
+  });
+  $("#regional-region-select")?.addEventListener("change", async (ev) => {
+    const regionId = ev.target.value || "";
+    if (!regionId) return;
+    const meshId = $("#regional-mesh-select")?.value || state.regionalMeshId || "ibge_macro_5";
+    const res = await loadRegionalScaleOverview(regionId, { meshId });
+    if (res?.rollup && state.selectedOverviewUf && $("#brazil-uf-detail")) {
+      renderSelectedUfDetail(state.selectedOverviewUf, latestUfByCode.get(state.selectedOverviewUf));
+    }
+    await handleAnalyzeRegionalOverlap();
+  });
+  $("#btn-regional-overlap")?.addEventListener("click", handleAnalyzeRegionalOverlap);
+  document.addEventListener("capiba:prefs-changed", () => {
+    syncRegionalMeshSelectLabels();
+    if (state.selectedOverviewUf && $("#brazil-uf-detail")) {
+      renderSelectedUfDetail(state.selectedOverviewUf, latestUfByCode.get(state.selectedOverviewUf));
+    }
+    if (state.activeRegionalOverlap) {
+      renderRegionalOverlapSummary(state.activeRegionalOverlap);
     }
   });
 }
