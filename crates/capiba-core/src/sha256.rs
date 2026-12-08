@@ -224,9 +224,9 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= core::hint::black_box(x ^ y);
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]

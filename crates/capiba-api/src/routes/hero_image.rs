@@ -9,8 +9,10 @@
 //! 3. On-demand backend proxy (Wikidata P1585 -> P18 -> ptwiki pageimages -> Wikimedia Commons 960px)
 //! 4. Offline editorial vector fallback by biome/UF on the frontend (zero visual failure)
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -538,6 +540,15 @@ fn build_wikimedia_image_client(
     timeout_secs: u64,
     ca_paths: &[PathBuf],
 ) -> Result<reqwest::Client, String> {
+    type WikimediaClientCache = Mutex<HashMap<(u64, Vec<PathBuf>), reqwest::Client>>;
+    static WIKIMEDIA_CLIENTS: OnceLock<WikimediaClientCache> = OnceLock::new();
+    let cache = WIKIMEDIA_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (timeout_secs, ca_paths.to_vec());
+    if let Ok(guard) = cache.lock()
+        && let Some(client) = guard.get(&key)
+    {
+        return Ok(client.clone());
+    }
     let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent("CapibaCivicTech/0.2 (https://github.com/capiba)")
@@ -552,9 +563,13 @@ fn build_wikimedia_image_client(
             }
         }));
 
-    apply_ca_cert_paths(builder, ca_paths)
+    let client = apply_ca_cert_paths(builder, ca_paths)
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
 }
 
 async fn get_json_no_throw(client: &reqwest::Client, url: &str) -> Result<Value, String> {

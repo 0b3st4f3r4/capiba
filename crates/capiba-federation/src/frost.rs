@@ -7,6 +7,7 @@
 //! 64-byte group signatures via `verify_strict`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey as DalekVerifyingKey};
 use fips204::ml_dsa_65;
@@ -299,7 +300,7 @@ pub enum SigningOutcome {
 }
 
 /// Sealed per-epoch guardian cryptographic state persisted in [`crate::custody::GUARDIAN_EPOCH_KEYS`].
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardianEpochState {
     /// Epoch number (`>= 0`).
     pub epoch: u64,
@@ -317,6 +318,27 @@ pub struct GuardianEpochState {
     pub group_verifying_key_hex: String,
     /// Authorized committee guardians for this epoch (including ML-DSA-65 public keys).
     pub guardians: Vec<GuardianNodeInfo>,
+}
+
+impl fmt::Debug for GuardianEpochState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardianEpochState")
+            .field("epoch", &self.epoch)
+            .field("threshold", &self.threshold)
+            .field("total_signers", &self.total_signers)
+            .field("local_guardian_id", &self.local_guardian_id)
+            .field("key_package_hex", &"[REDACTED]")
+            .field("public_key_package_hex", &self.public_key_package_hex)
+            .field("group_verifying_key_hex", &self.group_verifying_key_hex)
+            .field("guardians", &self.guardians)
+            .finish()
+    }
+}
+
+impl Drop for GuardianEpochState {
+    fn drop(&mut self) {
+        self.key_package_hex.zeroize();
+    }
 }
 
 impl GuardianEpochState {

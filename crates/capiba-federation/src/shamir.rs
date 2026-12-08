@@ -2,6 +2,7 @@
 //! with strict physical custody separation verification and zero dependency on `server_pepper`.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use capiba_core::sha256::{Sha256, ct_eq, hex_encode};
 use frost_ed25519::rand_core::{CryptoRng, RngCore};
@@ -171,7 +172,7 @@ pub struct ShamirShare {
 
 /// Auditable result of reconstructing a secret via Shamir `2-of-3` or `3-of-4` recovery.
 /// Zeroizes its internal secret buffer on [`Drop`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ShamirRecoveryOutcome {
     secret: Vec<u8>,
     /// Threshold scheme used during recovery (`2-of-3` or `3-of-4`).
@@ -184,6 +185,19 @@ pub struct ShamirRecoveryOutcome {
     pub verified_locations: Vec<PhysicalCustodyLocation>,
     /// Deterministic SHA-256 audit digest of the recovery operation (zero `server_pepper`).
     pub audit_digest_sha256: String,
+}
+
+impl fmt::Debug for ShamirRecoveryOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShamirRecoveryOutcome")
+            .field("secret", &"[REDACTED]")
+            .field("scheme", &self.scheme)
+            .field("split_id_hex", &self.split_id_hex)
+            .field("used_share_indices", &self.used_share_indices)
+            .field("verified_locations", &self.verified_locations)
+            .field("audit_digest_sha256", &self.audit_digest_sha256)
+            .finish()
+    }
 }
 
 impl ShamirRecoveryOutcome {

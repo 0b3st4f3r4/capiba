@@ -17,7 +17,8 @@ mod vault_notif_fed;
 use capiba_core::civic_stoch::{ExilePhase, RehabLattice};
 use capiba_core::sha256::sha256;
 use deadpool_postgres::{
-    Config as PoolConfig, GenericClient, ManagerConfig, Pool, RecyclingMethod, Runtime,
+    Config as PgPoolConfig, GenericClient, ManagerConfig, Pool, PoolConfig as ManagedPoolConfig,
+    RecyclingMethod, Runtime, Timeouts,
 };
 use serde_json::{Value, json};
 
@@ -42,7 +43,15 @@ pub const POSTGRES_IDENTITY_SCHEMA_SQL: &str =
     include_str!("../../../../sql/identity_schema_postgres.sql");
 
 pub(crate) fn pg_err(context: &str, err: impl std::fmt::Display) -> StoreError {
-    StoreError::BadRequest(format!("PostgreSQL ({context}): {err}"))
+    StoreError::Database(format!("PostgreSQL ({context}): {err}"))
+}
+
+fn parse_pool_env_u64(key: &str, default: u64, min: u64, max: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(min, max))
+        .unwrap_or(default)
 }
 
 pub(crate) fn build_pg_pool(database_url: &str) -> StoreResult<Pool> {
@@ -52,11 +61,25 @@ pub(crate) fn build_pg_pool(database_url: &str) -> StoreResult<Pool> {
             "URL PostgreSQL vazia.",
         )));
     }
-    let mut cfg = PoolConfig::new();
+    let max_size = parse_pool_env_u64("CAPIBA_PG_POOL_MAX_SIZE", 16, 2, 128) as usize;
+    let wait_secs = parse_pool_env_u64("CAPIBA_PG_POOL_WAIT_SECS", 10, 1, 120);
+    let create_secs = parse_pool_env_u64("CAPIBA_PG_POOL_CREATE_SECS", 10, 1, 120);
+    let recycle_secs = parse_pool_env_u64("CAPIBA_PG_POOL_RECYCLE_SECS", 5, 1, 60);
+
+    let mut cfg = PgPoolConfig::new();
     cfg.url = Some(url.to_owned());
     cfg.ssl_mode = infer_default_ssl_mode(url);
     cfg.manager = Some(ManagerConfig {
-        recycling_method: RecyclingMethod::Fast,
+        recycling_method: RecyclingMethod::Verified,
+    });
+    cfg.pool = Some(ManagedPoolConfig {
+        max_size,
+        timeouts: Timeouts {
+            wait: Some(std::time::Duration::from_secs(wait_secs)),
+            create: Some(std::time::Duration::from_secs(create_secs)),
+            recycle: Some(std::time::Duration::from_secs(recycle_secs)),
+        },
+        ..Default::default()
     });
     let tls = MakeRustlsConnect::from_env()?;
     cfg.create_pool(Some(Runtime::Tokio1), tls)

@@ -4,53 +4,25 @@
 //! auditable Shamir `2-of-3` / `3-of-4` recovery with physical separation verification.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use capiba_core::sha256::sha256_hex;
 use capiba_federation::{
     AntiSybilDossier, CeremonyKey, CheckpointGovernanceKind, CommitteeChallengeRecord,
     CustodyLedger, FederatedCheckpointEnvelope, FederationError, FrostRound1Request,
-    FrostRound2Request, GuardianClass, GuardianNodeInfo, MacroRegion, PUBLIC_CHALLENGE_WINDOW_SECS,
-    PhysicalCustodyLocation, PublicChallengeStatus, QuotaCommitteeRoster, QuotaGuardianSeat,
-    RegionalAttestation, SeatGeography, SeatRole, ShamirThresholdScheme, SuperCheckpointEnvelope,
-    SybilAffiliationRecord, aggregate_and_verify_super_checkpoint, build_frost_signing_package,
-    guardian_frost_round1, guardian_frost_round2, reconstruct_secret_shamir,
-    run_distributed_dkg_epoch_with_quotas, split_secret_shamir, verify_federated_checkpoint,
-    verify_super_checkpoint_with_quotas,
+    FrostRound2Request, GuardianClass, GuardianNodeInfo, InMemoryCustodyBackend, MacroRegion,
+    PUBLIC_CHALLENGE_WINDOW_SECS, PhysicalCustodyLocation, PublicChallengeStatus,
+    QuotaCommitteeRoster, QuotaGuardianSeat, RegionalAttestation, SeatGeography, SeatRole,
+    ShamirThresholdScheme, SuperCheckpointEnvelope, SybilAffiliationRecord,
+    aggregate_and_verify_super_checkpoint, build_frost_signing_package, guardian_frost_round1,
+    guardian_frost_round2, reconstruct_secret_shamir, run_distributed_dkg_epoch_with_quotas,
+    split_secret_shamir, verify_federated_checkpoint, verify_super_checkpoint_with_quotas,
 };
 use ed25519_dalek::SigningKey;
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes};
 use rand_chacha::ChaCha20Rng;
 use rand_chacha::rand_core::SeedableRng;
-
-static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempDb {
-    dir: PathBuf,
-    path: PathBuf,
-}
-
-impl TempDb {
-    fn new(tag: &str) -> Self {
-        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "capiba-fed-q82-{tag}-{}-{id}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let path = dir.join("custody.redb");
-        Self { dir, path }
-    }
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-    }
-}
 
 fn region_uf(region: MacroRegion, slot: usize) -> &'static str {
     match (region, slot) {
@@ -444,8 +416,11 @@ fn anti_sybil_rejects_dormant_low_activity_36m_conflicts_missing_attestation_and
 
 #[test]
 fn federated_checkpoint_anchoring_enforces_combined_quorums_and_policy_epoch_windows() {
-    let tmp = TempDb::new("checkpoint-quorum");
-    let ledger = CustodyLedger::open_with_key(&tmp.path, [0x41_u8; 32]).expect("open custody");
+    let ledger = CustodyLedger::open_with_backend(
+        Arc::new(InMemoryCustodyBackend::new()),
+        [0x41_u8; 32],
+    )
+    .expect("open custody");
     let (committee, _) = build_valid_20_seat_committee(3);
     let merkle_root = sha256_hex(b"merkle-root-phase2-8.2");
     let pqc_seed = [0x99_u8; 32];
@@ -614,8 +589,11 @@ fn federated_checkpoint_anchoring_enforces_combined_quorums_and_policy_epoch_win
 
 #[test]
 fn distributed_12_of_20_dkg_and_intra_macroregion_alternate_substitution_without_re_dkg() {
-    let tmp = TempDb::new("dist-12-of-20");
-    let ledger = CustodyLedger::open_with_key(&tmp.path, [0x52_u8; 32]).expect("open custody");
+    let ledger = CustodyLedger::open_with_backend(
+        Arc::new(InMemoryCustodyBackend::new()),
+        [0x52_u8; 32],
+    )
+    .expect("open custody");
     let (mut committee, pqc_seeds) = build_valid_20_seat_committee(4);
 
     // Run 12-of-20 distributed DKG across all 20 seats (15 Primary + 5 Alternate).
@@ -629,8 +607,11 @@ fn distributed_12_of_20_dkg_and_intra_macroregion_alternate_substitution_without
     let mut ledgers = BTreeMap::new();
     let mut stores = BTreeMap::new();
     for g in &dkg.guardians {
-        let g_dir = tmp.dir.join(format!("g-{}", g.frost_identifier));
-        let g_ledger = CustodyLedger::open_with_key(&g_dir, [0x61_u8; 32]).expect("g ledger");
+        let g_ledger = CustodyLedger::open_with_backend(
+            Arc::new(InMemoryCustodyBackend::new()),
+            [0x61_u8; 32],
+        )
+        .expect("g ledger");
         dkg.persist_guardian_epoch(&g_ledger, g.frost_identifier)
             .expect("persist epoch");
         ledgers.insert(g.frost_identifier, g_ledger);

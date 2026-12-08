@@ -39,6 +39,7 @@ tokio-postgres = { version = "0.7", optional = true }
 tokio-rustls = { workspace = true, optional = true }
 uuid.workspace = true
 webpki-roots = { workspace = true, optional = true }
+zeroize.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

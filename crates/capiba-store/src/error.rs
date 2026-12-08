@@ -39,6 +39,9 @@ pub enum StoreError {
     #[error("erro interno de banco de dados: {0}")]
     Db(#[from] rusqlite::Error),
 
+    #[error("erro interno de banco de dados: {0}")]
+    Database(String),
+
     #[error("erro criptográfico: {0}")]
     Crypto(String),
 

@@ -27,19 +27,20 @@ use crate::postgres_adapter::{build_pg_pool, init_pg_civic_schema, pg_err};
 #[cfg(feature = "postgres")]
 fn pg_sql_err(context: &str, err: tokio_postgres::Error) -> StoreError {
     if let Some(db_err) = err.as_db_error() {
+        let code = db_err.code().code();
         let detail = db_err.detail().unwrap_or("");
-        if detail.is_empty() {
-            StoreError::BadRequest(format!(
-                "PostgreSQL ({context}): {} ({})",
-                db_err.message(),
-                db_err.code().code()
-            ))
+        let formatted = if detail.is_empty() {
+            format!("PostgreSQL ({context}): {} ({code})", db_err.message())
         } else {
-            StoreError::BadRequest(format!(
-                "PostgreSQL ({context}): {} ({}) - {detail}",
-                db_err.message(),
-                db_err.code().code()
-            ))
+            format!(
+                "PostgreSQL ({context}): {} ({code}) - {detail}",
+                db_err.message()
+            )
+        };
+        match code {
+            "23505" => StoreError::Conflict(formatted),
+            "23502" | "23503" | "23514" | "22P02" => StoreError::BadRequest(formatted),
+            _ => StoreError::Database(formatted),
         }
     } else {
         pg_err(context, err)

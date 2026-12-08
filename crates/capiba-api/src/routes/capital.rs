@@ -4,6 +4,7 @@
 //! and System 3* (high-value silence queue and field audits).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -32,7 +33,7 @@ use crate::dto::{
     AmendmentsQuery, AuditQueueQuery, EquivocationsQuery, FieldAuditReq, LedgerEventApiOut,
     LoaQuery, QsaAlertsQuery, StewardshipAccountingReq,
 };
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::security::{
     authorize_operator_or_citizen_async, has_operator_headers, header_str,
     require_scoped_pass_nullifier, verify_operator_headers_async,
@@ -711,7 +712,7 @@ pub async fn capital_forensic_pack_handler(
         .oltp
         .get_silent_high_value_audit_queue_scoped(None, Some(&resolved_tid), 50)
         .await?;
-    let ledger_verify = state.oltp.verify_full_chain().await?;
+    let ledger_verify = state.oltp.verify_incremental_from_checkpoint().await?;
     let latest_checkpoint = state.oltp.latest_checkpoint().await?;
     let fork_manifest = state.lakehouse.build_full_fork_manifest().await.ok();
     let fiscal_flow_summary = state
@@ -746,11 +747,33 @@ pub async fn capital_forensic_pack_handler(
         "lakehouse_graph_sha256_hex": fork_manifest.as_ref().and_then(|m| m.graph_sha256_hex.clone()),
     });
 
-    let canonical_evidence_json = capiba_store::ledger_repo::canonical_json(&evidence);
-    let pack_sha256_hex = sha256_hex(canonical_evidence_json.as_bytes());
-    let signing_message = format!("capiba:forensic-pack:v1|{resolved_tid}|{pack_sha256_hex}");
-    let signature_envelope = state.keypair.sign(signing_message.as_bytes())?;
-    let signing_public_key = state.keypair.public_key_info();
+    let kp = Arc::clone(&state.keypair);
+    let tid_for_sign = resolved_tid.clone();
+    let (
+        evidence,
+        canonical_evidence_json,
+        pack_sha256_hex,
+        signing_message,
+        signature_envelope,
+        signing_public_key,
+    ) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let canonical_evidence_json = capiba_store::ledger_repo::canonical_json(&evidence);
+        let pack_sha256_hex = sha256_hex(canonical_evidence_json.as_bytes());
+        let signing_message =
+            format!("capiba:forensic-pack:v1|{tid_for_sign}|{pack_sha256_hex}");
+        let signature_envelope = kp.sign(signing_message.as_bytes())?;
+        let signing_public_key = kp.public_key_info();
+        Ok((
+            evidence,
+            canonical_evidence_json,
+            pack_sha256_hex,
+            signing_message,
+            signature_envelope,
+            signing_public_key,
+        ))
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::Crypto(format!("Erro interno de tarefa: {e}"))))??;
 
     Ok(Json(serde_json::json!({
         "schema": "capiba:b2-forensic-pack:v1",

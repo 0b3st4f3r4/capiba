@@ -1,8 +1,10 @@
 //! Astronomical solar ephemeris, Brazilian timezone resolution, biome/climate/hydrography/geology
 //! scientific baselines, territory resolution, and disk cache / HTTP client helpers.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use capiba_etl::brazil::BRAZIL_STATES;
@@ -1057,13 +1059,26 @@ pub(super) fn build_wiki_http_client(
     timeout_secs: u64,
     ca_paths: &[PathBuf],
 ) -> Result<reqwest::Client, String> {
+    type WikiClientCache = Mutex<HashMap<(u64, Vec<PathBuf>), reqwest::Client>>;
+    static WIKI_CLIENTS: OnceLock<WikiClientCache> = OnceLock::new();
+    let cache = WIKI_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (timeout_secs, ca_paths.to_vec());
+    if let Ok(guard) = cache.lock()
+        && let Some(client) = guard.get(&key)
+    {
+        return Ok(client.clone());
+    }
     let builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .user_agent("CapibaCivicTech/0.2 (https://github.com/capiba; wiki-sovereign-proxy)");
 
-    apply_ca_cert_paths(builder, ca_paths)
+    let client = apply_ca_cert_paths(builder, ca_paths)
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
 }
 
 pub(super) async fn get_json_opt(client: &reqwest::Client, url: &str) -> Option<Value> {

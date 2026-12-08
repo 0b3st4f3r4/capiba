@@ -2,6 +2,7 @@
 
 //! OAuth2 / OIDC + PKCE (S256) client for official Gov.br Single Sign-On integration.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine;
@@ -13,6 +14,25 @@ use reqwest::Url;
 use serde_json::Value;
 
 const GOVBR_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn shared_govbr_client(is_loopback_endpoint: bool) -> Result<&'static reqwest::Client, StoreError> {
+    static LOOPBACK_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    static REMOTE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let slot = if is_loopback_endpoint {
+        &LOOPBACK_CLIENT
+    } else {
+        &REMOTE_CLIENT
+    };
+    let res = slot.get_or_init(|| {
+        let mut builder = reqwest::Client::builder().timeout(GOVBR_HTTP_TIMEOUT);
+        if is_loopback_endpoint {
+            builder = builder.no_proxy();
+        }
+        builder.build().map_err(|e| e.to_string())
+    });
+    res.as_ref()
+        .map_err(|e| StoreError::Crypto(format!("Falha HTTP Gov.br: {e}")))
+}
 
 #[derive(Clone, Debug)]
 pub struct GovBrConfig {
@@ -193,13 +213,7 @@ impl GovBrConfig {
                             .is_ok_and(|ip| ip.is_loopback())
                 })
         });
-        let mut builder = reqwest::Client::builder().timeout(GOVBR_HTTP_TIMEOUT);
-        if is_loopback_endpoint {
-            builder = builder.no_proxy();
-        }
-        let client = builder
-            .build()
-            .map_err(|e| StoreError::Crypto(format!("Falha HTTP Gov.br: {e}")))?;
+        let client = shared_govbr_client(is_loopback_endpoint)?;
 
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "authorization_code"),

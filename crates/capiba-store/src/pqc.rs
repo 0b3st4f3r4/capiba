@@ -12,7 +12,7 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use argon2::{Algorithm, Argon2, Params, Version};
 use capiba_core::civic_stoch::SpentCapabilities;
 use capiba_core::cpf::RawCpf;
-use capiba_core::sha256::{hmac_sha256, sha256};
+use capiba_core::sha256::{ct_eq, hmac_sha256, sha256};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{
     Signature as EdSig, Signer as EdSigner, SigningKey as EdSigningKey,
@@ -22,6 +22,7 @@ use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer as PqcSigner, Verifier as PqcVerifier};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::error::{StoreError, StoreResult};
 
@@ -98,11 +99,13 @@ impl HybridKeypair {
     /// Deterministically derives the hybrid keypair from a secret seed (e.g., `CAPIBA_SIGNING_SEED`),
     /// ensuring stable keys across restarts when configured.
     pub fn from_seed_material(seed_material: &str) -> StoreResult<Self> {
-        let ed_seed = hmac_sha256(seed_material.as_bytes(), b"capiba:ed25519:v1");
-        let pqc_xi = hmac_sha256(seed_material.as_bytes(), b"capiba:ml-dsa-65:v1");
+        let mut ed_seed = hmac_sha256(seed_material.as_bytes(), b"capiba:ed25519:v1");
+        let mut pqc_xi = hmac_sha256(seed_material.as_bytes(), b"capiba:ml-dsa-65:v1");
 
         let ed_sk = EdSigningKey::from_bytes(&ed_seed);
         let (pqc_pk, pqc_sk) = ml_dsa_65::KG::keygen_from_seed(&pqc_xi);
+        ed_seed.zeroize();
+        pqc_xi.zeroize();
         Ok(Self {
             ed_sk,
             pqc_pk,
@@ -162,9 +165,13 @@ impl HybridKeypair {
         account_id: &str,
         action_scope: &str,
     ) -> String {
-        let ed_bytes = self.ed_sk.to_bytes();
-        let secret = pepper.filter(|p| !p.is_empty()).unwrap_or(&ed_bytes);
-        derive_action_nullifier_with_secret(secret, account_id, action_scope)
+        if let Some(p) = pepper.filter(|p| !p.is_empty()) {
+            return derive_action_nullifier_with_secret(p, account_id, action_scope);
+        }
+        let mut ed_bytes = self.ed_sk.to_bytes();
+        let out = derive_action_nullifier_with_secret(&ed_bytes, account_id, action_scope);
+        ed_bytes.zeroize();
+        out
     }
 
     pub fn seal_account_handle_with_pepper(
@@ -174,9 +181,23 @@ impl HybridKeypair {
         territory_id: &str,
         ephemeral_pubkey_hex: &str,
     ) -> String {
-        let ed_bytes = self.ed_sk.to_bytes();
-        let secret = pepper.filter(|p| !p.is_empty()).unwrap_or(&ed_bytes);
-        seal_account_handle_with_secret(secret, account_id, territory_id, ephemeral_pubkey_hex)
+        if let Some(p) = pepper.filter(|p| !p.is_empty()) {
+            return seal_account_handle_with_secret(
+                p,
+                account_id,
+                territory_id,
+                ephemeral_pubkey_hex,
+            );
+        }
+        let mut ed_bytes = self.ed_sk.to_bytes();
+        let out = seal_account_handle_with_secret(
+            &ed_bytes,
+            account_id,
+            territory_id,
+            ephemeral_pubkey_hex,
+        );
+        ed_bytes.zeroize();
+        out
     }
 
     pub fn unseal_account_handle_with_pepper(
@@ -186,9 +207,23 @@ impl HybridKeypair {
         territory_id: &str,
         ephemeral_pubkey_hex: &str,
     ) -> Option<String> {
-        let ed_bytes = self.ed_sk.to_bytes();
-        let secret = pepper.filter(|p| !p.is_empty()).unwrap_or(&ed_bytes);
-        unseal_account_handle_with_secret(secret, sealed, territory_id, ephemeral_pubkey_hex)
+        if let Some(p) = pepper.filter(|p| !p.is_empty()) {
+            return unseal_account_handle_with_secret(
+                p,
+                sealed,
+                territory_id,
+                ephemeral_pubkey_hex,
+            );
+        }
+        let mut ed_bytes = self.ed_sk.to_bytes();
+        let out = unseal_account_handle_with_secret(
+            &ed_bytes,
+            sealed,
+            territory_id,
+            ephemeral_pubkey_hex,
+        );
+        ed_bytes.zeroize();
+        out
     }
 }
 
@@ -283,11 +318,7 @@ pub fn unseal_account_handle_with_secret(
     mac_in.extend_from_slice(&ct);
     let expected_tag = hmac_sha256(&mac_key, &mac_in);
 
-    let diff = expected_tag
-        .iter()
-        .zip(actual_tag.iter())
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
-    if diff != 0 {
+    if !ct_eq(&expected_tag, &actual_tag) {
         return None;
     }
 

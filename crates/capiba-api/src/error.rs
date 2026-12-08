@@ -101,21 +101,65 @@ impl IntoResponse for ApiError {
             StoreError::Conflict(m) => {
                 (StatusCode::CONFLICT, Json(json!({ "detail": m }))).into_response()
             }
-            StoreError::Db(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "detail": format!("Erro de banco de dados: {e}") })),
-            )
-                .into_response(),
-            StoreError::Crypto(m) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "detail": m })),
-            )
-                .into_response(),
-            StoreError::Serialization(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "detail": format!("Erro de serialização JSON: {e}") })),
-            )
-                .into_response(),
+            StoreError::Db(e) => {
+                tracing::error!(error = %e, "Erro interno SQLite");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "detail": "Erro interno de banco de dados." })),
+                )
+                    .into_response()
+            }
+            StoreError::Database(m) => {
+                tracing::error!(error = %m, "Erro interno de banco de dados");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "detail": "Erro interno de banco de dados." })),
+                )
+                    .into_response()
+            }
+            StoreError::Crypto(m) => {
+                tracing::error!(error = %m, "Erro interno de processamento criptográfico");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "detail": "Erro interno de processamento criptográfico." })),
+                )
+                    .into_response()
+            }
+            StoreError::Serialization(e) => {
+                tracing::error!(error = %e, "Erro interno de serialização JSON");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "detail": "Erro interno de serialização." })),
+                )
+                    .into_response()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    #[tokio::test]
+    async fn internal_errors_are_redacted_in_http_500_responses() {
+        let cases = [
+            StoreError::Database(String::from(
+                "PostgreSQL (pool): connection refused to 10.0.0.12:5432 secret_db",
+            )),
+            StoreError::Crypto(String::from("internal seed panic detail xyz123")),
+            StoreError::Serialization(serde_json::from_str::<serde_json::Value>("{bad").unwrap_err()),
+        ];
+        for err in cases {
+            let resp = ApiError(err).into_response();
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = to_bytes(resp.into_body(), 4096).await.unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(!text.contains("10.0.0.12"));
+            assert!(!text.contains("secret_db"));
+            assert!(!text.contains("xyz123"));
+            assert!(!text.contains("EOF while parsing"));
         }
     }
 }

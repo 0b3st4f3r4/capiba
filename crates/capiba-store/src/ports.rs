@@ -7,6 +7,7 @@
 //! to be swapped without changing HTTP handlers or stochological rules.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use capiba_core::geo::RawDeviceCoords;
 use capiba_core::ledger::ChainVerification;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroize;
 
 use crate::algedonia_repo::{
     CommunityAttestationInput, CommunityAttestationReceipt, MediatedEntityProfileOut,
@@ -76,10 +78,25 @@ impl OltpBackendKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OutboxSignerContext {
     pub origin_node_id: String,
     pub ed_signing_seed_bytes: [u8; 32],
+}
+
+impl fmt::Debug for OutboxSignerContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutboxSignerContext")
+            .field("origin_node_id", &self.origin_node_id)
+            .field("ed_signing_seed_bytes", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for OutboxSignerContext {
+    fn drop(&mut self) {
+        self.ed_signing_seed_bytes.zeroize();
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

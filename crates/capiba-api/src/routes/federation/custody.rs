@@ -115,18 +115,19 @@ pub async fn fork_manifest_handler(
         }
     }
 
-    let ver = state.oltp.verify_full_chain().await?;
+    let ver = state.oltp.verify_incremental_from_checkpoint().await?;
     let cp = state.oltp.latest_checkpoint().await?;
     let checkpoint_merkle_root = cp
         .as_ref()
         .map(|c| c.merkle_root.clone())
         .unwrap_or_else(|| ver.last_entry_hash.clone());
 
-    let (manifest, heads, tip_hash) = {
-        let rt = state
-            .federation
+    let federation = Arc::clone(&state.federation);
+    let cm_root_for_task = checkpoint_merkle_root.clone();
+    let (manifest, heads, tip_hash) = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        let rt = federation
             .lock()
-            .map_err(|_| StoreError::Crypto(String::from("Mutex da federação corrompido.")))?;
+            .map_err(|_| ApiError(StoreError::Crypto(String::from("Mutex da federação corrompido."))))?;
         let (heads, tip_hash) = rt.custody_tip().map_err(federation_err_to_store)?;
         let parent_custody_seal_hash = if heads.control_active_seq == 0 {
             [0_u8; 32]
@@ -141,7 +142,7 @@ pub async fn fork_manifest_handler(
         let manifest = ForkManifest::sign(
             fork_id,
             target_id,
-            &checkpoint_merkle_root,
+            &cm_root_for_task,
             heads.control_active_seq,
             parent_custody_seal_hash,
             epoch,
@@ -158,8 +159,10 @@ pub async fn fork_manifest_handler(
         } else {
             let _ = manifest.verify().map_err(federation_err_to_store)?;
         }
-        (manifest, heads, tip_hash)
-    };
+        Ok((manifest, heads, tip_hash))
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::Crypto(format!("Erro interno de tarefa: {e}"))))??;
 
     let public_keys = state.keypair.public_key_info();
     Ok(Json(json!({

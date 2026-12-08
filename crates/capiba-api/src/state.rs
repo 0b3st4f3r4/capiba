@@ -46,6 +46,7 @@ use crate::mtls::MtlsConfig;
 use crate::scheduler::SchedulerConfig;
 use crate::security::{SecurityConfig, is_loopback_bind};
 use crate::sql_custody::SqlCustodyBackend;
+use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -557,6 +558,13 @@ impl FederationRuntime {
     }
 }
 
+impl Drop for FederationRuntime {
+    fn drop(&mut self) {
+        self.ed_seed.zeroize();
+        self.pqc_seed.zeroize();
+    }
+}
+
 /// Process-local keyed async lock pool scoped to an [`AppState`] instance.
 #[derive(Clone, Default)]
 pub struct KeyedAsyncLockPool {
@@ -619,7 +627,24 @@ impl AppRuntimeFlags {
 }
 
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppState(Arc<AppStateInner>);
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for AppState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+#[derive(Clone)]
+pub struct AppStateInner {
     pub role: NodeRole,
     pub node_id: String,
     pub db_path: PathBuf,
@@ -658,6 +683,17 @@ pub struct AppState {
     pub hero_fetch_locks: KeyedAsyncLockPool,
     pub wiki_fetch_locks: KeyedAsyncLockPool,
     pub draining: Arc<AtomicBool>,
+}
+
+impl Drop for AppStateInner {
+    fn drop(&mut self) {
+        self.salt.zeroize();
+        self.identity_pepper.zeroize();
+        if let Some(ref mut s) = self.nullifier_secret {
+            s.zeroize();
+        }
+        self.ed_signing_seed_bytes.zeroize();
+    }
 }
 
 impl AppState {
@@ -1078,7 +1114,7 @@ impl AppState {
             .unwrap_or_else(|| PathBuf::from("data/lakehouse"));
         let lakehouse = Arc::new(CapibaLakehouse::open_local(lakehouse_dir));
         let embedder: Arc<dyn EmbeddingPort> = Arc::new(DeterministicHashEmbedder::default());
-        Ok(Self {
+        Ok(Self(Arc::new(AppStateInner {
             role,
             node_id: default_node_id,
             db_path,
@@ -1117,7 +1153,7 @@ impl AppState {
             hero_fetch_locks: KeyedAsyncLockPool::default(),
             wiki_fetch_locks: KeyedAsyncLockPool::default(),
             draining: Arc::new(AtomicBool::new(false)),
-        })
+        })))
     }
 
     pub fn begin_draining(&self) {

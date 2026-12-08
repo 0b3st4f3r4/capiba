@@ -22,6 +22,7 @@ use capiba_core::sha256::{Sha256, hex_encode, sha256};
 use rand_chacha::ChaCha20Rng;
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 use serde_json::json;
+use zeroize::Zeroize;
 
 pub use self::backend::{
     CustodyKvBackend, CustodyReadOps, CustodyWriteOps, InMemoryCustodyBackend, RedbCustodyBackend,
@@ -1143,6 +1144,12 @@ impl CustodyLedger {
             }
             Ok(out)
         })
+    }
+}
+
+impl Drop for CustodyLedger {
+    fn drop(&mut self) {
+        self.mac_key.zeroize();
     }
 }
 

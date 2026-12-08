@@ -396,6 +396,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]
@@ -491,6 +492,7 @@ dependencies = [
  "tokio-rustls",
  "uuid",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

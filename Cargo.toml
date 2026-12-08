@@ -26,7 +26,7 @@ argon2 = "0.5"
 axum = "0.8"
 blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 fips204 = "0.5"
 frost-ed25519 = "2"
 hex = "0.4"
@@ -54,10 +54,20 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+opt-level = 2
 
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+panic = "unwind"
+
+[profile.release.package.capiba-wasm]
+opt-level = "z"
+
+[profile.release.package.capiba-core]
+opt-level = "z"
+
+[profile.release.package.capiba-stoch]
+opt-level = "z"

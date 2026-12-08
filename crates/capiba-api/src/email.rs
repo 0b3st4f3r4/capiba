@@ -4,7 +4,7 @@
 //! HTTP webhook, or local console mode in development).
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine;
@@ -17,6 +17,25 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn shared_webhook_client(is_loopback: bool) -> Result<&'static reqwest::Client, StoreError> {
+    static LOOPBACK_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    static REMOTE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let slot = if is_loopback {
+        &LOOPBACK_CLIENT
+    } else {
+        &REMOTE_CLIENT
+    };
+    let res = slot.get_or_init(|| {
+        let mut builder = reqwest::Client::builder().timeout(DELIVERY_TIMEOUT);
+        if is_loopback {
+            builder = builder.no_proxy();
+        }
+        builder.build().map_err(|e| e.to_string())
+    });
+    res.as_ref()
+        .map_err(|e| StoreError::Crypto(format!("Falha ao inicializar cliente HTTP de e-mail: {e}")))
+}
 
 #[derive(Clone, Debug)]
 pub struct EmailConfig {
@@ -210,13 +229,7 @@ pub async fn send_two_factor_code_email(
                         .parse::<std::net::IpAddr>()
                         .is_ok_and(|ip| ip.is_loopback())
             });
-        let mut builder = reqwest::Client::builder().timeout(DELIVERY_TIMEOUT);
-        if is_loopback {
-            builder = builder.no_proxy();
-        }
-        let client = builder
-            .build()
-            .map_err(|e| StoreError::Crypto(format!("Falha ao inicializar cliente HTTP de e-mail: {e}")))?;
+        let client = shared_webhook_client(is_loopback)?;
         let mut req = client.post(webhook_url).json(&json!({
             "from": safe_from,
             "to": safe_to,

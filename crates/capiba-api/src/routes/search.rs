@@ -4,6 +4,8 @@
 //! (DeepSeek, OpenAI, Anthropic Claude, Google Gemini, OpenRouter, Groq, Mistral, xAI, Ollama/LM Studio),
 //! preserving `connect-src 'self'` in CSP and protecting API keys on the backend.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::Json;
@@ -165,15 +167,28 @@ fn build_search_http_client(
     timeout_secs: u64,
     target_url: &str,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    if is_loopback_url(target_url) {
+    static SEARCH_CLIENTS: OnceLock<Mutex<HashMap<(u64, bool), reqwest::Client>>> =
+        OnceLock::new();
+    let is_loopback = is_loopback_url(target_url);
+    let cache = SEARCH_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(client) = guard.get(&(timeout_secs, is_loopback))
+    {
+        return Ok(client.clone());
+    }
+    let client = if is_loopback {
         reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(timeout_secs))
             .user_agent("CapibaCivicTech/0.2 (https://github.com/0b3st4f3r4/capiba)")
-            .build()
+            .build()?
     } else {
-        build_http_client(timeout_secs)
+        build_http_client(timeout_secs)?
+    };
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert((timeout_secs, is_loopback), client.clone());
     }
+    Ok(client)
 }
 
 pub async fn web_search_handler(
