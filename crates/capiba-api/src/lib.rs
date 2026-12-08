@@ -291,6 +291,10 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             get(reputation::regulatory_inertia_handler),
         )
         .route(
+            "/api/curation/participatory-validation/evaluate",
+            post(reputation::evaluate_participatory_validation_handler),
+        )
+        .route(
             "/api/reputation/{entity_type}/{entity_id}",
             get(reputation::reputation_profile_handler),
         )
@@ -360,6 +364,14 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         .route(
             "/api/lakehouse/diagnostics",
             get(lakehouse::lakehouse_diagnostics_handler),
+        )
+        .route(
+            "/api/lakehouse/historical/ibge-1989-2017",
+            get(lakehouse::lakehouse_historical_ibge_handler),
+        )
+        .route(
+            "/api/lakehouse/geo/point-layers",
+            get(lakehouse::lakehouse_point_layers_handler),
         )
         .route(
             "/api/lakehouse/graph/regional-overlap",

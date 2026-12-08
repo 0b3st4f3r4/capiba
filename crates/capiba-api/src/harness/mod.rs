@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 pub use filter::{
     build_territory_evidence_bundle, enrich_bundle_with_gold_diagnostics,
     enrich_bundle_with_perimeter_theta, enrich_bundle_with_vector_lakehouse,
-    resolve_provisional_rollup_provenance_db, stamp_provisional_rollup_provenance,
+    resolve_provisional_rollup_provenance_db, resolve_regional_harness_scope_db,
+    stamp_provisional_rollup_provenance,
 };
 pub use verification::{
     build_algedonic_redirect_report, build_deterministic_fallback_report,
@@ -68,6 +69,13 @@ pub struct FdeSummary {
     pub both_conflicts: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegionalHarnessScope {
+    pub mesh_id: String,
+    pub region_id: String,
+    pub leaf_territory_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarnessReport {
     pub regime: String,
@@ -110,6 +118,8 @@ pub struct HarnessReport {
     pub answer_word_count: usize,
     #[serde(default)]
     pub cognitive_budget_exceeded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regional_scope: Option<RegionalHarnessScope>,
     pub receipt_sha256: String,
 }
 
@@ -117,6 +127,7 @@ pub struct HarnessReport {
 pub struct EvidenceBundle {
     pub territory_id: Option<String>,
     pub territory_label: String,
+    pub regional_scope: Option<RegionalHarnessScope>,
     pub context_lines: Vec<String>,
     pub valid_ref_ids: HashSet<String>,
     pub sources_consulted: Vec<EvidenceSourceRef>,

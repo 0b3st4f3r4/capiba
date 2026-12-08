@@ -42,6 +42,14 @@ pub fn build_stochological_system_prompt(
     if let Some(term) = signal_term.map(str::trim).filter(|s| !s.is_empty()) {
         ctx_parts.push(format!("termo regional: {term}"));
     }
+    if let Some(ref scope) = bundle.regional_scope {
+        ctx_parts.push(format!(
+            "escopo multi-região unimesh (malha={}, região={}, {} municípios-folha; PublicDocuments Multi-Região são contexto administrativo oficial não-causal)",
+            scope.mesh_id,
+            scope.region_id,
+            scope.leaf_territory_ids.len()
+        ));
+    }
 
     let evidence_block = bundle.context_lines.join("\n");
     let gaps_block = if bundle.archive_gaps.is_empty() {
@@ -530,6 +538,7 @@ fn build_harness_report_from_bundle(
         band_width_ppm: DEFAULT_BAND_WIDTH_PPM,
         answer_word_count: 0,
         cognitive_budget_exceeded: false,
+        regional_scope: bundle.regional_scope.clone(),
         receipt_sha256,
     }
 }
@@ -670,6 +679,7 @@ pub fn build_algedonic_redirect_report(prompt: &str, reasons: Vec<String>) -> (S
         band_width_ppm: DEFAULT_BAND_WIDTH_PPM,
         answer_word_count: OFFICIAL_REDIRECT_MESSAGE.split_whitespace().count(),
         cognitive_budget_exceeded: false,
+        regional_scope: None,
         receipt_sha256,
     };
 

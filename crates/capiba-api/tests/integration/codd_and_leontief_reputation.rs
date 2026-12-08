@@ -737,3 +737,178 @@ async fn phase2_regulatory_inertia_parallel_gate_and_profile_enrichment() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[tokio::test]
+async fn phase3_participatory_validation_evaluate_enforces_stop_the_line_safety_and_voice_fallback() {
+    let tmp = std::env::temp_dir().join(format!("capiba_p3_part_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("part.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    let state = AppState::new(
+        db_path,
+        static_dir,
+        web_dir,
+        String::from("p3-part-salt"),
+        "p3-part-seed",
+    )
+    .expect("state");
+    let app = create_router(state);
+
+    let slots = [
+        ("N", "AM", "amazonia"),
+        ("NE", "PE", "caatinga"),
+        ("CO", "GO", "cerrado"),
+        ("SE", "MG", "mata-atlantica"),
+        ("S", "RS", "pampa"),
+    ];
+    let make_sessions = || -> Vec<Value> {
+        (0..60_usize)
+            .map(|i| {
+                let (reg, uf, biome) = slots[i % slots.len()];
+                json!({
+                    "session_id": format!("sess-{i:03}"),
+                    "macro_region": reg,
+                    "uf": uf,
+                    "biome_key": biome,
+                    "has_associative_or_council_link": i % 2 == 1,
+                    "low_education": i < 30,
+                    "plain_guide_active": true,
+                    "task1_completed": true,
+                    "task2_completed": true,
+                    "task3_completed": true,
+                    "task4_completed": true,
+                    "technical_jargon_leaks": 0,
+                    "regional_voice_comprehension_ppm": 900_000,
+                    "expression_confusion_count": 0,
+                    "safety_audit": {
+                        "pwa_installed_in_coercion_area": false,
+                        "real_cpf_used": false,
+                        "local_storage_wiped": true
+                    }
+                })
+            })
+            .collect()
+    };
+
+    // 1. Unauthenticated request -> 401
+    let (st_unauth, _) = send(
+        &app,
+        Method::POST,
+        "/api/curation/participatory-validation/evaluate",
+        None,
+        Some(json!({ "wave": "wave2_continuous", "sessions": [] })),
+    )
+    .await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    // Register citizen session
+    let (st_reg, reg) = send(
+        &app,
+        Method::POST,
+        "/api/auth/register",
+        None,
+        Some(json!({
+            "cpf": "52998224725",
+            "password": "senha-part-123",
+            "display_name": "Curadora Onda 2",
+            "housing_status": "unhoused_nomadic_choice",
+            "territory_id": "br-pe-recife"
+        })),
+    )
+    .await;
+    assert_eq!(st_reg, StatusCode::CREATED);
+    let tok = reg["access_token"].as_str().unwrap().to_owned();
+
+    // 2. Passing national sample with localized voice fallback directive (PE/caatinga < 750k)
+    let mut passing_sessions = make_sessions();
+    for s in &mut passing_sessions {
+        if s["uf"] == "PE" && s["biome_key"] == "caatinga" {
+            s["regional_voice_comprehension_ppm"] = json!(650_000);
+        }
+    }
+    let (st_ok, rep_ok) = send(
+        &app,
+        Method::POST,
+        "/api/curation/participatory-validation/evaluate",
+        Some(&tok),
+        Some(json!({
+            "wave": "wave2_continuous",
+            "sessions": passing_sessions
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "evaluate failed: {rep_ok}");
+    assert_eq!(rep_ok["wave"], "wave2_continuous");
+    assert_eq!(rep_ok["sample_valid"], true);
+    assert_eq!(rep_ok["safety_audit_passed"], true);
+    assert_eq!(rep_ok["stop_the_line_triggered"], false);
+    assert_eq!(rep_ok["release_approved"], true);
+    assert_eq!(rep_ok["release_blocked"], false);
+    let fallbacks = rep_ok["localized_voice_fallbacks"].as_array().unwrap();
+    assert_eq!(fallbacks.len(), 1);
+    assert_eq!(fallbacks[0]["uf"], "PE");
+    assert_eq!(fallbacks[0]["biome_key"], "caatinga");
+    assert_eq!(fallbacks[0]["fallback_to_neutral_plain_language"], true);
+
+    // 3. Stop-the-Line: Task 1 < 80% and plainGuide jargon leaks
+    let mut stop_sessions = make_sessions();
+    for s in stop_sessions.iter_mut().take(15) {
+        s["task1_completed"] = json!(false);
+    }
+    stop_sessions[0]["technical_jargon_leaks"] = json!(2);
+    let (st_stop, rep_stop) = send(
+        &app,
+        Method::POST,
+        "/api/curation/participatory-validation/evaluate",
+        Some(&tok),
+        Some(json!({
+            "wave": "wave1_pre_beta",
+            "sessions": stop_sessions
+        })),
+    )
+    .await;
+    assert_eq!(st_stop, StatusCode::OK);
+    assert_eq!(rep_stop["stop_the_line_triggered"], true);
+    assert_eq!(rep_stop["release_blocked"], true);
+    assert_eq!(rep_stop["release_approved"], false);
+    let reasons = rep_stop["stop_the_line_reasons"].as_array().unwrap();
+    assert!(reasons.iter().any(|r| r["reason"] == "task1_below_threshold"));
+    assert!(reasons.iter().any(|r| r["reason"] == "technical_jargon_leak_in_plain_guide"));
+
+    // 4. Ethical FieldProtocolSafetyAudit violation rejects sessions & blocks release
+    let mut unsafe_sessions = make_sessions();
+    unsafe_sessions[0]["safety_audit"] = json!({
+        "pwa_installed_in_coercion_area": true,
+        "real_cpf_used": false,
+        "local_storage_wiped": true
+    });
+    unsafe_sessions[1]["safety_audit"] = json!({
+        "pwa_installed_in_coercion_area": false,
+        "real_cpf_used": true,
+        "local_storage_wiped": false
+    });
+    let (st_unsafe, rep_unsafe) = send(
+        &app,
+        Method::POST,
+        "/api/curation/participatory-validation/evaluate",
+        Some(&tok),
+        Some(json!({
+            "wave": "wave2_continuous",
+            "sessions": unsafe_sessions
+        })),
+    )
+    .await;
+    assert_eq!(st_unsafe, StatusCode::OK);
+    assert_eq!(rep_unsafe["safety_audit_passed"], false);
+    assert_eq!(rep_unsafe["rejected_sessions_count"], 2);
+    assert_eq!(rep_unsafe["coercion_area_violations"], 1);
+    assert_eq!(rep_unsafe["real_cpf_violations"], 1);
+    assert_eq!(rep_unsafe["unwiped_storage_violations"], 1);
+    assert_eq!(rep_unsafe["release_blocked"], true);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+

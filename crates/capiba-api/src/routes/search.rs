@@ -25,7 +25,7 @@ use crate::harness::{
     build_stochological_system_prompt, build_territory_evidence_bundle,
     enrich_bundle_with_gold_diagnostics, enrich_bundle_with_perimeter_theta,
     enrich_bundle_with_vector_lakehouse, resolve_provisional_rollup_provenance_db,
-    stamp_provisional_rollup_provenance, verify_llm_output,
+    resolve_regional_harness_scope_db, stamp_provisional_rollup_provenance, verify_llm_output,
 };
 use crate::llm::{
     LlmCallRequest, LlmProvider, ProviderDescriptor, extract_host, invoke_llm, is_loopback_url,
@@ -93,6 +93,10 @@ pub struct AssistantAskReq {
     pub territory_id: Option<String>,
     #[serde(default)]
     pub municipality_id: Option<String>,
+    #[serde(default)]
+    pub mesh_id: Option<String>,
+    #[serde(default)]
+    pub region_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -462,20 +466,64 @@ pub async fn assistant_ask_handler(
         return Err(ApiError(StoreError::Privacy(violation)));
     }
 
-    // 2. Grounding somente-leitura via porta OLTP (Filter I FDE + operador `step` -> Regime)
+    // 2. Plano B uni-mesh regional scope resolution (rejecting cross-mesh intersections!)
+    let regional_scope = {
+        let db = state.civic_sql_db()?;
+        let req_mesh = body.mesh_id.clone();
+        let req_region = body.region_id.clone();
+        let req_tid = body.territory_id.clone();
+        let req_mun = body.municipality_id.clone();
+        tokio::task::spawn_blocking(move || {
+            resolve_regional_harness_scope_db(
+                &db,
+                req_mesh.as_deref(),
+                req_region.as_deref(),
+                req_tid.as_deref(),
+                req_mun.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))??
+    };
+
+    let effective_tid = regional_scope
+        .as_ref()
+        .map(|s| s.region_id.as_str())
+        .or(body.territory_id.as_deref());
+    let effective_mun_id = if regional_scope.is_some() {
+        None
+    } else {
+        body.municipality_id.as_deref()
+    };
+    let effective_city = if regional_scope.is_some() {
+        None
+    } else {
+        body.city_name.as_deref()
+    };
+    let effective_uf = if regional_scope.is_some() {
+        None
+    } else {
+        body.uf.as_deref()
+    };
+
+    // 3. Grounding somente-leitura via porta OLTP (Filter I FDE + operador `step` -> Regime)
     let mut bundle = build_territory_evidence_bundle(
         state.oltp.as_ref(),
-        body.territory_id.as_deref(),
-        body.municipality_id.as_deref(),
-        body.city_name.as_deref(),
-        body.uf.as_deref(),
+        effective_tid,
+        effective_mun_id,
+        effective_city,
+        effective_uf,
     )
     .await?;
+    bundle.regional_scope = regional_scope.clone();
 
     if let Some(ref tid) = bundle.territory_id {
         let tid_owned = tid.clone();
         let prompt_owned = prompt.clone();
-        let req_tid = body.territory_id.clone();
+        let req_tid = regional_scope
+            .as_ref()
+            .map(|s| s.region_id.clone())
+            .or_else(|| body.territory_id.clone());
         let req_tname = body.territory_name.clone();
         if let Ok(db) = state.civic_sql_db()
             && let Ok(Some((local_m, frost_m))) = tokio::task::spawn_blocking(move || {

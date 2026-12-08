@@ -555,3 +555,442 @@ async fn phase2_lakehouse_regional_overlap_http_enforces_deterministic_keys() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn phase3_historical_ibge_point_layers_and_multi_region_qd_harness_e2e() {
+    use axum::routing::post;
+    use axum::Json;
+    use capiba_lakehouse::contextual_layers::{
+        CivicPointKind, ContextualLayerKind, ContextualPolygonFeature, GeoreferencedCivicPoint,
+    };
+    use capiba_lakehouse::iceberg::{Ibge1989To2017BridgeEntry, IbgeHistoricalBridgeTable};
+    use capiba_store::regional_repo::{
+        RegionalMeshSeed, TransversalMeshGroupSeed, seed_macroregions_and_mesh_db,
+        seed_transversal_mesh_db,
+    };
+    use capiba_store::sql_db::CivicSqlDb;
+    use serde_json::json;
+
+    let tmp = std::env::temp_dir().join(format!("capiba_p3_lk_api_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("p3_lk.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    {
+        let sql_db = CivicSqlDb::open_sqlite(&db_path).expect("sql db");
+        sql_db
+            .in_transaction(|tx| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                     ('br-pa', 'br', 'state', 'Pará', '15', '{\"uf\":\"PA\"}', '2026-12-08T00:00:00Z'),
+                     ('br-ba', 'br', 'state', 'Bahia', '29', '{\"uf\":\"BA\"}', '2026-12-08T00:00:00Z'),
+                     ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', '{\"uf\":\"PE\"}', '2026-12-08T00:00:00Z'),
+                     ('br-pa-mojui-dos-campos', 'br-pa', 'municipality', 'Mojuí dos Campos', '1504752', '{\"uf\":\"PA\"}', '2026-12-08T00:00:00Z'),
+                     ('br-ba-salvador', 'br-ba', 'municipality', 'Salvador', '2927408', '{\"uf\":\"BA\"}', '2026-12-08T00:00:00Z')",
+                    &[],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO territory_indicators (
+                        territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at
+                     ) VALUES
+                     ('br-pe-recife', 'populacao_total', 14889200000, 'hab', 2022, 'IBGE', '2026-12-08T00:00:00Z'),
+                     ('br-pe-olinda', 'populacao_total', 3499760000, 'hab', 2022, 'IBGE', '2026-12-08T00:00:00Z'),
+                     ('br-pa-mojui-dos-campos', 'populacao_total', 235000000, 'hab', 2022, 'IBGE', '2026-12-08T00:00:00Z')",
+                    &[],
+                )?;
+                Ok(())
+            })
+            .expect("seed territories");
+        seed_macroregions_and_mesh_db(&sql_db, None, Some("2020-01-01")).expect("seed macro");
+        seed_transversal_mesh_db(
+            &sql_db,
+            &RegionalMeshSeed {
+                mesh_id: String::from("sus_cir"),
+                mesh_kind: String::from("sus_cir"),
+                vintage_year: 2024,
+                valid_from: String::from("2024-01-01"),
+                valid_to: None,
+                is_exact_partition: false,
+                source_name: String::from("DATASUS"),
+            },
+            &[TransversalMeshGroupSeed {
+                group_id: String::from("cir-pe-01"),
+                name: String::from("CIR I Recife/Olinda"),
+                ibge_code: None,
+                member_municipality_ids: vec![
+                    String::from("br-pe-recife"),
+                    String::from("br-pe-olinda"),
+                ],
+            }],
+        )
+        .expect("seed sus_cir");
+    }
+
+    let mut state = AppState::new(
+        db_path,
+        static_dir,
+        web_dir,
+        String::from("p3-lk-salt"),
+        "p3-lk-seed",
+    )
+    .expect("state");
+
+    // Mock local OpenAI-compatible LLM server capturing system prompt for multi-region check
+    let mock_llm = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async move {
+            Json(json!({
+                "model": "qwen2.5:7b",
+                "choices": [{
+                    "message": {
+                        "content": serde_json::json!({
+                            "answer": "Síntese regional baseada nas gazetas do Querido Diário.",
+                            "claims": [{
+                                "text": "Extratos de merenda escolar em Recife e Olinda.",
+                                "evidentiality": "official_record",
+                                "source_refs": ["VEC:qd:2611606:2026-01-15:rec001"]
+                            }]
+                        }).to_string()
+                    }
+                }],
+                "usage": { "prompt_tokens": 12, "completion_tokens": 10, "total_tokens": 22 }
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock llm");
+    let llm_addr = listener.local_addr().expect("addr");
+    let _llm_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_llm).await;
+    });
+    state.search.allow_local_llm = true;
+
+    let app_empty = create_router(state.clone());
+
+    // 1. Before materialization: IBGE historical returns 404, point-layers returns empty reports array
+    let (st_hist_404, _) = send_raw(
+        &app_empty,
+        Method::GET,
+        "/api/lakehouse/historical/ibge-1989-2017?territory_id=br-pe-recife",
+        None,
+    )
+    .await;
+    assert_eq!(st_hist_404, StatusCode::NOT_FOUND);
+
+    let (st_pt_empty, pt_empty_bytes) =
+        send_raw(&app_empty, Method::GET, "/api/lakehouse/geo/point-layers", None).await;
+    assert_eq!(st_pt_empty, StatusCode::OK);
+    let pt_empty: Value = serde_json::from_slice(&pt_empty_bytes).unwrap();
+    assert_eq!(pt_empty["area_proration_prohibited"], true);
+    assert!(pt_empty["reports"].as_array().unwrap().is_empty());
+
+    // 2. Materialize IBGE 1989->2017 bridge table
+    let bridge = IbgeHistoricalBridgeTable::from_entries(vec![
+        Ibge1989To2017BridgeEntry::new(
+            "2611606",
+            "br-pe-recife",
+            "Recife",
+            "PE",
+            "26017",
+            "Recife (1989)",
+            "2605",
+            "Metropolitana do Recife",
+            "260001",
+            "Recife",
+            "2601",
+            "Recife",
+            true,
+        )
+        .unwrap(),
+        Ibge1989To2017BridgeEntry::new(
+            "2609600",
+            "br-pe-olinda",
+            "Olinda",
+            "PE",
+            "26017",
+            "Recife (1989)",
+            "2605",
+            "Metropolitana do Recife",
+            "260001",
+            "Recife",
+            "2601",
+            "Recife",
+            true,
+        )
+        .unwrap(),
+        Ibge1989To2017BridgeEntry::new(
+            "1504752",
+            "br-pa-mojui-dos-campos",
+            "Mojuí dos Campos",
+            "PA",
+            "15002",
+            "Santarém (1989)",
+            "1501",
+            "Baixo Amazonas",
+            "150011",
+            "Santarém",
+            "1505",
+            "Santarém",
+            false,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    state
+        .lakehouse
+        .iceberg
+        .materialize_historical_ibge_bridge_sync(&bridge, "p3-prov-sha")
+        .expect("materialize bridge");
+
+    // 3. Persist contextual point-in-polygon layer (WatershedBasin)
+    let basin = ContextualPolygonFeature::from_ring(
+        "basin-capibaribe",
+        ContextualLayerKind::WatershedBasin,
+        "Bacia do Capibaribe",
+        "ANA-OTTO-391",
+        vec![
+            (-8_200_000, -35_200_000),
+            (-8_200_000, -34_800_000),
+            (-7_900_000, -34_800_000),
+            (-7_900_000, -35_200_000),
+        ],
+    );
+    state
+        .lakehouse
+        .contextual_layers
+        .save_layer_features(ContextualLayerKind::WatershedBasin, &[basin])
+        .expect("save basin");
+    state
+        .lakehouse
+        .contextual_layers
+        .evaluate_and_persist_report(
+            ContextualLayerKind::WatershedBasin,
+            &[
+                GeoreferencedCivicPoint {
+                    point_id: String::from("dam-carpina"),
+                    kind: CivicPointKind::AnaSnisbDam,
+                    label: String::from("Barragem Carpina"),
+                    territory_id: Some(String::from("br-pe-recife")),
+                    lat_microdeg: -8_050_000,
+                    lon_microdeg: -34_900_000,
+                },
+                GeoreferencedCivicPoint {
+                    point_id: String::from("sen-recife"),
+                    kind: CivicPointKind::SenappenUnit,
+                    label: String::from("Unidade Recife"),
+                    territory_id: Some(String::from("br-pe-recife")),
+                    lat_microdeg: -8_060_000,
+                    lon_microdeg: -34_910_000,
+                },
+            ],
+        )
+        .expect("persist point report");
+
+    // 4. Populate PublicDocuments with qd: Querido Diário gazettes across Recife + Olinda (and outside Salvador)
+    let qd_chunks = vec![
+        SanitizedVectorChunk::from_official_public_text(
+            String::from("qd-chunk-rec"),
+            String::from("qd:2611606:2026-01-15:rec001"),
+            sha256_hex(b"qd-rec-1"),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("educacao")),
+            Some(2026),
+            "Gazeta Querido Diário Recife: contrato de merenda escolar para creches municipais.",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap(),
+        SanitizedVectorChunk::from_official_public_text(
+            String::from("qd-chunk-oli"),
+            String::from("qd:2609600:2026-01-16:oli001"),
+            sha256_hex(b"qd-oli-1"),
+            Some(String::from("br-pe-olinda")),
+            Some(String::from("PE")),
+            Some(String::from("educacao")),
+            Some(2026),
+            "Gazeta Querido Diário Olinda: licitação de merenda escolar na rede municipal.",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap(),
+        SanitizedVectorChunk::from_official_public_text(
+            String::from("qd-chunk-ssa"),
+            String::from("qd:2927408:2026-01-17:ssa001"),
+            sha256_hex(b"qd-ssa-1"),
+            Some(String::from("br-ba-salvador")),
+            Some(String::from("BA")),
+            Some(String::from("educacao")),
+            Some(2026),
+            "Gazeta Querido Diário Salvador: merenda escolar fora da malha CIR I PE.",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap(),
+    ];
+    let qd_texts: Vec<&str> = qd_chunks.iter().map(|c| c.text()).collect();
+    let qd_vecs = state.embedder.embed_batch(&qd_texts).await.unwrap();
+    state
+        .lakehouse
+        .vector
+        .upsert_chunks(
+            VectorCollection::PublicDocuments,
+            state.embedder.spec(),
+            &qd_chunks,
+            &qd_vecs,
+        )
+        .await
+        .unwrap();
+
+    let app = create_router(state);
+
+    // 5. Verify GET /api/lakehouse/historical/ibge-1989-2017 (exact partition & pre-emancipation NotAskable)
+    let (st_rec, rec_bytes) = send_raw(
+        &app,
+        Method::GET,
+        "/api/lakehouse/historical/ibge-1989-2017?territory_id=br-pe-recife&metric_code=populacao_total",
+        None,
+    )
+    .await;
+    assert_eq!(st_rec, StatusCode::OK);
+    let rec_rep: Value = serde_json::from_slice(&rec_bytes).unwrap();
+    assert_eq!(rec_rep["is_exact_1989_to_2017_partition"], true);
+    assert_eq!(rec_rep["bridge_sha256_hex"].as_str().unwrap().len(), 64);
+    assert!(
+        rec_rep["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["valid_year"] == 2022 && p["value_i64"] == 1_488_920 && p["codd_status"] == "known")
+    );
+
+    let (st_moj, moj_bytes) = send_raw(
+        &app,
+        Method::GET,
+        "/api/lakehouse/historical/ibge-1989-2017?territory_id=br-pa-mojui-dos-campos",
+        None,
+    )
+    .await;
+    assert_eq!(st_moj, StatusCode::OK);
+    let moj_rep: Value = serde_json::from_slice(&moj_bytes).unwrap();
+    assert_eq!(moj_rep["is_exact_1989_to_2017_partition"], false);
+    assert_eq!(moj_rep["continuity_break_year"], 2017);
+    let moj_pts = moj_rep["points"].as_array().unwrap();
+    assert!(
+        moj_pts
+            .iter()
+            .any(|p| p["valid_year"] == 2010 && p["codd_status"] == "not_askable" && p["value_i64"].is_null())
+    );
+    assert!(
+        moj_pts
+            .iter()
+            .any(|p| p["valid_year"] == 2017 && p["is_continuity_break_year"] == true)
+    );
+
+    // 6. Verify GET /api/lakehouse/geo/point-layers (all layers + specific layer_kind + invalid 400)
+    let (st_all, all_bytes) =
+        send_raw(&app, Method::GET, "/api/lakehouse/geo/point-layers", None).await;
+    assert_eq!(st_all, StatusCode::OK);
+    let all_layers: Value = serde_json::from_slice(&all_bytes).unwrap();
+    assert_eq!(all_layers["area_proration_prohibited"], true);
+    assert_eq!(all_layers["reports"].as_array().unwrap().len(), 1);
+    assert_eq!(all_layers["reports"][0]["matched_points_total"], 2);
+    assert_eq!(all_layers["reports"][0]["features"][0]["total_points"], 2);
+
+    let (st_one, one_bytes) = send_raw(
+        &app,
+        Method::GET,
+        "/api/lakehouse/geo/point-layers?layer_kind=watershed_basin",
+        None,
+    )
+    .await;
+    assert_eq!(st_one, StatusCode::OK);
+    let one_layer: Value = serde_json::from_slice(&one_bytes).unwrap();
+    assert_eq!(one_layer["layer_kind"], "watershed_basin");
+    assert_eq!(one_layer["area_proration_prohibited"], true);
+    assert_eq!(one_layer["counts_by_point_kind"]["ana_snisb_dam"], 1);
+    assert_eq!(one_layer["counts_by_point_kind"]["senappen_unit"], 1);
+
+    let (st_bad_kind, _) = send_raw(
+        &app,
+        Method::GET,
+        "/api/lakehouse/geo/point-layers?layer_kind=invalid_layer",
+        None,
+    )
+    .await;
+    assert_eq!(st_bad_kind, StatusCode::BAD_REQUEST);
+
+    // 7. Verify POST /api/assistant/ask multi-region PublicDocuments (qd:) + anti-cross-mesh
+    let send_ask = |body: Value| {
+        let app_ref = app.clone();
+        let base_url = format!("http://{llm_addr}/v1");
+        async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/assistant/ask")
+                .header("content-type", "application/json")
+                .header("x-llm-provider", "openai_compatible")
+                .header("x-llm-base-url", base_url)
+                .header("x-llm-api-key", "local-test-key")
+                .body(Body::from(body.to_string()))
+                .expect("req");
+            let resp = app_ref.oneshot(req).await.expect("oneshot");
+            let st = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("bytes");
+            let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (st, val)
+        }
+    };
+
+    // 7a. Cross-mesh rejected with 400
+    let (st_cm, _) = send_ask(json!({
+        "prompt": "Merenda escolar na região",
+        "mesh_id": "ibge_macro_5",
+        "region_id": "cir-pe-01"
+    }))
+    .await;
+    assert_eq!(st_cm, StatusCode::BAD_REQUEST);
+
+    let (st_cm2, _) = send_ask(json!({
+        "prompt": "Merenda escolar",
+        "mesh_id": "ibge_macro_5,sus_cir",
+        "region_id": "cir-pe-01"
+    }))
+    .await;
+    assert_eq!(st_cm2, StatusCode::BAD_REQUEST);
+
+    // 7b. Uni-mesh sus_cir + cir-pe-01 resolves Recife+Olinda leaves and queries PublicDocuments (qd:)
+    let (st_ok_reg, reg_ask) = send_ask(json!({
+        "prompt": "Qual o histórico de merenda escolar em creches na região?",
+        "mesh_id": "sus_cir",
+        "region_id": "cir-pe-01"
+    }))
+    .await;
+    assert_eq!(st_ok_reg, StatusCode::OK, "multi-region ask failed: {reg_ask}");
+    assert_eq!(reg_ask["harness"]["regional_scope"]["mesh_id"], "sus_cir");
+    assert_eq!(reg_ask["harness"]["regional_scope"]["region_id"], "cir-pe-01");
+    let sources = reg_ask["harness"]["sources_consulted"].as_array().unwrap();
+    assert!(
+        sources.iter().any(|s| {
+            s["ref_id"] == "VEC:qd:2611606:2026-01-15:rec001"
+                && s["label"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Registros Administrativos Oficiais / PublicDocuments Multi-Região")
+        }),
+        "expected Recife qd: hit with non-causal label: {sources:?}"
+    );
+    assert!(
+        sources.iter().any(|s| s["ref_id"] == "VEC:qd:2609600:2026-01-16:oli001"),
+        "expected Olinda qd: hit: {sources:?}"
+    );
+    assert!(
+        !sources.iter().any(|s| s["ref_id"] == "VEC:qd:2927408:2026-01-17:ssa001"),
+        "Salvador outside cir-pe-01 must NOT leak into regional scope"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

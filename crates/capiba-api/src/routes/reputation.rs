@@ -2,13 +2,19 @@
 
 //! 4D Anti-Shadow Reputation Engine and Official Outcomes & Transparency Index routes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::HeaderMap;
 use capiba_core::capital::{
     REGULATOR_PARALLEL_GATE_MIN_S3_DIVERGENCES, REGULATOR_PARALLEL_GATE_SLA_DAYS,
     RegulatoryInertiaInput, compute_regulatory_inertia_metrics,
+};
+use capiba_core::participatory::{
+    FieldProtocolSafetyAudit, MacroRegionCode, ParticipatoryEvaluationReport,
+    ParticipatorySessionRecord, ParticipatoryWave, StopTheLineReason,
+    evaluate_participatory_validation,
 };
 use capiba_stoch::disclosure::{BindingAxisTag, Level1Cue, RegimeTag};
 use capiba_stoch::math::CoddValue;
@@ -18,12 +24,16 @@ use capiba_store::reputation_repo::{
 };
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::dto::RankingQuery;
 use crate::error::ApiResult;
 use crate::routes::territories::compute_intersectional_equity_json_db;
+use crate::security::{
+    authorize_operator_or_citizen_async, has_operator_headers, header_str,
+    verify_operator_headers_async,
+};
 use crate::state::AppState;
 
 fn build_level1_disclosure(profile: &ReputationProfileOut) -> Value {
@@ -470,6 +480,374 @@ pub async fn reputation_profile_handler(
         }
     }
     Ok(Json(val))
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct FieldProtocolSafetyAuditDto {
+    #[serde(default)]
+    pub pwa_installed_in_coercion_area: bool,
+    #[serde(default)]
+    pub real_cpf_used: bool,
+    #[serde(default = "default_true")]
+    pub local_storage_wiped: bool,
+}
+
+impl From<FieldProtocolSafetyAuditDto> for FieldProtocolSafetyAudit {
+    fn from(dto: FieldProtocolSafetyAuditDto) -> Self {
+        Self {
+            pwa_installed_in_coercion_area: dto.pwa_installed_in_coercion_area,
+            real_cpf_used: dto.real_cpf_used,
+            local_storage_wiped: dto.local_storage_wiped,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ParticipatorySessionIn {
+    pub session_id: String,
+    #[serde(default)]
+    pub wave: Option<String>,
+    #[serde(default)]
+    pub macro_region: Option<String>,
+    pub uf: String,
+    pub biome_key: String,
+    #[serde(default)]
+    pub has_associative_or_council_link: bool,
+    #[serde(default)]
+    pub low_education: bool,
+    #[serde(default = "default_true")]
+    pub plain_guide_active: bool,
+    #[serde(default)]
+    pub task1_completed: bool,
+    #[serde(default)]
+    pub task2_completed: bool,
+    #[serde(default)]
+    pub task3_completed: bool,
+    #[serde(default)]
+    pub task4_completed: bool,
+    #[serde(default)]
+    pub technical_jargon_leaks: u32,
+    #[serde(default)]
+    pub regional_voice_comprehension_ppm: i64,
+    #[serde(default)]
+    pub expression_confusion_count: u32,
+    #[serde(default)]
+    pub safety_audit: Option<FieldProtocolSafetyAuditDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ParticipatoryValidationEvaluateReq {
+    pub wave: String,
+    #[serde(default)]
+    pub sessions: Vec<ParticipatorySessionIn>,
+    #[serde(default)]
+    pub safety_audit: Option<FieldProtocolSafetyAuditDto>,
+    #[serde(default)]
+    pub nonce: Option<String>,
+    #[serde(default)]
+    pub signature_hex: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum StopTheLineReasonDto {
+    InsufficientOrUnrepresentativeSample {
+        valid_sessions: usize,
+        missing_macro_regions: Vec<&'static str>,
+        unlinked_residents_ppm: i64,
+        low_education_count: usize,
+    },
+    Task1BelowThreshold {
+        actual_ppm: i64,
+        required_ppm: i64,
+    },
+    Tasks2To4BelowThreshold {
+        task_number: u8,
+        actual_ppm: i64,
+        required_ppm: i64,
+    },
+    TechnicalJargonLeakInPlainGuide {
+        leak_count: u32,
+    },
+    EthicalSafetyViolation {
+        rejected_sessions: usize,
+        coercion_area_violations: usize,
+        real_cpf_violations: usize,
+        unwiped_storage_violations: usize,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocalizedVoiceFallbackDirectiveDto {
+    pub uf: String,
+    pub biome_key: String,
+    pub sample_count: usize,
+    pub comprehension_ppm: i64,
+    pub expression_confusion_count: u32,
+    pub fallback_to_neutral_plain_language: bool,
+    pub reason_code: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ParticipatoryEvaluationReportDto {
+    pub wave: &'static str,
+    pub total_sessions_submitted: usize,
+    pub valid_sessions_count: usize,
+    pub rejected_sessions_count: usize,
+    pub macro_region_counts: [usize; 5],
+    pub macro_region_counts_by_code: BTreeMap<&'static str, usize>,
+    pub all_macro_regions_covered: bool,
+    pub unlinked_residents_count: usize,
+    pub unlinked_residents_ppm: i64,
+    pub unlinked_quota_met: bool,
+    pub low_education_count: usize,
+    pub low_education_quota_met: bool,
+    pub sample_valid: bool,
+    pub task1_completion_ppm: i64,
+    pub task2_completion_ppm: i64,
+    pub task3_completion_ppm: i64,
+    pub task4_completion_ppm: i64,
+    pub tasks_2_to_4_min_completion_ppm: i64,
+    pub plain_guide_jargon_leaks: u32,
+    pub safety_audit_passed: bool,
+    pub coercion_area_violations: usize,
+    pub real_cpf_violations: usize,
+    pub unwiped_storage_violations: usize,
+    pub stop_the_line_triggered: bool,
+    pub stop_the_line_reasons: Vec<StopTheLineReasonDto>,
+    pub release_blocked: bool,
+    pub release_approved: bool,
+    pub localized_voice_fallbacks: Vec<LocalizedVoiceFallbackDirectiveDto>,
+}
+
+fn map_participatory_report_dto(
+    rep: ParticipatoryEvaluationReport,
+) -> ParticipatoryEvaluationReportDto {
+    let mut macro_region_counts_by_code = BTreeMap::new();
+    for region in MacroRegionCode::ALL {
+        macro_region_counts_by_code.insert(region.as_str(), rep.count_for_region(region));
+    }
+    let stop_the_line_reasons = rep
+        .stop_the_line_reasons
+        .into_iter()
+        .map(|r| match r {
+            StopTheLineReason::InsufficientOrUnrepresentativeSample {
+                valid_sessions,
+                missing_macro_regions,
+                unlinked_residents_ppm,
+                low_education_count,
+            } => StopTheLineReasonDto::InsufficientOrUnrepresentativeSample {
+                valid_sessions,
+                missing_macro_regions: missing_macro_regions
+                    .into_iter()
+                    .map(MacroRegionCode::as_str)
+                    .collect(),
+                unlinked_residents_ppm,
+                low_education_count,
+            },
+            StopTheLineReason::Task1BelowThreshold {
+                actual_ppm,
+                required_ppm,
+            } => StopTheLineReasonDto::Task1BelowThreshold {
+                actual_ppm,
+                required_ppm,
+            },
+            StopTheLineReason::Tasks2To4BelowThreshold {
+                task_number,
+                actual_ppm,
+                required_ppm,
+            } => StopTheLineReasonDto::Tasks2To4BelowThreshold {
+                task_number,
+                actual_ppm,
+                required_ppm,
+            },
+            StopTheLineReason::TechnicalJargonLeakInPlainGuide { leak_count } => {
+                StopTheLineReasonDto::TechnicalJargonLeakInPlainGuide { leak_count }
+            }
+            StopTheLineReason::EthicalSafetyViolation {
+                rejected_sessions,
+                coercion_area_violations,
+                real_cpf_violations,
+                unwiped_storage_violations,
+            } => StopTheLineReasonDto::EthicalSafetyViolation {
+                rejected_sessions,
+                coercion_area_violations,
+                real_cpf_violations,
+                unwiped_storage_violations,
+            },
+        })
+        .collect();
+    let localized_voice_fallbacks = rep
+        .localized_voice_fallbacks
+        .into_iter()
+        .map(|d| LocalizedVoiceFallbackDirectiveDto {
+            uf: d.uf,
+            biome_key: d.biome_key,
+            sample_count: d.sample_count,
+            comprehension_ppm: d.comprehension_ppm,
+            expression_confusion_count: d.expression_confusion_count,
+            fallback_to_neutral_plain_language: d.fallback_to_neutral_plain_language,
+            reason_code: d.reason_code,
+        })
+        .collect();
+
+    ParticipatoryEvaluationReportDto {
+        wave: rep.wave.as_code(),
+        total_sessions_submitted: rep.total_sessions_submitted,
+        valid_sessions_count: rep.valid_sessions_count,
+        rejected_sessions_count: rep.rejected_sessions_count,
+        macro_region_counts: rep.macro_region_counts,
+        macro_region_counts_by_code,
+        all_macro_regions_covered: rep.all_macro_regions_covered,
+        unlinked_residents_count: rep.unlinked_residents_count,
+        unlinked_residents_ppm: rep.unlinked_residents_ppm,
+        unlinked_quota_met: rep.unlinked_quota_met,
+        low_education_count: rep.low_education_count,
+        low_education_quota_met: rep.low_education_quota_met,
+        sample_valid: rep.sample_valid,
+        task1_completion_ppm: rep.task1_completion_ppm,
+        task2_completion_ppm: rep.task2_completion_ppm,
+        task3_completion_ppm: rep.task3_completion_ppm,
+        task4_completion_ppm: rep.task4_completion_ppm,
+        tasks_2_to_4_min_completion_ppm: rep.tasks_2_to_4_min_completion_ppm,
+        plain_guide_jargon_leaks: rep.plain_guide_jargon_leaks,
+        safety_audit_passed: rep.safety_audit_passed,
+        coercion_area_violations: rep.coercion_area_violations,
+        real_cpf_violations: rep.real_cpf_violations,
+        unwiped_storage_violations: rep.unwiped_storage_violations,
+        stop_the_line_triggered: rep.stop_the_line_triggered,
+        stop_the_line_reasons,
+        release_blocked: rep.release_blocked,
+        release_approved: rep.release_approved,
+        localized_voice_fallbacks,
+    }
+}
+
+/// `POST /api/curation/participatory-validation/evaluate`:
+/// evaluates participatory validation waves (§8.4) via `capiba_core::participatory`,
+/// returning Stop-the-Line blockers, safety audit breaches, and localized voice fallback directives.
+pub async fn evaluate_participatory_validation_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ParticipatoryValidationEvaluateReq>,
+) -> ApiResult<Json<ParticipatoryEvaluationReportDto>> {
+    let wave = ParticipatoryWave::parse(&req.wave).ok_or_else(|| {
+        StoreError::BadRequest(format!(
+            "wave inválida '{}'. Use 'wave1_pre_beta' ou 'wave2_continuous'.",
+            req.wave
+        ))
+    })?;
+
+    let nonce_opt = req
+        .nonce
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| header_str(&headers, "x-capiba-nonce"));
+    let op_msg = format!(
+        "capiba:participatory-validation:v1|{}|{}|{}",
+        wave.as_code(),
+        req.sessions.len(),
+        nonce_opt.as_deref().unwrap_or("")
+    );
+    if state.identity_store.is_some() {
+        authorize_operator_or_citizen_async(
+            &state,
+            &headers,
+            !state.operator_public_keys_hex.is_empty(),
+            nonce_opt.as_deref(),
+            req.signature_hex.as_deref(),
+            "participatory-validation",
+            op_msg.as_bytes(),
+        )
+        .await?;
+    } else if !has_operator_headers(&headers)
+        || verify_operator_headers_async(
+            &state,
+            &headers,
+            nonce_opt.as_deref(),
+            req.signature_hex.as_deref(),
+            "participatory-validation",
+            op_msg.as_bytes(),
+        )
+        .await?
+        .is_none()
+    {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from(
+                "Autenticação de cidadão ou operador obrigatória para avaliar validação participativa.",
+            ),
+        }
+        .into());
+    }
+
+    let default_safety = req
+        .safety_audit
+        .map(FieldProtocolSafetyAudit::from)
+        .unwrap_or_else(FieldProtocolSafetyAudit::safe_default);
+
+    let mut records = Vec::with_capacity(req.sessions.len());
+    for s in req.sessions {
+        let sess_wave = match s.wave.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+            Some(raw_w) => ParticipatoryWave::parse(raw_w).ok_or_else(|| {
+                StoreError::BadRequest(format!(
+                    "wave inválida na sessão '{}': '{raw_w}'.",
+                    s.session_id
+                ))
+            })?,
+            None => wave,
+        };
+        let macro_region = match s
+            .macro_region
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            Some(raw_m) => MacroRegionCode::parse(raw_m).ok_or_else(|| {
+                StoreError::BadRequest(format!(
+                    "macro_region inválida na sessão '{}': '{raw_m}'.",
+                    s.session_id
+                ))
+            })?,
+            None => MacroRegionCode::from_uf(&s.uf).ok_or_else(|| {
+                StoreError::BadRequest(format!(
+                    "Não foi possível inferir macro_region da UF '{}' na sessão '{}'.",
+                    s.uf, s.session_id
+                ))
+            })?,
+        };
+        let safety_audit = s
+            .safety_audit
+            .map(FieldProtocolSafetyAudit::from)
+            .unwrap_or(default_safety);
+        records.push(ParticipatorySessionRecord {
+            session_id: s.session_id,
+            wave: sess_wave,
+            macro_region,
+            uf: s.uf,
+            biome_key: s.biome_key,
+            has_associative_or_council_link: s.has_associative_or_council_link,
+            low_education: s.low_education,
+            plain_guide_active: s.plain_guide_active,
+            task1_completed: s.task1_completed,
+            task2_completed: s.task2_completed,
+            task3_completed: s.task3_completed,
+            task4_completed: s.task4_completed,
+            technical_jargon_leaks: s.technical_jargon_leaks,
+            regional_voice_comprehension_ppm: s.regional_voice_comprehension_ppm,
+            expression_confusion_count: s.expression_confusion_count,
+            safety_audit,
+        });
+    }
+
+    let report = evaluate_participatory_validation(wave, &records);
+    Ok(Json(map_participatory_report_dto(report)))
 }
 
 #[cfg(test)]

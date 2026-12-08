@@ -13,7 +13,7 @@ use capiba_core::harness::{
 use capiba_lakehouse::diagnostics::GoldDiagnosticsReport;
 use capiba_lakehouse::vector::{EvidenceProvenanceClass, VectorCollection};
 use capiba_store::capital_repo::EquivocationCertificateOut;
-use capiba_store::error::StoreResult;
+use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::official_index::EpistemicBlindSpotOut;
 use capiba_store::ports::{CivicOltpStore, SurvivalClockInputs};
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
@@ -23,7 +23,7 @@ use chrono::{DateTime, Utc};
 use super::verification::canonical_evidence_ref_id;
 use super::{
     DEFAULT_ACCEPT_PPM, DEFAULT_BAND_WIDTH_PPM, DEFAULT_MAX_TOOLS, EvidenceBundle,
-    EvidenceSourceRef, FdeSummary, SurvivalClockAssessment,
+    EvidenceSourceRef, FdeSummary, RegionalHarnessScope, SurvivalClockAssessment,
 };
 
 const MAX_STRATIFIED_INDICATORS: usize = 10;
@@ -848,6 +848,7 @@ pub async fn build_territory_evidence_bundle(
     let mut bundle = EvidenceBundle {
         territory_id: resolved_id,
         territory_label,
+        regional_scope: None,
         context_lines,
         valid_ref_ids,
         sources_consulted,
@@ -1065,6 +1066,207 @@ pub fn resolve_provisional_rollup_provenance_db(
     }
 
     None
+}
+
+fn is_analytical_regional_level(level: &str) -> bool {
+    matches!(
+        level.trim().to_ascii_lowercase().as_str(),
+        "macroregion"
+            | "intermediate_region"
+            | "immediate_region"
+            | "metropolitan_region"
+            | "health_region"
+            | "intermunicipal_consortium"
+            | "watershed_basin"
+            | "biome"
+            | "custom_zone"
+    )
+}
+
+/// Resolves a Plano B regional context (`mesh_id` + `region_id`, or `territory_id` pointing
+/// to an analytical regional node) into leaf municipality IDs via `territory_closure`,
+/// strictly enforcing uni-mesh isolation (rejecting any cross-mesh intersection).
+pub fn resolve_regional_harness_scope_db(
+    db: &CivicSqlDb,
+    mesh_id: Option<&str>,
+    region_id: Option<&str>,
+    territory_id: Option<&str>,
+    municipality_id: Option<&str>,
+) -> StoreResult<Option<RegionalHarnessScope>> {
+    let req_mesh = mesh_id.map(str::trim).filter(|s| !s.is_empty());
+    let req_region = region_id.map(str::trim).filter(|s| !s.is_empty());
+    let req_tid = territory_id.map(str::trim).filter(|s| !s.is_empty());
+    let req_mun = municipality_id.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(m) = req_mesh
+        && (m.contains(',')
+            || m.contains('+')
+            || m.contains('|')
+            || m.contains('&')
+            || m.chars().any(char::is_whitespace)
+            || m.eq_ignore_ascii_case("cross-mesh")
+            || m.eq_ignore_ascii_case("all"))
+    {
+        return Err(StoreError::BadRequest(format!(
+            "Interseção cross-mesh rejeitada em mesh_id ('{m}'): informe exatamente uma única malha territorial."
+        )));
+    }
+
+    let lookup_level = |id: &str| -> StoreResult<Option<String>> {
+        Ok(db
+            .query_opt(
+                "SELECT level FROM territories WHERE id = ?1",
+                &[SqlParam::from(id)],
+            )?
+            .and_then(|r| r.get_opt_string(0).ok().flatten())
+            .map(|s| s.to_ascii_lowercase()))
+    };
+
+    if req_mesh.is_none() && req_region.is_none() {
+        if req_mun.is_some() {
+            return Ok(None);
+        }
+        let Some(tid) = req_tid else {
+            return Ok(None);
+        };
+        let Some(lvl) = lookup_level(tid)? else {
+            return Ok(None);
+        };
+        if !is_analytical_regional_level(&lvl) {
+            return Ok(None);
+        }
+    }
+
+    let target_region = if let Some(r) = req_region {
+        r
+    } else if let Some(t) = req_tid {
+        let lvl = lookup_level(t)?.ok_or_else(|| {
+            StoreError::NotFound(format!("Território regional não encontrado: {t}"))
+        })?;
+        if matches!(
+            lvl.as_str(),
+            "municipality" | "rpa_or_district" | "neighborhood" | "census_tract" | "judicial_district" | "electoral_zone"
+        ) {
+            return Err(StoreError::BadRequest(format!(
+                "Contexto regional com mesh_id exige region_id ou nó analítico do Plano B; '{t}' possui nível '{lvl}'."
+            )));
+        }
+        t
+    } else {
+        return Err(StoreError::BadRequest(String::from(
+            "Informe region_id ou territory_id regional junto com mesh_id.",
+        )));
+    };
+
+    let target_level = lookup_level(target_region)?.ok_or_else(|| {
+        StoreError::NotFound(format!("Região não encontrada: {target_region}"))
+    })?;
+    if matches!(
+        target_level.as_str(),
+        "municipality" | "rpa_or_district" | "neighborhood" | "census_tract" | "judicial_district" | "electoral_zone"
+    ) {
+        return Err(StoreError::BadRequest(format!(
+            "Nó '{target_region}' (nível '{target_level}') não é um nó analítico regional do Plano B."
+        )));
+    }
+
+    let mut extra_municipal_checks: Vec<&str> = Vec::new();
+    for extra in [req_tid, req_mun].into_iter().flatten() {
+        if extra == target_region {
+            continue;
+        }
+        let extra_lvl = lookup_level(extra)?.ok_or_else(|| {
+            StoreError::NotFound(format!("Território não encontrado: {extra}"))
+        })?;
+        if extra_lvl == "municipality" {
+            extra_municipal_checks.push(extra);
+        } else {
+            return Err(StoreError::BadRequest(format!(
+                "Interseção cross-mesh ou multirregional rejeitada entre '{target_region}' e '{extra}'."
+            )));
+        }
+    }
+
+    let mesh_rows = db.query_rows(
+        "SELECT DISTINCT mesh_id FROM territory_closure WHERE ancestor_id = ?1 ORDER BY mesh_id ASC",
+        &[SqlParam::from(target_region)],
+    )?;
+    let mut candidate_meshes: Vec<String> = Vec::with_capacity(mesh_rows.len());
+    for r in mesh_rows {
+        candidate_meshes.push(r.get_string(0)?);
+    }
+
+    let resolved_mesh_id = if let Some(explicit_mesh) = req_mesh {
+        let mesh_exists = db
+            .query_opt(
+                "SELECT 1 FROM territory_meshes WHERE mesh_id = ?1",
+                &[SqlParam::from(explicit_mesh)],
+            )?
+            .is_some();
+        if !mesh_exists {
+            return Err(StoreError::BadRequest(format!(
+                "Malha territorial desconhecida: '{explicit_mesh}'."
+            )));
+        }
+        if !candidate_meshes.iter().any(|m| m == explicit_mesh) {
+            if !candidate_meshes.is_empty() {
+                return Err(StoreError::BadRequest(format!(
+                    "Interseção cross-mesh rejeitada: região '{target_region}' pertence à(s) malha(s) {candidate_meshes:?}, não a '{explicit_mesh}'."
+                )));
+            }
+            return Err(StoreError::NotFound(format!(
+                "Nenhum município-folha encontrado em territory_closure para '{target_region}' na malha '{explicit_mesh}'."
+            )));
+        }
+        explicit_mesh.to_owned()
+    } else if candidate_meshes.is_empty() {
+        return Err(StoreError::NotFound(format!(
+            "Região '{target_region}' não possui municípios-folha em territory_closure."
+        )));
+    } else if candidate_meshes.len() > 1 {
+        return Err(StoreError::BadRequest(format!(
+            "Interseção cross-mesh rejeitada: nó '{target_region}' participa de múltiplas malhas ({candidate_meshes:?}); especifique exatamente um mesh_id."
+        )));
+    } else {
+        candidate_meshes.remove(0)
+    };
+
+    let leaf_rows = db.query_rows(
+        "SELECT DISTINCT leaf.id
+         FROM territory_closure tc
+         JOIN territories leaf ON leaf.id = tc.descendant_id
+         WHERE tc.mesh_id = ?1
+           AND tc.ancestor_id = ?2
+           AND leaf.level = 'municipality'
+         ORDER BY leaf.id ASC",
+        &[
+            SqlParam::from(resolved_mesh_id.as_str()),
+            SqlParam::from(target_region),
+        ],
+    )?;
+    let mut leaf_territory_ids: Vec<String> = Vec::with_capacity(leaf_rows.len());
+    for r in leaf_rows {
+        leaf_territory_ids.push(r.get_string(0)?);
+    }
+    if leaf_territory_ids.is_empty() {
+        return Err(StoreError::NotFound(format!(
+            "Nenhum município-folha encontrado em territory_closure para '{target_region}' na malha '{resolved_mesh_id}'."
+        )));
+    }
+
+    for mun_id in extra_municipal_checks {
+        if !leaf_territory_ids.iter().any(|id| id == mun_id) {
+            return Err(StoreError::BadRequest(format!(
+                "Interseção cross-mesh ou escopo divergente rejeitado: município '{mun_id}' não pertence a '{target_region}' na malha '{resolved_mesh_id}'."
+            )));
+        }
+    }
+
+    Ok(Some(RegionalHarnessScope {
+        mesh_id: resolved_mesh_id,
+        region_id: target_region.to_owned(),
+        leaf_territory_ids,
+    }))
 }
 
 fn extract_policy_domains(text: &str) -> HashSet<&'static str> {
@@ -1524,14 +1726,34 @@ pub async fn enrich_bundle_with_vector_lakehouse(
         return;
     };
 
-    let filter = VectorScopeFilter {
+    let base_filter = VectorScopeFilter {
         territory_id: bundle.territory_id.clone(),
         ..VectorScopeFilter::default()
     };
 
     for col in active_cols {
+        let is_multi_region_public_docs =
+            col == VectorCollection::PublicDocuments && bundle.regional_scope.is_some();
+        let (filter, top_k) = if is_multi_region_public_docs {
+            let scope = bundle.regional_scope.as_ref().expect("checked is_some");
+            let mut scope_ids = scope.leaf_territory_ids.clone();
+            if !scope_ids.iter().any(|id| id == &scope.region_id) {
+                scope_ids.push(scope.region_id.clone());
+            }
+            (
+                VectorScopeFilter {
+                    territory_id: None,
+                    territory_ids: scope_ids,
+                    ..VectorScopeFilter::default()
+                },
+                6_u16,
+            )
+        } else {
+            (base_filter.clone(), 3_u16)
+        };
+
         match vector_store
-            .hybrid_search(col, embedder.spec(), prompt, &query_vec, &filter, 3)
+            .hybrid_search(col, embedder.spec(), prompt, &query_vec, &filter, top_k)
             .await
         {
             Ok(HybridRetrievalOutcome::Hits {
@@ -1557,13 +1779,32 @@ pub async fn enrich_bundle_with_vector_lakehouse(
                         &hit.excerpt,
                         bundle,
                     );
+                    let (label, ctx_line) = if is_multi_region_public_docs {
+                        let scope = bundle.regional_scope.as_ref().expect("checked is_some");
+                        let hit_terr = hit.territory_id.as_deref().unwrap_or(scope.region_id.as_str());
+                        (
+                            format!(
+                                "Registros Administrativos Oficiais / PublicDocuments Multi-Região ({hit_terr}, #{}, v{dataset_version})",
+                                hit.rank_ordinal
+                            ),
+                            format!(
+                                "[{ref_id}] [Registros Administrativos Oficiais / PublicDocuments Multi-Região | contexto administrativo oficial não-causal | malha={} | região={} | território={hit_terr}] {}",
+                                scope.mesh_id, scope.region_id, hit.excerpt
+                            ),
+                        )
+                    } else {
+                        (
+                            format!("{} (#{}, v{})", col.as_str(), hit.rank_ordinal, dataset_version),
+                            format!("[{ref_id}] {}", hit.excerpt),
+                        )
+                    };
                     bundle.sources_consulted.push(EvidenceSourceRef {
                         ref_id: ref_id.clone(),
-                        label: format!("{} (#{}, v{})", col.as_str(), hit.rank_ordinal, dataset_version),
+                        label,
                         fde: String::from(fde.as_str()),
                         sha256: Some(hit.source_sha256_hex.clone()),
                     });
-                    bundle.context_lines.push(format!("[{ref_id}] {}", hit.excerpt));
+                    bundle.context_lines.push(ctx_line);
                     bundle.evidence_hashes.push(format!(
                         "vec:v{dataset_version}:{embedding_spec_sha256}:{}",
                         hit.source_sha256_hex

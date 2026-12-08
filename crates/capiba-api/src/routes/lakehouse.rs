@@ -2,23 +2,35 @@
 
 //! Stochological Lakehouse routes: Peaceful Fork manifest, CSR Graph, and PMTiles tiles (HTTP 206).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, RANGE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use capiba_lakehouse::contextual_layers::{
+    CivicPointKind, ContextualLayerKind, GeoreferencedCivicPoint, PointInPolygonLayerReport,
+    evaluate_points_against_features,
+};
 use capiba_lakehouse::diagnostics::{GoldDiagnosticsReport, load_gold_diagnostics_report};
 use capiba_lakehouse::error::LakehouseError;
 use capiba_lakehouse::geo::GeoLakehousePort;
 use capiba_lakehouse::graph::{
     CivicGraphPort, CsrCivicGraph, GraphEntityKind, GraphRiskReport, RegionalOverlapReport,
 };
+use capiba_lakehouse::iceberg::historical_ibge::{
+    HistoricalSeriesReport, Ibge1989To2017BridgeEntry, IbgeHistoricalBridgeTable,
+};
 use capiba_lakehouse::iceberg::{
     GoldTerritorySnapshot, IcebergLakehousePort, LakehouseForkManifest, TerritoryTrajectoryReport,
 };
-use capiba_store::error::StoreError;
+use capiba_stoch::math::CoddValue;
+use capiba_store::error::{StoreError, StoreResult};
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -58,6 +70,18 @@ pub struct TrajectoryQuery {
     pub to_year: Option<i32>,
 }
 
+#[derive(Deserialize, Default)]
+pub struct HistoricalIbgeQuery {
+    pub territory_id: Option<String>,
+    pub metric_code: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct PointLayersQuery {
+    pub layer_kind: Option<String>,
+    pub territory_id: Option<String>,
+}
+
 pub async fn lakehouse_gold_snapshots_handler(
     State(state): State<AppState>,
     Query(q): Query<SnapshotQuery>,
@@ -95,6 +119,505 @@ pub async fn lakehouse_trajectory_handler(
         ))));
     }
     Ok(Json(report))
+}
+
+const DEFAULT_HISTORICAL_METRIC: &str = "populacao_total";
+const HISTORICAL_ANCHOR_YEARS: [i64; 5] = [1991, 2000, 2010, 2017, 2022];
+
+enum HistoricalTarget<'a> {
+    Municipality(&'a Ibge1989To2017BridgeEntry),
+    Rgi2017 {
+        code: String,
+        entries: Vec<&'a Ibge1989To2017BridgeEntry>,
+    },
+    Micro1989 {
+        code: String,
+        entries: Vec<&'a Ibge1989To2017BridgeEntry>,
+    },
+}
+
+fn resolve_historical_target<'a>(
+    table: &'a IbgeHistoricalBridgeTable,
+    db: &CivicSqlDb,
+    territory_id: Option<&str>,
+) -> Result<HistoricalTarget<'a>, LakehouseError> {
+    let tid_opt = territory_id.map(str::trim).filter(|s| !s.is_empty());
+    let Some(tid) = tid_opt else {
+        let first = table.entries.first().ok_or_else(|| {
+            LakehouseError::NotFound(String::from(
+                "Ponte histórica IBGE 1989->2017 não possui entradas registradas.",
+            ))
+        })?;
+        let rgi_entries = table.entries_for_rgi_2017(&first.rgi_2017_code);
+        return Ok(HistoricalTarget::Rgi2017 {
+            code: first.rgi_2017_code.clone(),
+            entries: rgi_entries,
+        });
+    };
+
+    if let Some(entry) = table
+        .entries
+        .iter()
+        .find(|e| e.territory_id == tid || e.ibge7 == tid)
+    {
+        return Ok(HistoricalTarget::Municipality(entry));
+    }
+
+    let rgi_direct = table.entries_for_rgi_2017(tid);
+    if !rgi_direct.is_empty() {
+        return Ok(HistoricalTarget::Rgi2017 {
+            code: tid.to_owned(),
+            entries: rgi_direct,
+        });
+    }
+
+    let micro_direct = table.entries_for_microregion_1989(tid);
+    if !micro_direct.is_empty() {
+        return Ok(HistoricalTarget::Micro1989 {
+            code: tid.to_owned(),
+            entries: micro_direct,
+        });
+    }
+
+    if let Some(row) = db.query_opt(
+        "SELECT level, ibge_code FROM territories WHERE id = ?1",
+        &[SqlParam::from(tid)],
+    )? {
+        let level = row.get_opt_string(0)?.unwrap_or_default();
+        let ibge_opt = row.get_opt_string(1)?;
+        if level == "municipality"
+            && let Some(ref code) = ibge_opt
+            && let Some(entry) = table.entry_for_ibge7(code)
+        {
+            return Ok(HistoricalTarget::Municipality(entry));
+        }
+        if level == "immediate_region"
+            && let Some(ref code) = ibge_opt
+        {
+            let matched = table.entries_for_rgi_2017(code);
+            if !matched.is_empty() {
+                return Ok(HistoricalTarget::Rgi2017 {
+                    code: code.clone(),
+                    entries: matched,
+                });
+            }
+        }
+        let leaf_rows = db.query_rows(
+            "SELECT DISTINCT leaf.id, leaf.ibge_code
+             FROM territory_closure tc
+             JOIN territories leaf ON leaf.id = tc.descendant_id
+             WHERE tc.ancestor_id = ?1
+               AND leaf.level = 'municipality'
+             ORDER BY leaf.id ASC",
+            &[SqlParam::from(tid)],
+        )?;
+        let mut matched_entries: Vec<&Ibge1989To2017BridgeEntry> = Vec::new();
+        let mut seen_ibge = BTreeSet::new();
+        for lr in leaf_rows {
+            let leaf_id = lr.get_string(0)?;
+            let leaf_ibge = lr.get_opt_string(1)?;
+            if let Some(entry) = table.entries.iter().find(|e| {
+                e.territory_id == leaf_id || leaf_ibge.as_deref() == Some(e.ibge7.as_str())
+            }) && seen_ibge.insert(entry.ibge7.as_str())
+            {
+                matched_entries.push(entry);
+            }
+        }
+        if matched_entries.len() == 1 {
+            return Ok(HistoricalTarget::Municipality(matched_entries[0]));
+        }
+        if !matched_entries.is_empty() {
+            let rgi_set: BTreeSet<&str> = matched_entries
+                .iter()
+                .map(|e| e.rgi_2017_code.as_str())
+                .collect();
+            if rgi_set.len() == 1
+                && let Some(&rgi_code) = rgi_set.iter().next()
+            {
+                return Ok(HistoricalTarget::Rgi2017 {
+                    code: rgi_code.to_owned(),
+                    entries: matched_entries,
+                });
+            }
+            let micro_set: BTreeSet<&str> = matched_entries
+                .iter()
+                .map(|e| e.microregion_1989_code.as_str())
+                .collect();
+            if micro_set.len() == 1
+                && let Some(&micro_code) = micro_set.iter().next()
+            {
+                return Ok(HistoricalTarget::Micro1989 {
+                    code: micro_code.to_owned(),
+                    entries: matched_entries,
+                });
+            }
+            let first_rgi = matched_entries[0].rgi_2017_code.clone();
+            let rgi_entries = table.entries_for_rgi_2017(&first_rgi);
+            return Ok(HistoricalTarget::Rgi2017 {
+                code: first_rgi,
+                entries: rgi_entries,
+            });
+        }
+    }
+
+    Err(LakehouseError::NotFound(format!(
+        "Território '{tid}' não encontrado na ponte histórica IBGE 1989->2017."
+    )))
+}
+
+fn scale_indicator_to_integer(metric_key: &str, unit: &str, value_x10000: i64) -> i64 {
+    let unit_low = unit.trim().to_ascii_lowercase();
+    if unit_low == "%"
+        || unit_low == "pct"
+        || metric_key.ends_with("_pct")
+        || metric_key.ends_with("_ppm")
+    {
+        value_x10000
+    } else {
+        value_x10000 / 10_000
+    }
+}
+
+type HistoricalObsRow = (String, i64, CoddValue);
+
+fn load_historical_observations(
+    db: &CivicSqlDb,
+    entries: &[&Ibge1989To2017BridgeEntry],
+    requested_metric: Option<&str>,
+) -> StoreResult<(String, Vec<HistoricalObsRow>)> {
+    let mut resolved_metric = requested_metric
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut db_tids_by_ibge: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in entries {
+        let mut ids = vec![entry.territory_id.clone()];
+        if let Some(row) = db.query_opt(
+            "SELECT id FROM territories WHERE ibge_code = ?1 AND level = 'municipality' LIMIT 1",
+            &[SqlParam::from(entry.ibge7.as_str())],
+        )? {
+            let db_id = row.get_string(0)?;
+            if !ids.contains(&db_id) {
+                ids.push(db_id);
+            }
+        }
+        db_tids_by_ibge.insert(entry.ibge7.clone(), ids);
+    }
+
+    if resolved_metric.is_none() {
+        let mut has_default_pop = false;
+        let mut first_available: Option<String> = None;
+        for ids in db_tids_by_ibge.values() {
+            for tid in ids {
+                let rows = db.query_rows(
+                    "SELECT DISTINCT metric_key FROM territory_indicators WHERE territory_id = ?1 ORDER BY metric_key ASC",
+                    &[SqlParam::from(tid.as_str())],
+                )?;
+                for r in rows {
+                    let mk = r.get_string(0)?;
+                    if mk == DEFAULT_HISTORICAL_METRIC {
+                        has_default_pop = true;
+                        break;
+                    }
+                    if first_available.is_none() {
+                        first_available = Some(mk);
+                    }
+                }
+                if has_default_pop {
+                    break;
+                }
+            }
+            if has_default_pop {
+                break;
+            }
+        }
+        resolved_metric = Some(if has_default_pop {
+            String::from(DEFAULT_HISTORICAL_METRIC)
+        } else {
+            first_available.unwrap_or_else(|| String::from(DEFAULT_HISTORICAL_METRIC))
+        });
+    }
+
+    let metric_code = resolved_metric.unwrap_or_else(|| String::from(DEFAULT_HISTORICAL_METRIC));
+    let mut obs_by_key: BTreeMap<(String, i64), CoddValue> = BTreeMap::new();
+
+    for entry in entries {
+        if let Some(ids) = db_tids_by_ibge.get(&entry.ibge7) {
+            for tid in ids {
+                let rows = db.query_rows(
+                    "SELECT reference_year, metric_value_x10000, unit
+                     FROM territory_indicators
+                     WHERE territory_id = ?1 AND metric_key = ?2
+                     ORDER BY reference_year ASC",
+                    &[
+                        SqlParam::from(tid.as_str()),
+                        SqlParam::from(metric_code.as_str()),
+                    ],
+                )?;
+                for r in rows {
+                    let yr = r.get_i64(0)?;
+                    let val_x10k = r.get_i64(1)?;
+                    let unit = r.get_string(2)?;
+                    let val = scale_indicator_to_integer(&metric_code, &unit, val_x10k);
+                    obs_by_key
+                        .entry((entry.ibge7.clone(), yr))
+                        .or_insert(CoddValue::Known(val));
+                }
+            }
+        }
+        for yr in HISTORICAL_ANCHOR_YEARS {
+            obs_by_key
+                .entry((entry.ibge7.clone(), yr))
+                .or_insert(CoddValue::ApplicableUnknown);
+        }
+    }
+
+    let obs = obs_by_key
+        .into_iter()
+        .map(|((ibge, yr), val)| (ibge, yr, val))
+        .collect();
+    Ok((metric_code, obs))
+}
+
+fn historical_report_to_ui_json(report: &HistoricalSeriesReport) -> StoreResult<Value> {
+    let mut val = serde_json::to_value(report)?;
+    if let Some(points) = val.get_mut("points").and_then(Value::as_array_mut) {
+        for (pt_val, pt_src) in points.iter_mut().zip(report.points.iter()) {
+            if let Some(obj) = pt_val.as_object_mut()
+                && let Some(v) = pt_src.value_i64
+            {
+                obj.insert(String::from("value"), json!(v));
+            }
+        }
+    }
+    Ok(val)
+}
+
+/// `GET /api/lakehouse/historical/ibge-1989-2017?territory_id=...&metric_code=...`:
+/// loads `IbgeHistoricalBridgeTable` from `warehouse/capiba/historical_ibge_1989_2017/`
+/// and evaluates `HistoricalSeriesReport` with pre-emancipation `NotAskable` protection.
+pub async fn lakehouse_historical_ibge_handler(
+    State(state): State<AppState>,
+    Query(q): Query<HistoricalIbgeQuery>,
+) -> ApiResult<Json<Value>> {
+    let iceberg = state.lakehouse.iceberg.clone();
+    let db = state.civic_sql_db()?;
+    let territory_id = q.territory_id;
+    let metric_code = q.metric_code;
+
+    let report_json = tokio::task::spawn_blocking(move || -> Result<Value, LakehouseError> {
+        let table = iceberg.load_historical_ibge_bridge_sync()?;
+        let target = resolve_historical_target(&table, &db, territory_id.as_deref())?;
+        let report = match target {
+            HistoricalTarget::Municipality(entry) => {
+                let (mcode, obs) =
+                    load_historical_observations(&db, &[entry], metric_code.as_deref())?;
+                let pairs: Vec<(i64, CoddValue)> = obs.iter().map(|(_, y, v)| (*y, *v)).collect();
+                table.evaluate_municipality_series(&entry.ibge7, &mcode, &pairs)?
+            }
+            HistoricalTarget::Rgi2017 { code, entries } => {
+                let (mcode, obs) =
+                    load_historical_observations(&db, &entries, metric_code.as_deref())?;
+                let refs: Vec<(&str, i64, CoddValue)> =
+                    obs.iter().map(|(i, y, v)| (i.as_str(), *y, *v)).collect();
+                table.evaluate_rgi_2017_series(&code, &mcode, &refs)?
+            }
+            HistoricalTarget::Micro1989 { code, entries } => {
+                let (mcode, obs) =
+                    load_historical_observations(&db, &entries, metric_code.as_deref())?;
+                let refs: Vec<(&str, i64, CoddValue)> =
+                    obs.iter().map(|(i, y, v)| (i.as_str(), *y, *v)).collect();
+                table.evaluate_microregion_1989_series(&code, &mcode, &refs)?
+            }
+        };
+        historical_report_to_ui_json(&report).map_err(LakehouseError::from)
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))?
+    .map_err(map_lakehouse_err)?;
+
+    Ok(Json(report_json))
+}
+
+fn parse_contextual_layer_kind(raw: &str) -> Result<ContextualLayerKind, ApiError> {
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "watershed_basin" | "watershedbasin" => Ok(ContextualLayerKind::WatershedBasin),
+        "biome" => Ok(ContextualLayerKind::Biome),
+        "conservation_unit" | "conservationunit" => Ok(ContextualLayerKind::ConservationUnit),
+        "indigenous_land" | "indigenousland" => Ok(ContextualLayerKind::IndigenousLand),
+        "concession_area" | "concessionarea" => Ok(ContextualLayerKind::ConcessionArea),
+        other => Err(ApiError(StoreError::BadRequest(format!(
+            "layer_kind inválido '{other}'. Valores válidos: watershed_basin, biome, conservation_unit, indigenous_land, concession_area."
+        )))),
+    }
+}
+
+fn facility_type_to_civic_point_kind(facility_type: &str, source_name: &str) -> CivicPointKind {
+    let src_low = source_name.to_ascii_lowercase();
+    if src_low.contains("snisb") || src_low.contains("ana") {
+        return CivicPointKind::AnaSnisbDam;
+    }
+    if src_low.contains("senappen") || facility_type == "security_unit" {
+        return CivicPointKind::SenappenUnit;
+    }
+    match facility_type {
+        "ubs" | "caps" | "hospital_or_upa" => CivicPointKind::PublicFacilityCnes,
+        "school" | "daycare" => CivicPointKind::PublicFacilityInep,
+        _ => CivicPointKind::PublicFacilitySuas,
+    }
+}
+
+fn load_real_civic_points_from_db(
+    db: &CivicSqlDb,
+    territory_id: Option<&str>,
+) -> StoreResult<Vec<GeoreferencedCivicPoint>> {
+    let rows = if let Some(tid) = territory_id.map(str::trim).filter(|s| !s.is_empty()) {
+        db.query_rows(
+            "WITH RECURSIVE scope(id, depth) AS (
+                SELECT id, 0 FROM territories WHERE id = ?1
+                UNION ALL
+                SELECT t.id, s.depth + 1
+                FROM territories t
+                JOIN scope s ON t.parent_id = s.id
+                WHERE s.depth < 6
+             )
+             SELECT pf.id, pf.facility_type, pf.name, pf.territory_id, pf.lat, pf.lon, pf.source_name
+             FROM public_facilities pf
+             WHERE pf.lat IS NOT NULL
+               AND pf.lon IS NOT NULL
+               AND (
+                   pf.territory_id IN (SELECT id FROM scope)
+                   OR pf.territory_id IN (
+                       SELECT tc.descendant_id FROM territory_closure tc WHERE tc.ancestor_id = ?1
+                   )
+               )
+             ORDER BY pf.id ASC",
+            &[SqlParam::from(tid)],
+        )?
+    } else {
+        db.query_rows(
+            "SELECT id, facility_type, name, territory_id, lat, lon, source_name
+             FROM public_facilities
+             WHERE lat IS NOT NULL AND lon IS NOT NULL
+             ORDER BY id ASC",
+            &[],
+        )?
+    };
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let id = r.get_string(0)?;
+        let ftype = r.get_string(1)?;
+        let name = r.get_string(2)?;
+        let tid = r.get_opt_string(3)?;
+        let lat_opt: Option<f64> = r.get(4)?;
+        let lon_opt: Option<f64> = r.get(5)?;
+        let source_name = r.get_string(6)?;
+        if let (Some(lat), Some(lon)) = (lat_opt, lon_opt)
+            && lat.is_finite()
+            && lon.is_finite()
+        {
+            out.push(GeoreferencedCivicPoint {
+                point_id: id,
+                kind: facility_type_to_civic_point_kind(&ftype, &source_name),
+                label: name,
+                territory_id: tid,
+                lat_microdeg: (lat * 1_000_000.0).round() as i64,
+                lon_microdeg: (lon * 1_000_000.0).round() as i64,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn point_report_to_ui_json(report: &PointInPolygonLayerReport) -> StoreResult<Value> {
+    let mut val = serde_json::to_value(report)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            String::from("total_matched_points"),
+            json!(report.matched_points_total),
+        );
+        let features: Vec<Value> = report
+            .counts_by_feature
+            .iter()
+            .map(|f| {
+                json!({
+                    "feature_id": f.feature_id,
+                    "feature_name": f.feature_name,
+                    "source_code": f.source_code,
+                    "layer_kind": f.layer_kind,
+                    "total_points_count": f.total_points_count,
+                    "total_points": f.total_points_count,
+                    "counts_by_point_kind": f.counts_by_point_kind,
+                })
+            })
+            .collect();
+        obj.insert(String::from("features"), Value::Array(features));
+    }
+    Ok(val)
+}
+
+/// `GET /api/lakehouse/geo/point-layers?layer_kind=...&territory_id=...`:
+/// reads `LocalContextualLayersStore` (`geo/contextual_layers/`), returning exact point-in-polygon
+/// counts with `area_proration_prohibited: true`.
+pub async fn lakehouse_point_layers_handler(
+    State(state): State<AppState>,
+    Query(q): Query<PointLayersQuery>,
+) -> ApiResult<Json<Value>> {
+    let requested_kind = q
+        .layer_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_contextual_layer_kind)
+        .transpose()?;
+    let territory_id = q
+        .territory_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let store = state.lakehouse.contextual_layers.clone();
+    let db = state.civic_sql_db()?;
+
+    let payload = tokio::task::spawn_blocking(move || -> Result<Value, LakehouseError> {
+        let load_or_eval_kind = |kind: ContextualLayerKind| -> Result<PointInPolygonLayerReport, LakehouseError> {
+            match store.load_persisted_report(kind) {
+                Ok(report) => Ok(report),
+                Err(LakehouseError::NotFound(_)) => {
+                    let features = store.load_layer_features(kind)?;
+                    let points = load_real_civic_points_from_db(&db, territory_id.as_deref())?;
+                    evaluate_points_against_features(kind, &features, &points)
+                }
+                Err(other) => Err(other),
+            }
+        };
+
+        if let Some(kind) = requested_kind {
+            let report = load_or_eval_kind(kind)?;
+            return point_report_to_ui_json(&report).map_err(LakehouseError::from);
+        }
+
+        let mut reports_json = Vec::new();
+        for kind in ContextualLayerKind::ALL {
+            match load_or_eval_kind(kind) {
+                Ok(rep) => reports_json.push(point_report_to_ui_json(&rep)?),
+                Err(LakehouseError::NotFound(_)) => continue,
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(json!({
+            "reports": reports_json,
+            "area_proration_prohibited": true,
+        }))
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro interno de tarefa: {e}"))))?
+    .map_err(map_lakehouse_err)?;
+
+    Ok(Json(payload))
 }
 
 pub async fn lakehouse_diagnostics_handler(

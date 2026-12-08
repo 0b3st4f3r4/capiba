@@ -12,6 +12,7 @@ fn unsealed_evidence_bundle_propagates_unparsable_without_synthetic_seal() {
     let bundle = EvidenceBundle {
         territory_id: None,
         territory_label: String::from("Teste"),
+        regional_scope: None,
         context_lines: Vec::new(),
         valid_ref_ids: HashSet::new(),
         sources_consulted: Vec::new(),
@@ -179,6 +180,7 @@ fn verify_llm_output_blocks_unanchored_claims_empty_claims_and_free_text() {
     let bundle = EvidenceBundle {
         territory_id: Some(String::from("br-pe-recife")),
         territory_label: String::from("Recife"),
+        regional_scope: None,
         context_lines: vec![String::from("[DOSSIER:br-pe-recife] Recife ok")],
         valid_ref_ids,
         sources_consulted: Vec::new(),
@@ -433,6 +435,7 @@ fn canonical_refs_dedup_aliases_and_enforce_evidentiality_ceiling() {
     let mut bundle = EvidenceBundle {
         territory_id: Some(String::from("br-pe-recife")),
         territory_label: String::from("Recife"),
+        regional_scope: None,
         context_lines: Vec::new(),
         valid_ref_ids: [
             "CONTRACT:c-10",
@@ -605,6 +608,7 @@ fn wave7b_cognitive_budget_and_lateral_perimeter_theta_work_without_mutating_tri
     let mut bundle = EvidenceBundle {
         territory_id: Some(String::from("br-pe-recife")),
         territory_label: String::from("Recife"),
+        regional_scope: None,
         context_lines: Vec::new(),
         valid_ref_ids: HashSet::from([String::from("PROV:test")]),
         sources_consulted: vec![EvidenceSourceRef {
@@ -712,6 +716,7 @@ fn verify_llm_output_clamps_unverified_lead_from_official_record_to_archive_gap(
     let mut bundle = EvidenceBundle {
         territory_id: Some(String::from("br-pe-recife")),
         territory_label: String::from("Recife"),
+        regional_scope: None,
         context_lines: vec![String::from("[VEC:DOC:lead-1] Pista preliminar sem auditoria")],
         valid_ref_ids: HashSet::from([String::from("VEC:DOC:lead-1")]),
         sources_consulted: vec![EvidenceSourceRef {
@@ -827,6 +832,7 @@ fn verify_llm_output_keeps_deterministic_falsifier_and_caveats_immutable() {
     let mut bundle = EvidenceBundle {
         territory_id: Some(String::from("br-pe-small")),
         territory_label: String::from("Itacuruba"),
+        regional_scope: None,
         context_lines: vec![
             String::from("[OI:br-pe-small] resultado_oficial=Some(45.0)%"),
             String::from("[GUARDRAIL:low_stability] small_population_lt_5k"),
@@ -913,6 +919,7 @@ fn provisional_rollup_receipt_stamping_and_anti_alibi_both_preserve() {
     let mut bundle = EvidenceBundle {
         territory_id: Some(String::from("ter_reg_macro_ne")),
         territory_label: String::from("Nordeste"),
+        regional_scope: None,
         context_lines: vec![String::from("[CONTRACT:CT-1] Conflito aberto")],
         valid_ref_ids: ["CONTRACT:CT-1"].into_iter().map(String::from).collect(),
         sources_consulted: vec![EvidenceSourceRef {
@@ -1130,4 +1137,273 @@ fn strict_prov1_inheritance_excludes_transversal_meshes_and_honors_nuclear_munic
         mun_prov.as_ref().map(|x| x.0.as_str()),
         Some("municipal-nuclear")
     );
+}
+
+#[tokio::test]
+async fn multi_region_unimesh_closure_rejects_cross_mesh_and_labels_public_documents_non_causal() {
+    use super::filter::{
+        enrich_bundle_with_vector_lakehouse, resolve_provisional_rollup_provenance_db,
+        resolve_regional_harness_scope_db,
+    };
+    use capiba_core::sha256::sha256_hex;
+    use capiba_lakehouse::vector::{
+        DeterministicHashEmbedder, EmbeddingPort, EvidenceProvenanceClass,
+        HybridVectorLakehousePort, LocalHybridVectorStore, SanitizedVectorChunk, VectorCollection,
+    };
+    use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+
+    let tmp = std::env::temp_dir().join(format!("capiba_multi_reg_unit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+
+    let db = CivicSqlDb::open_sqlite(std::path::Path::new(":memory:")).expect("mem db");
+    db.init_schema().expect("init schema");
+    let now = "2026-12-08T00:00:00Z";
+    db.in_transaction(|tx| {
+        tx.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+             ('br', NULL, 'country', 'Brasil', NULL, ?1),
+             ('br-uf-pe', 'br', 'state', 'Pernambuco', '26', ?1),
+             ('br-pe-recife', 'br-uf-pe', 'municipality', 'Recife', '2611606', ?1),
+             ('br-pe-olinda', 'br-uf-pe', 'municipality', 'Olinda', '2609600', ?1),
+             ('br-ba-salvador', 'br-uf-pe', 'municipality', 'Salvador', '2927408', ?1),
+             ('ter_reg_macro_ne', NULL, 'macroregion', 'Nordeste', NULL, ?1),
+             ('cir-pe-01', NULL, 'health_region', 'CIR I PE', NULL, ?1)",
+            &[SqlParam::from(now)],
+        )?;
+        tx.execute(
+            "INSERT INTO territory_meshes (mesh_id, mesh_kind, vintage_year, valid_from, is_exact_partition, source_name, created_at) VALUES
+             ('ibge_macro_5', 'macroregion', 2020, '2020-01-01', 1, 'ibge', ?1),
+             ('sus_cir', 'health_region', 2024, '2024-01-01', 0, 'datasus', ?1)",
+            &[SqlParam::from(now)],
+        )?;
+        tx.execute(
+            "INSERT INTO territory_closure (mesh_id, ancestor_id, descendant_id, depth) VALUES
+             ('ibge_macro_5', 'ter_reg_macro_ne', 'br-pe-recife', 2),
+             ('ibge_macro_5', 'ter_reg_macro_ne', 'br-pe-olinda', 2),
+             ('sus_cir', 'cir-pe-01', 'br-pe-recife', 1),
+             ('sus_cir', 'cir-pe-01', 'br-pe-olinda', 1)",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO territory_rollup_snapshots (
+                mesh_id, territory_id, territory_level, valid_year, metric_code,
+                n_total, n_known, n_applicable_unknown, n_inapplicable, n_not_askable,
+                eligible_universe, coverage_ppm, num_sum_text, den_sum_text, ratio_codd_tag,
+                is_provisional, local_membership_manifest_sha256, data_epoch_sha256, computed_at
+             ) VALUES
+             ('sus_cir', 'cir-pe-01', 'health_region', 2025, 'saneamento_adequado_pct', 2, 2, 0, 0, 0, 2, 1000000, '1000000', '2000000', 0, 1, 'cir_local', 'ep_cir', ?1)",
+            &[SqlParam::from(now)],
+        )?;
+        Ok(())
+    })
+    .expect("seed closure");
+
+    // 1. Uni-mesh resolution succeeds for explicit (mesh_id, region_id) and analytical Plano B territory_id
+    let sus_scope = resolve_regional_harness_scope_db(
+        &db,
+        Some("sus_cir"),
+        Some("cir-pe-01"),
+        None,
+        None,
+    )
+    .expect("sus_cir scope")
+    .expect("some scope");
+    assert_eq!(sus_scope.mesh_id, "sus_cir");
+    assert_eq!(sus_scope.region_id, "cir-pe-01");
+    assert_eq!(
+        sus_scope.leaf_territory_ids,
+        vec![String::from("br-pe-olinda"), String::from("br-pe-recife")]
+    );
+
+    let macro_scope = resolve_regional_harness_scope_db(
+        &db,
+        None,
+        None,
+        Some("ter_reg_macro_ne"),
+        None,
+    )
+    .expect("macro scope")
+    .expect("some macro");
+    assert_eq!(macro_scope.mesh_id, "ibge_macro_5");
+    assert_eq!(macro_scope.leaf_territory_ids.len(), 2);
+
+    // 2. Cross-mesh queries are strictly rejected
+    assert!(
+        resolve_regional_harness_scope_db(
+            &db,
+            Some("ibge_macro_5,sus_cir"),
+            Some("cir-pe-01"),
+            None,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        resolve_regional_harness_scope_db(
+            &db,
+            Some("ibge_macro_5"),
+            Some("cir-pe-01"),
+            None,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        resolve_regional_harness_scope_db(
+            &db,
+            Some("sus_cir"),
+            Some("cir-pe-01"),
+            Some("ter_reg_macro_ne"),
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        resolve_regional_harness_scope_db(
+            &db,
+            Some("sus_cir"),
+            Some("cir-pe-01"),
+            Some("br-ba-salvador"),
+            None,
+        )
+        .is_err()
+    );
+
+    // 3. Pure municipal query still never inherits prov:1 from transversal sus_cir
+    assert!(
+        resolve_provisional_rollup_provenance_db(
+            &db,
+            "br-pe-recife",
+            "Como está a saúde em Recife?",
+            Some("br-pe-recife"),
+            None,
+        )
+        .is_none()
+    );
+
+    // 4. Multi-region PublicDocuments query uses territory_ids, includes qd: gazettes across leaves,
+    //    labels them as non-causal official administrative context, and leaves site_scores untouched.
+    let vector_store = LocalHybridVectorStore::new(tmp.clone());
+    let embedder = DeterministicHashEmbedder::default();
+    let chunks = vec![
+        SanitizedVectorChunk::from_official_public_text(
+            String::from("qd-rec-1"),
+            String::from("qd:2611606:2026-01-15:abc123"),
+            sha256_hex(b"qd-rec-merenda"),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("educacao")),
+            Some(2026),
+            "Diário Oficial Recife: contrato emergencial de merenda escolar e creches.",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap(),
+        SanitizedVectorChunk::from_official_public_text(
+            String::from("qd-oli-1"),
+            String::from("qd:2609600:2026-01-16:def456"),
+            sha256_hex(b"qd-oli-merenda"),
+            Some(String::from("br-pe-olinda")),
+            Some(String::from("PE")),
+            Some(String::from("educacao")),
+            Some(2026),
+            "Diário Oficial Olinda: pregão de transporte escolar e merenda municipal.",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap(),
+        SanitizedVectorChunk::from_official_public_text(
+            String::from("qd-ssa-outside"),
+            String::from("qd:2927408:2026-01-17:999999"),
+            sha256_hex(b"qd-ssa-outside"),
+            Some(String::from("br-ba-salvador")),
+            Some(String::from("BA")),
+            Some(String::from("educacao")),
+            Some(2026),
+            "Diário Oficial Salvador: merenda escolar fora da região CIR I PE.",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap(),
+    ];
+    let texts: Vec<&str> = chunks.iter().map(|c| c.text()).collect();
+    let vecs = embedder.embed_batch(&texts).await.unwrap();
+    vector_store
+        .upsert_chunks(
+            VectorCollection::PublicDocuments,
+            embedder.spec(),
+            &chunks,
+            &vecs,
+        )
+        .await
+        .unwrap();
+
+    let baseline_scores = [
+        Score::Missing,
+        Score::Missing,
+        Score::Present(700_000),
+        Score::Missing,
+        Score::Present(750_000),
+        Score::Present(800_000),
+        Score::Missing,
+    ];
+    let mut bundle = EvidenceBundle {
+        territory_id: Some(String::from("cir-pe-01")),
+        territory_label: String::from("CIR I PE"),
+        regional_scope: Some(sus_scope),
+        context_lines: Vec::new(),
+        valid_ref_ids: HashSet::new(),
+        sources_consulted: Vec::new(),
+        fde_summary: FdeSummary {
+            true_count: 0,
+            false_count: 0,
+            neither_gaps: 0,
+            both_conflicts: 0,
+        },
+        fde_conflicts: Vec::new(),
+        archive_gaps: Vec::new(),
+        site_scores: baseline_scores,
+        instrument: Instrument::Incomplete(GuardSite::T1Framing),
+        bounds: Bounds {
+            lower_ppm: 700_000,
+            upper_ppm: 800_000,
+            capacity_ppm: DEFAULT_ACCEPT_PPM,
+        },
+        gov_channel_ok: true,
+        tools_used: 1,
+        max_tools: DEFAULT_MAX_TOOLS,
+        evidence_hashes: Vec::new(),
+        tts_seconds: 100,
+        ttr_seconds: Some(20),
+        vital_halt_triggered: false,
+        survival_clock: SurvivalClockAssessment::default(),
+        epistemic_blind_spot: None,
+        equivocation_certificates: Vec::new(),
+        seal_error: None,
+        regime: Regime::Quarantine(GuardSite::T1Framing),
+    };
+    enrich_bundle_with_vector_lakehouse(
+        &mut bundle,
+        "merenda escolar creches transporte",
+        &vector_store,
+        &embedder,
+    )
+    .await;
+
+    assert_eq!(bundle.site_scores, baseline_scores);
+    assert!(bundle.valid_ref_ids.contains("VEC:qd:2611606:2026-01-15:abc123"));
+    assert!(bundle.valid_ref_ids.contains("VEC:qd:2609600:2026-01-16:def456"));
+    assert!(!bundle.valid_ref_ids.contains("VEC:qd:2927408:2026-01-17:999999"));
+    assert!(
+        bundle
+            .sources_consulted
+            .iter()
+            .any(|s| s.label.contains("Registros Administrativos Oficiais / PublicDocuments Multi-Região"))
+    );
+    assert!(
+        bundle
+            .context_lines
+            .iter()
+            .any(|l| l.contains("contexto administrativo oficial não-causal"))
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
