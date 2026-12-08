@@ -31,6 +31,11 @@ use crate::frost::{
 };
 use crate::governance::ForkLocalLineage;
 use crate::hyparview::PeerId;
+use crate::quotas::{
+    CheckpointGovernanceKind, CheckpointQuotaAttestation, FROST_QUOTA_COMMITTEE_SIZE,
+    FROST_QUOTA_THRESHOLD, QuotaCommitteeRoster, QuorumEvaluationSummary,
+    verify_quota_attestation_anchors,
+};
 
 /// Context string matching `capiba-store::pqc::HYBRID_CONTEXT` for FIPS 204 ML-DSA-65 signatures.
 pub const CAPIBA_PQC_CONTEXT: &[u8] = b"capiba-pqc-v1";
@@ -155,13 +160,22 @@ pub struct FederatedCheckpointEnvelope {
     pub ml_dsa_65_signature_hex: String,
     /// Optional hex-encoded FIPS 204 ML-DSA-65 public key for standalone PQC verification.
     pub ml_dsa_65_public_key_hex: Option<String>,
+    /// Optional §8.2 SHA-256 root digest of the 20-seat DKG committee (`dkg_committee_root_sha256`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dkg_committee_root_sha256: Option<String>,
+    /// Optional §8.2 SHA-256 digest of the committee geopolitical & diversity quotas (`committee_quota_sha256`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committee_quota_sha256: Option<String>,
+    /// Optional §8.2 committee roster and signer-quorum attestation verified by `verify_federated_checkpoint`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_attestation: Option<CheckpointQuotaAttestation>,
 }
 
 impl FederatedCheckpointEnvelope {
     /// Builds the domain-separated canonical byte preimage signed by FROST and ML-DSA-65.
     #[must_use]
     pub fn canonical_message(&self) -> Vec<u8> {
-        format!(
+        let base = format!(
             "capiba:federated-checkpoint:v1|{}|{}|{}|{}|{}|{}|{}|{}|{}/{}",
             self.checkpoint_id,
             self.territory_scope,
@@ -173,8 +187,41 @@ impl FederatedCheckpointEnvelope {
             self.custody_seal_hash_hex.trim(),
             self.threshold,
             self.total_signers,
-        )
-        .into_bytes()
+        );
+        let Some(att) = &self.quota_attestation else {
+            return base.into_bytes();
+        };
+        let dkg_root = self
+            .dkg_committee_root_sha256
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        let quota_sha = self
+            .committee_quota_sha256
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        let kind_tag = match att.checkpoint_kind {
+            CheckpointGovernanceKind::Routine => String::from("routine"),
+            CheckpointGovernanceKind::PolicyParamEpoch {
+                policy_param_epoch,
+                public_window_days,
+            } => format!("policy:{policy_param_epoch}:{public_window_days}"),
+        };
+        let signers_csv = att
+            .participating_signers
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let subs_csv = att
+            .intra_macroregion_substitutions
+            .iter()
+            .map(|(p, a)| format!("{p}->{a}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{base}|quota:{dkg_root}|{quota_sha}|{kind_tag}|{signers_csv}|{subs_csv}")
+            .into_bytes()
     }
 
     /// Seals a checkpoint payload in `custody_ledger`, runs a local `threshold`-of-`total` FROST
@@ -227,6 +274,9 @@ impl FederatedCheckpointEnvelope {
             ml_dsa_65_key_fingerprint_sha256: String::new(),
             ml_dsa_65_signature_hex: String::new(),
             ml_dsa_65_public_key_hex: None,
+            dkg_committee_root_sha256: None,
+            committee_quota_sha256: None,
+            quota_attestation: None,
         };
 
         let msg = env.canonical_message();
@@ -255,6 +305,226 @@ impl FederatedCheckpointEnvelope {
 
         verify_federated_checkpoint(&env)?;
         Ok(env)
+    }
+
+    /// Seals a §8.2 `12-of-20` federated checkpoint in `custody_ledger`, validates `committee`
+    /// geopolitical/diversity/anti-Sybil quotas, runs a genuine `12-of-20` FROST DKG + Round-1/2
+    /// ceremony over `participating_signers` (including intra-macroregion `substitutions`),
+    /// anchors `dkg_committee_root_sha256` and `committee_quota_sha256`, and verifies the
+    /// combined quorum and signatures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_and_sign_with_quota(
+        checkpoint_id: impl Into<String>,
+        territory_scope: impl Into<String>,
+        merkle_root_hex: impl Into<String>,
+        ledger_seq: u64,
+        valid_ts: u64,
+        tx_ts: u64,
+        committee: &QuotaCommitteeRoster,
+        participating_signers: &[u16],
+        intra_macroregion_substitutions: &[(u16, u16)],
+        checkpoint_kind: CheckpointGovernanceKind,
+        custody_ledger: &CustodyLedger,
+        ceremony_key: CeremonyKey,
+        pqc_seed: &[u8; 32],
+    ) -> Result<Self, FederationError> {
+        if valid_ts > tx_ts {
+            return Err(FederationError::ProtocolInvariant(
+                "checkpoint valid_ts cannot exceed tx_ts",
+            ));
+        }
+        committee.validate()?;
+        let _ = committee.evaluate_signing_quorum(
+            participating_signers,
+            intra_macroregion_substitutions,
+            checkpoint_kind,
+        )?;
+
+        let checkpoint_id = checkpoint_id.into();
+        let territory_scope = territory_scope.into();
+        let merkle_root_hex = merkle_root_hex.into();
+        let _ = decode_hex_32(&merkle_root_hex, "merkle_root_hex")?;
+
+        let mut all_ids = Vec::with_capacity(committee.seats.len());
+        let mut sorted_seats = committee.seats.clone();
+        sorted_seats.sort_by_key(|s| s.guardian.frost_identifier);
+        for seat in &sorted_seats {
+            all_ids.push(
+                Identifier::try_from(seat.guardian.frost_identifier)
+                    .map_err(|e| FederationError::FrostProtocol(e.to_string()))?,
+            );
+        }
+
+        let mut rng = ChaCha20Rng::from_entropy();
+        let dkg = run_dkg_for_identifiers(FROST_QUOTA_THRESHOLD, &all_ids, &mut rng)?;
+        let vk_bytes = dkg
+            .public_key_package
+            .verifying_key()
+            .serialize()
+            .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+        let group_verifying_key_hex = hex::encode(&vk_bytes);
+
+        let dkg_committee_root_sha256 =
+            committee.dkg_committee_root_sha256(&group_verifying_key_hex)?;
+        let committee_quota_sha256 = committee.committee_quota_sha256()?;
+
+        let custody_preimage = format!(
+            "checkpoint:{checkpoint_id}|scope:{territory_scope}|root:{merkle_root_hex}|seq:{ledger_seq}|dkg_root:{dkg_committee_root_sha256}|quota:{committee_quota_sha256}"
+        );
+        let tape_rec =
+            custody_ledger.append_control(valid_ts, tx_ts, custody_preimage.as_bytes())?;
+
+        let mut env = Self {
+            checkpoint_id,
+            territory_scope,
+            merkle_root_hex,
+            ledger_seq,
+            valid_ts,
+            tx_ts,
+            custody_tape_seq: tape_rec.seq,
+            custody_seal_hash_hex: hex::encode(tape_rec.seal_hash),
+            threshold: FROST_QUOTA_THRESHOLD,
+            total_signers: u16::try_from(FROST_QUOTA_COMMITTEE_SIZE)
+                .map_err(|_| FederationError::InvalidConfiguration("committee size overflow"))?,
+            frost_group_verifying_key_hex: group_verifying_key_hex,
+            frost_group_signature_hex: String::new(),
+            ml_dsa_65_key_fingerprint_sha256: String::new(),
+            ml_dsa_65_signature_hex: String::new(),
+            ml_dsa_65_public_key_hex: None,
+            dkg_committee_root_sha256: Some(dkg_committee_root_sha256),
+            committee_quota_sha256: Some(committee_quota_sha256),
+            quota_attestation: Some(CheckpointQuotaAttestation {
+                committee: committee.clone(),
+                participating_signers: participating_signers.to_vec(),
+                intra_macroregion_substitutions: intra_macroregion_substitutions.to_vec(),
+                checkpoint_kind,
+            }),
+        };
+
+        let msg = env.canonical_message();
+        let mut signer_ids = Vec::with_capacity(participating_signers.len());
+        for &raw in participating_signers {
+            signer_ids.push(
+                Identifier::try_from(raw)
+                    .map_err(|e| FederationError::FrostProtocol(e.to_string()))?,
+            );
+        }
+
+        let mut stores = BTreeMap::new();
+        let mut commitments = BTreeMap::new();
+        for &id in &signer_ids {
+            let mut store = SingleUseNonceStore::new();
+            let pkg = dkg.key_packages.get(&id).ok_or_else(|| {
+                FederationError::FrostProtocol("missing DKG key package for quota signer".to_string())
+            })?;
+            let comm = store.commit_round1(ceremony_key, pkg, custody_ledger, &mut rng)?;
+            stores.insert(id, store);
+            commitments.insert(id, comm);
+        }
+
+        let signing_package = SigningPackage::new(commitments, &msg);
+        let mut shares = BTreeMap::new();
+        for &id in &signer_ids {
+            let store = stores
+                .get_mut(&id)
+                .ok_or_else(|| FederationError::FrostProtocol("missing nonce store".to_string()))?;
+            let pkg = dkg.key_packages.get(&id).ok_or_else(|| {
+                FederationError::FrostProtocol("missing DKG key package for quota signer".to_string())
+            })?;
+            let share = store.consume_and_sign_round2(
+                ceremony_key,
+                &signing_package,
+                pkg,
+                custody_ledger,
+            )?;
+            shares.insert(id, share);
+        }
+
+        let outcome = aggregate_with_independent_verification(
+            ceremony_key,
+            &signing_package,
+            &shares,
+            &dkg.public_key_package,
+        )?;
+        let sig = match outcome {
+            SigningOutcome::Aggregated(sig) => sig,
+            SigningOutcome::PeerTimeout { timed_out } => {
+                return Err(FederationError::FrostProtocol(format!(
+                    "FROST quota ceremony timed out: {timed_out:?}"
+                )));
+            }
+            SigningOutcome::CheaterDetected(proof) => {
+                return Err(FederationError::FrostProtocol(format!(
+                    "FROST quota ceremony fraud detected: {proof:?}"
+                )));
+            }
+        };
+        let sig_bytes = sig
+            .serialize()
+            .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+        verify_group_signature(&dkg.public_key_package, &msg, &sig_bytes)?;
+        env.frost_group_signature_hex = hex::encode(sig_bytes);
+
+        let (pqc_pk, pqc_sk) = ml_dsa_65::KG::keygen_from_seed(pqc_seed);
+        let pqc_pk_bytes = pqc_pk.into_bytes();
+        let pqc_sig = pqc_sk
+            .try_sign(&msg, CAPIBA_PQC_CONTEXT)
+            .map_err(|e| FederationError::FrostProtocol(format!("ML-DSA-65 sign failed: {e}")))?;
+        env.ml_dsa_65_key_fingerprint_sha256 = sha256_hex(&pqc_pk_bytes);
+        env.ml_dsa_65_public_key_hex = Some(hex::encode(pqc_pk_bytes));
+        env.ml_dsa_65_signature_hex = hex::encode(pqc_sig);
+
+        verify_federated_checkpoint(&env)?;
+        Ok(env)
+    }
+
+    /// Verifies this checkpoint envelope and confirms its anchored `dkg_committee_root_sha256` and
+    /// `committee_quota_sha256` match an externally trusted `expected_committee`.
+    pub fn verify_against_committee(
+        &self,
+        expected_committee: &QuotaCommitteeRoster,
+    ) -> Result<QuorumEvaluationSummary, FederationError> {
+        verify_federated_checkpoint(self)?;
+        let expected_dkg_root =
+            expected_committee.dkg_committee_root_sha256(&self.frost_group_verifying_key_hex)?;
+        let expected_quota_sha = expected_committee.committee_quota_sha256()?;
+        let Some(att) = &self.quota_attestation else {
+            return Err(FederationError::ProtocolInvariant(
+                "checkpoint missing quota_attestation",
+            ));
+        };
+        let Some(dkg_root) = &self.dkg_committee_root_sha256 else {
+            return Err(FederationError::ProtocolInvariant(
+                "checkpoint missing dkg_committee_root_sha256",
+            ));
+        };
+        let Some(quota_sha) = &self.committee_quota_sha256 else {
+            return Err(FederationError::ProtocolInvariant(
+                "checkpoint missing committee_quota_sha256",
+            ));
+        };
+        if !capiba_core::sha256::ct_eq(
+            &decode_hex_32(dkg_root, "dkg_committee_root_sha256")?,
+            &decode_hex_32(&expected_dkg_root, "expected_dkg_committee_root_sha256")?,
+        ) {
+            return Err(FederationError::ProtocolInvariant(
+                "checkpoint dkg_committee_root_sha256 disagrees with trusted committee",
+            ));
+        }
+        if !capiba_core::sha256::ct_eq(
+            &decode_hex_32(quota_sha, "committee_quota_sha256")?,
+            &decode_hex_32(&expected_quota_sha, "expected_committee_quota_sha256")?,
+        ) {
+            return Err(FederationError::ProtocolInvariant(
+                "checkpoint committee_quota_sha256 disagrees with trusted committee",
+            ));
+        }
+        verify_quota_attestation_anchors(
+            att,
+            dkg_root,
+            quota_sha,
+            &self.frost_group_verifying_key_hex,
+        )
     }
 
     /// Serializes this checkpoint envelope to canonical JSON.
@@ -684,6 +954,43 @@ pub fn verify_federated_checkpoint(
         &envelope.ml_dsa_65_key_fingerprint_sha256,
         "ml_dsa_65_key_fingerprint_sha256",
     )?;
+
+    let has_any_quota_field = envelope.dkg_committee_root_sha256.is_some()
+        || envelope.committee_quota_sha256.is_some()
+        || envelope.quota_attestation.is_some();
+    let is_quota_committee_size = envelope.threshold == FROST_QUOTA_THRESHOLD
+        && usize::from(envelope.total_signers) == FROST_QUOTA_COMMITTEE_SIZE;
+
+    if has_any_quota_field || is_quota_committee_size {
+        let dkg_root = envelope.dkg_committee_root_sha256.as_deref().ok_or(
+            FederationError::ProtocolInvariant(
+                "12-of-20 federated checkpoint requires dkg_committee_root_sha256 anchor",
+            ),
+        )?;
+        let quota_sha = envelope.committee_quota_sha256.as_deref().ok_or(
+            FederationError::ProtocolInvariant(
+                "12-of-20 federated checkpoint requires committee_quota_sha256 anchor",
+            ),
+        )?;
+        let attestation = envelope.quota_attestation.as_ref().ok_or(
+            FederationError::ProtocolInvariant(
+                "12-of-20 federated checkpoint requires quota_attestation",
+            ),
+        )?;
+        if envelope.threshold != FROST_QUOTA_THRESHOLD
+            || usize::from(envelope.total_signers) != FROST_QUOTA_COMMITTEE_SIZE
+        {
+            return Err(FederationError::ProtocolInvariant(
+                "quota-anchored federated checkpoint requires threshold=12 and total_signers=20",
+            ));
+        }
+        let _ = verify_quota_attestation_anchors(
+            attestation,
+            dkg_root,
+            quota_sha,
+            &envelope.frost_group_verifying_key_hex,
+        )?;
+    }
 
     let canonical = envelope.canonical_message();
     verify_ed25519_strict_hex(
@@ -1573,4 +1880,68 @@ pub fn verify_super_checkpoint(
     }
 
     Ok(())
+}
+
+/// Runs a §8.2 `12-of-20` distributed DKG ceremony over a validated [`QuotaCommitteeRoster`],
+/// returning `(DistributedDkgResult, dkg_committee_root_sha256, committee_quota_sha256)`.
+pub fn run_distributed_dkg_epoch_with_quotas(
+    committee: &QuotaCommitteeRoster,
+    local_guardian_id: Option<u16>,
+    custody_ledger: Option<&CustodyLedger>,
+    deterministic_seed: Option<[u8; 32]>,
+) -> Result<(DistributedDkgResult, String, String), FederationError> {
+    committee.validate()?;
+    let guardians = committee.guardian_nodes_sorted();
+    let dkg = run_distributed_dkg_epoch(
+        committee.epoch,
+        committee.threshold,
+        &guardians,
+        local_guardian_id,
+        custody_ledger,
+        deterministic_seed,
+    )?;
+    let dkg_root = committee.dkg_committee_root_sha256(&dkg.group_verifying_key_hex)?;
+    let quota_sha = committee.committee_quota_sha256()?;
+    Ok((dkg, dkg_root, quota_sha))
+}
+
+/// Strictly verifies a [`SuperCheckpointEnvelope`] against both `epoch_state` and a §8.2
+/// `12-of-20` [`QuotaCommitteeRoster`] (`dkg_committee_root_sha256`, `committee_quota_sha256`,
+/// intra-macroregion substitution without re-DKG, and combined routine/`policy_param_epoch` quorum).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_super_checkpoint_with_quotas(
+    envelope: &SuperCheckpointEnvelope,
+    epoch_state: &GuardianEpochState,
+    committee: &QuotaCommitteeRoster,
+    anchored_dkg_root_hex: &str,
+    anchored_quota_sha_hex: &str,
+    intra_macroregion_substitutions: &[(u16, u16)],
+    checkpoint_kind: CheckpointGovernanceKind,
+) -> Result<QuorumEvaluationSummary, FederationError> {
+    verify_super_checkpoint(envelope, epoch_state)?;
+
+    let cosigner_ids: BTreeSet<u16> = envelope
+        .guardian_cosignatures
+        .iter()
+        .map(|c| c.guardian_id)
+        .collect();
+    let participating_ids: BTreeSet<u16> = envelope.participating_signers.iter().copied().collect();
+    if cosigner_ids != participating_ids {
+        return Err(FederationError::ProtocolInvariant(
+            "SuperCheckpointEnvelope participating_signers must match guardian_cosignatures",
+        ));
+    }
+
+    let attestation = CheckpointQuotaAttestation {
+        committee: committee.clone(),
+        participating_signers: envelope.participating_signers.clone(),
+        intra_macroregion_substitutions: intra_macroregion_substitutions.to_vec(),
+        checkpoint_kind,
+    };
+    verify_quota_attestation_anchors(
+        &attestation,
+        anchored_dkg_root_hex,
+        anchored_quota_sha_hex,
+        &envelope.frost_group_verifying_key_hex,
+    )
 }
