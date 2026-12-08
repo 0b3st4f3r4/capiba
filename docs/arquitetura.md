@@ -18,7 +18,7 @@ flowchart LR
 
     subgraph CORE["2. capiba-stoch + capiba-core (#![no_std]) + capiba-store"]
         TCB["TCB Puro (zero deps · zero float)<br/>CoddValue · Bitemporal · LPA2v · RawCpf · RawDeviceCoords<br/>SanitizedSummary · Leontief 4D · Divergência × Campo"]
-        STORE["CivicOltpStore: SQLite WAL (38 tabelas · 10 triggers) ou Postgres 16+<br/>IdentityVaultStore isolado (8 tabelas · Argon2id · HMAC · 2FA/Gov.br)<br/>Ed25519 + ML-DSA-65 (FIPS 204)"]
+        STORE["CivicOltpStore: SQLite WAL (45 tabelas · 17 triggers) ou Postgres 16+ (15 triggers)<br/>IdentityVaultStore isolado (9 tabelas · Argon2id · HMAC · 2FA/Gov.br)<br/>Ed25519 + ML-DSA-65 (FIPS 204)"]
         TCB --> STORE
     end
 
@@ -29,7 +29,7 @@ flowchart LR
 
     subgraph API["4. capiba-api (Axum 0.8)"]
         SEC["security.rs + mtls.rs + CompressionLayer<br/>Brotli/Gzip · CSP + 'wasm-unsafe-eval' · HSTS · Rate-Limit"]
-        ROUTES["14 módulos de rotas + scheduler.rs + harness/<br/>Wiki 3 Superfícies · Cofre Temporal · IA Estocológica"]
+        ROUTES["16 grupos de rotas + privacy.rs + scheduler.rs + harness/<br/>Wiki 3 Superfícies · Regiões & Canal Seguro v2 · Cofre v2 · IA Estocológica"]
         SEC --> ROUTES
     end
 
@@ -69,8 +69,9 @@ Ambos são compiláveis para `wasm32-unknown-unknown`, com **zero dependências 
 | :--- | :--- |
 | `cpf.rs` | `RawCpf` opaco (módulo 11 oficial, conversão exclusiva para `CpfHash` via HMAC-SHA256 e `MaskedCpf` `***.***.***-XX`), normalização PT-ASCII (`normalize_pt_ascii`), `normalize_cep`, `hash_address` e `pseudonymize_actor`. |
 | `geo.rs` | `RawDeviceCoords` opaco em micrograus inteiros, tabela cosseno inteira `0°..36°` cobrindo todo o território nacional, `approx_distance_meters`, `MAX_ACCEPTABLE_ACCURACY_M = 3_000` m e `MUNICIPALITY_MAX_RADIUS_M = 45_000` m. |
-| `privacy.rs` | Guardrail determinístico ECA/LGPD (`sanitize_signal_text` → `SanitizedSummary` e `sanitize_prompt_text`): bloqueia PII (CPF, telefone, e-mail, documentos) e redireciona relatos individuais envolvendo menores para **Disque 100 / 190**. |
-| `algedonia.rs` | Pontuação algedônica determinística inteira (`compute_algedonic_score_x100`), máquina de camadas de confiança antifraude (`evaluate_next_trust_tier`) e parada vital (`evaluate_vital_halt`). |
+| `privacy.rs` | Guardrail determinístico ECA/LGPD (`sanitize_signal_text` → `SanitizedSummary` e `sanitize_prompt_text`) e regra única de supressão small-cell (`requires_small_cell_suppression_for_level` para `< 5 mil hab`, sub-municipal ou `pop == None`): bloqueia PII (CPF, telefone, e-mail, documentos) e redireciona relatos individuais envolvendo menores para **Disque 100 / 190**. |
+| `algedonia.rs` | Pontuação algedônica determinística inteira (`compute_algedonic_score_x100`), máquina de camadas de confiança antifraude (`evaluate_next_trust_tier`), parada vital (`evaluate_vital_halt`) e Mediação Coletiva Qualificada (`evaluate_qualified_collective_mediation` com `MediatedEntityKind::RegulatoryBody`, `PolicyCouncil`, `TCM`, correspondência tokenizada e garantidores externos deduplicados). |
+| `regional.rs` | Kernel regional zero-float sobre DAG multiescala (`Plano A` federativo × `Plano B` analítico `parent_id = NULL`): desacoplamento `80%` Codd (`Known`) × `90%` `!tail_mnar_saturated` (restringe `P10/P90` e teto `ReversibleFractionalProbe`), `coverage_regression_alert`, regra de blackout (todos os filhos elegíveis, incluindo `ApplicableUnknown`, entram em `fde.info_join`, `lpa2v`, `k_vit`, `pop_vit`), `MetricAggregationSpec` (`RatioOfSums`, `WeightedIntensiveIndex`, `ExtensiveSum`; rejeita ordinais/desconhecidas), `EMANCIPATION_YEAR_BY_IBGE` e ordem topológica folha-direta (`algedonic_rgi_cluster` / `algedonic_uf_count`). |
 | `reputation.rs` | Motor dos **2 Índices Transparentes** em `SCALE = 1_000_000`: Reputação 4D Anti-Sombra + Piso de Leontief (`compute_anti_shadow_reputation`, incluindo Decisão 2-A) e Índice de Resultado & Transparência Oficial (`compute_official_outcome_index`). |
 | `capital.rs` | Detector determinístico de Divergência Financeira × Campo e classificação Sistema 3\* (`evaluate_contract_audit`) em centavos inteiros (`i64`). |
 | `civic_stoch.rs` | Ponte determinística do harness de IA (`step`, `accept`, `diagnose`, `FdeState`, 7 sítios de guarda `T1`–`T7`, `compute_harness_receipt_hash`). |
@@ -83,10 +84,10 @@ Expõe exatamente **7 exports lineares** (`step`, `accept`, `diagnose`, `vectors
 ### 2.3 `crates/capiba-store` — Persistência OLTP Poliglota, Cofre LGPD & PQC
 
 Opera sobre **SQLite WAL** (`bundled`, padrão) ou **PostgreSQL 16+** (`--features postgres`), por meio dos traits `CivicOltpStore` e `IdentityVaultStore` (`ports.rs`, `sqlite_adapter.rs`, `postgres_adapter.rs`, `conformance.rs`):
-- **Schema Cívico (`sql/schema.sql` / `schema_postgres.sql`)**: **45 tabelas** + **14 triggers** append-only e anti-remoção (`audit_ledger`, `ledger_checkpoints`, `equivocation_certificates`, `algedonic_notifications`, `signal_authority_targets`, `schema_migrations`, `custody_ledger_kv`, `territory_meshes`, `territory_memberships`, `territory_closure`, `territory_rollup_snapshots`, `protected_signal_dead_drops`).
+- **Schema Cívico (`sql/schema.sql` / `schema_postgres.sql`)**: **45 tabelas** + **17 triggers** no SQLite (**15** no PostgreSQL) de imutabilidade append-only, integridade RACI (`BEFORE INSERT` e `BEFORE UPDATE OF territory_id` federativo-only) e anti-ciclo (`trg_territories_no_self_parent` com `depth >= 2` + CTEs limitadas a `depth < 16`). Inclui `territory_meshes`, `territory_memberships`, `territory_closure`, `territory_rollup_snapshots` (com `data_epoch_sha256` anti-burn de histerese/FROST), `protected_signal_dead_drops` (`bucket_seq`, `day_epoch`, `box_quota_hmac`) e colunas de embargo protetivo em `algedonic_signals` (`embargo_status`, `protective_embargo_until`).
 - **Cofre LGPD Isolado (`sql/identity_schema.sql` / `identity_schema_postgres.sql`)**: **9 tabelas** fisicamente separadas (`citizen_accounts`, `citizen_sessions`, `citizen_temporary_stays`, `citizen_profile_updates`, `territorial_pass_daily_counters`, `citizen_email_challenges`, `govbr_oauth_states`, `govbr_pending_signups`, `schema_migrations`).
-- **Segurança & PQC (`pqc.rs`, `auth_repo.rs`, `vault_repo.rs`)**: senhas com **Argon2id**, CPF somente como `HMAC-SHA256`, 2FA OTP por e-mail, Gov.br OIDC PKCE, passes territoriais cegos, Cofre Temporal Anti-Retaliação (`temporal_vault_seals`) e assinatura híbrida `ed25519+ml-dsa-65` (`fips204`).
-- **Repositórios Modulares**: `db.rs`, `error.rs`, `reputation_repo.rs` (Diagnóstico 4D Anti-Goodhart e snapshots estocológicos `territory_stoch_snapshots`), `official_index.rs`, `comparison_repo.rs`, `algedonia_repo.rs`, `routing_repo.rs`, `territory_repo.rs`, `geo_repo.rs`, `capital_repo.rs`, `ledger_repo.rs`, `notifications_repo.rs` e `federation_sync_repo.rs`.
+- **Segurança & PQC (`pqc.rs`, `auth_repo.rs`, `vault_repo.rs`)**: senhas com **Argon2id**, CPF somente como `HMAC-SHA256`, 2FA OTP por e-mail, Gov.br OIDC PKCE, passes territoriais cegos, Cofre Temporal v2 (`temporal_vault_seals` com `protective_mode` assinado em `capiba:vault:v2` e `seal_salt` CSPRNG 32 B jamais persistido no `audit_ledger`) e assinatura híbrida `ed25519+ml-dsa-65` (`fips204`).
+- **Repositórios Modulares**: `db.rs`, `error.rs`, `reputation_repo.rs` (Diagnóstico 4D Anti-Goodhart, snapshots estocológicos `territory_stoch_snapshots` e `digital_coercion_shadow_flag` via `anatel_sombra_digital_flag` + `mte_lista_suja_empregadores_total`), `official_index.rs` (`capacity_constrained_gaps` desacoplado de `pending_connectors` + `capacity_support_needed`), `comparison_repo.rs`, `algedonia_repo.rs`, `routing_repo.rs`, `territory_repo.rs`, `geo_repo.rs`, `capital_repo.rs`, `ledger_repo.rs`, `notifications_repo.rs` e `federation_sync_repo.rs`.
 
 ### 2.4 `crates/capiba-lakehouse` e `crates/capiba-federation`
 
@@ -105,7 +106,7 @@ Organizado por responsabilidade técnica e por fonte oficial primária (`--brasi
 ### 2.6 `crates/capiba-api` — Servidor HTTP Axum 0.8 Modular
 
 - `lib.rs`, `main.rs`, `state.rs`, `error.rs`, `dto.rs`: composição do `Router`, execução assíncrona via `CivicOltpStore`, `IdentityVaultStore` e `CivicSqlDb` (zero `run_db` nas rotas), tradução de `ApiError` (`422` ECA/LGPD, `403` elegibilidade territorial, `429` rate-limit) e shutdown gracioso com `PRAGMA wal_checkpoint(TRUNCATE)` em modo SQLite.
-- `routes/` (14 módulos): `health.rs`, `search.rs`, `auth.rs`, `territories.rs`, `routes/city_wiki/` (Enciclopédia Viva nas 3 Superfícies), `hero_image.rs`, `routes/signals/`, `reputation.rs`, `capital.rs`, `ledger.rs`, `lakehouse.rs`, `routes/federation/`, `vault.rs` e `notifications.rs`.
+- `routes/` (16 grupos de rotas + helper `privacy.rs`): `health.rs`, `search.rs`, `auth.rs`, `territories.rs`, `routes/city_wiki/` (Enciclopédia Viva nas 3 Superfícies), `hero_image.rs`, `regions.rs` (leitura 100% *read-only* de rollups e drilldown multiescala), `safe_channel.rs` (Canal Seguro v2 com `Cache-Control: no-store`, *trial decryption*, `box_quota_hmac` e FIFO `<= 64`/bucket), `routes/signals/`, `reputation.rs`, `capital.rs`, `ledger.rs`, `lakehouse.rs`, `routes/federation/`, `vault.rs` (`capiba:vault:v2`) e `notifications.rs`; `privacy.rs` centraliza a supressão small-cell (`< 5 mil hab`, sub-municipal ou `pop == None`) em 6 endpoints públicos (`list_signals`, `similar_signals`, `get_signal_detail`, `signal_dispatch_pack`, `territory_dossier`, `get_region_drilldown_db`), imune a `?include_anomalies=true`.
 - `security.rs` & `mtls.rs`: CSP estrita com `'wasm-unsafe-eval'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, HSTS condicional, CORS explícito, rate-limiting por IP, guarda `read_replica` e validação mTLS por fingerprint SHA-256.
 - `llm.rs` & `harness/`: proxy multi-provedor (DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, Groq, Mistral, xAI, Ollama/LM Studio) acoplado ao Harness Estocológico `stochology-v1` com seleção estratificada, `falsifier` imutável, verificação de citações e `NoGroundedEvidence`.
 - `scheduler.rs`, `federation_client.rs` & `sync.rs`: jobs periódicos de QSA/Lakehouse, âncoras Merkle PQC em JSONL, polling solar/alostático, replicação S2 e cerimônias FROST distribuídas.
@@ -211,7 +212,8 @@ stateDiagram-v2
 
 ### 4.4 Cofre Temporal Anti-Retaliação & Passes Territoriais Cegos
 
-- **Cofre Temporal Pré-Retaliação (`/api/vault/seal`, `/api/vault/verify/{seal_id}`)**: permite selar a prova de anterioridade de qualquer arquivo (`SHA-256` calculado **100% no navegador**, zero upload, zero login e zero PII) assinada com chave efêmera do dispositivo, contrassinada em `ed25519+ml-dsa-65` e espelhada na fita bitemporal `CustodyLedger` (`redb`).
+- **Cofre Temporal v2 Anti-Retaliação (`/api/vault/seal`, `/api/vault/verify/{seal_id}`)**: sela a prova de anterioridade de qualquer arquivo (`SHA-256` calculado **100% no navegador**, zero upload, zero login e zero PII), assinada no protocolo `capiba:vault:v2` vinculando `protective_mode` à assinatura Ed25519 do dispositivo (blindagem automática em municípios `< 5 mil hab` e territórios sub-municipais), devolvendo `seal_salt_hex` (CSPRNG 32 B gerado no servidor) exclusivamente no recibo privado (nunca gravado no `audit_ledger`), contrassinada em `ed25519+ml-dsa-65` e espelhada na fita bitemporal `CustodyLedger` (`redb`).
+- **Canal Seguro v2 (`/api/safe-channel/feed`, `/api/safe-channel/messages`)**: canal dead-drop anônimo em 8 super-buckets (`super_bucket = digest[0] & 0x07`), envelope binário Base64url (`version=2 | epk:65B | iv:12B | ct+tag`), derivação `HKDF-SHA256` + AAD, padding discreto (`128/512/1024/2048/4096 B`), *trial decryption* no cliente sem expor `box_id`, cursor `bucket_seq` e granularidade exclusiva `day_epoch` (zero timestamp em segundos no feed), controle anti-flood `box_quota_hmac` + FIFO `<= 64` mensagens por bucket e `Cache-Control: no-store`.
 - **Passes Territoriais Cegos (`/api/auth/pass-broker/{info,issue}`)**: desacoplam o IdP soberano (`capiba_identity.db`) dos nós consumidores/réplicas, emitindo passes de elegibilidade territorial verificáveis contra `CAPIBA_TRUSTED_IDP_PUBKEYS` sem expor o CPF entre nós federados.
 
 ---

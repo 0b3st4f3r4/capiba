@@ -45,12 +45,12 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | `POST /api/municipalities/activate` | Ativa e enriquece sob demanda qualquer município do catálogo nacional via APIs oficiais. |
 | `GET /api/municipalities/compare` | Comparador lado a lado entre 2 e 4 municípios ativos (`?ids=...`). |
 | `GET /api/territories` | Lista territórios/subdivisões (municípios, RPAs, distritos, bairros, setores). |
-| `GET /api/regions` | Lista regiões analíticas/federativas multiescala (macrorregiões, RGIs, RGInts, RMs, regiões de saúde, bacias, biomas, consórcios) e contagem de municípios-folha. |
-| `GET /api/regions/{id}/rollup` | Consolida rollup zero-float direto das folhas municipais (`territory_closure`), com piso de Leontief, Gini intra-regional, Codd 4 estados e selo `is_provisional`. |
-| `GET /api/regions/{id}/drilldown` | Retorna os municípios-folha de uma região com sinalização automática `suppressed_small_cell` (`< 5 mil hab`). |
-| `GET /api/safe-channel/feed` | Lê mensagens cifradas do Canal Seguro nativo em `super_bucket=0..7` com cabeçalho obrigatório `Cache-Control: no-store`. |
-| `POST /api/safe-channel/messages` | Persiste envelope cifrado (`ECDH P-256 + AES-GCM`, padding `>= 128 B`) no dead-drop sem registrar IP ou identificadores do remetente. |
-| `GET /api/territories/{territory_id}/dossier` | Dossiê completo do território (indicadores IBGE/INEP/SIM, rede física, mandatos TSE e sinais). |
+| `GET /api/regions` | Lista regiões analíticas/federativas multiescala (macrorregiões, RGIs, RGInts, RMs, regiões de saúde, bacias, biomas, consórcios) e contagem de municípios-folha (**100% read-only**). |
+| `GET /api/regions/{id}/rollup` | Consulta rollup zero-float já materializado das folhas municipais (`territory_closure`) em modo **100% read-only** (sem `?recompute` nem gravações em *cache-miss*; métrica padrão `saneamento_adequado_pct` + `MAX(valid_year)` dinâmico), com piso de Leontief, Gini intra-regional, Codd 4 estados, `data_epoch_sha256` e selo `is_provisional`. |
+| `GET /api/regions/{id}/drilldown` | Retorna os municípios-folha de uma região com supressão unificada (`routes/privacy.rs`) para `< 5 mil hab`, territórios sub-municipais ou população ausente (`open_critical_signals: null` quando suprimido). |
+| `GET /api/safe-channel/feed` | **Canal Seguro v2**: lê envelopes cifrados em `super_bucket=0..7` com cursor `bucket_seq` (`after_seq` / `since_seq`), granularidade temporal restrita a `day_epoch` (zero `box_id` e zero timestamp em segundos), *trial decryption* no cliente e cabeçalho obrigatório `Cache-Control: no-store, no-cache, max-age=0`. |
+| `POST /api/safe-channel/messages` | Persiste envelope binário Base64url (`version=2 \| epk:65B \| iv:12B \| ct+tag`, `ECDH P-256 + HKDF-SHA256 + AES-GCM + AAD`, padding discreto `128/512/1024/2048/4096 B`) com cota anti-flood `box_quota_hmac` e retenção FIFO `<= 64` mensagens por super-bucket (zero log de IP/UA). |
+| `GET /api/territories/{territory_id}/dossier` | Dossiê completo do território (indicadores IBGE/INEP/SIM, rede física, mandatos TSE, `digital_coercion_shadow_flag` via `anatel_sombra_digital_flag` + `mte_lista_suja_empregadores_total`, e supressão unificada small-cell via `routes/privacy.rs`). |
 | `GET /api/territories/{territory_id}/provenance` | Proveniência oficial dos 6 Eixos (`ingested`, `entity_omission_verified`, `connector_pending`, `source_unavailable`) + `payload_sha256`. |
 | `GET /api/territories/{territory_id}/geojson` | Malha GeoJSON oficial do território (RPAs, bairros Censo 2022, distritos, setores urbano/rural). |
 | `GET /api/territories/{territory_id}/hero-image` · `/meta` | Imagem do panorama hero em 5 camadas soberanas (curadoria local WebP, cache em disco versionado, Wikidata `P18`/`P373`/`P625`, Wikipedia PT `pageimages`/`images`, Wikimedia Commons categoria e `geosearch`), sem reutilizar foto de outra cidade. |
@@ -66,14 +66,14 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | Método & Rota | Descrição |
 | :--- | :--- |
 | `POST /api/signals/preview-routing` | Simula o roteamento determinístico da Matriz 3D (4 estágios RACI + Top-3 parlamentares + foro judicial) antes de enviar. |
-| `GET /api/signals/similar` | Busca sinais coletivos similares no mesmo território para evitar duplicação e incentivar `me-too`. |
-| `GET /api/signals` · `POST /api/signals` | Listagem pública de sinais e criação de novo sinal (passa obrigatoriamente por `sanitize_signal_text` ECA/LGPD). |
-| `GET /api/signals/{signal_id}` | Detalhe completo do sinal, linha do tempo, alvos RACI e eventos oficiais. |
+| `GET /api/signals/similar` | Busca sinais coletivos similares no mesmo território para evitar duplicação e incentivar `me-too` (aplica supressão small-cell unificada `routes/privacy.rs` e preserva sigilo mesmo sob embargo). |
+| `GET /api/signals` · `POST /api/signals` | Listagem pública (com supressão unificada `< 5 mil hab` / `k < 5` / `embargo_status`, imune a `?include_anomalies=true`) e criação de novo sinal (passa por `sanitize_signal_text` ECA/LGPD; `protective_mode` ativa `embargoed_pending_guarantor` / janela `+168h` em `protective_embargo_until`). |
+| `GET /api/signals/{signal_id}` | Detalhe completo do sinal, linha do tempo, alvos RACI e eventos oficiais (com redação automática de campos sensíveis quando suprimido por small-cell ou embargo). |
 | `POST /api/signals/{signal_id}/corroborate` | Corroboração por organização comunitária verificada. |
 | `POST /api/signals/{signal_id}/me-too` | Adesão cidadã `"Eu também passo por isso!"` (soma corroboração sem expor CPF). |
 | `POST /api/signals/{signal_id}/authorities` | Inclusão auditada de co-responsável por OSC verificada (`community_org_addition`). |
 | `POST /api/signals/{signal_id}/dossier` | Emissão de dossiê verificável do sinal. |
-| `GET /api/signals/{signal_id}/dispatch-pack` | Gera pacote de ofício pronto para protocolo (Fala.BR/SEI/MP) assinado com `ed25519+ml-dsa-65` + canais oficiais. |
+| `GET /api/signals/{signal_id}/dispatch-pack` | Gera pacote de ofício pronto para protocolo (Fala.BR/SEI/MP) assinado com `ed25519+ml-dsa-65` + canais oficiais (com proteção de supressão small-cell / embargo protetivo). |
 | `POST /api/signals/{signal_id}/respond` | Registra resposta oficial (move para `response_under_review` — nunca encerra unilateralmente). |
 | `POST /api/signals/{signal_id}/contest` | Contestação comunitária com evidência (dispara escalonamento automático estágio +1). |
 | `POST /api/signals/{signal_id}/escalate` | Escalonamento explícito por SLA vencido. |
@@ -85,7 +85,7 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | Método & Rota | Descrição |
 | :--- | :--- |
 | `GET /api/reputation/rankings` | Diagnóstico 4D Anti-Goodhart (Piso de Leontief, Selo de Carga Estrutural, Codd, Decisão 2-A) filtrável por perfil e território. |
-| `GET /api/reputation/{entity_type}/{entity_id}` | Perfil completo dos 2 Índices Transparentes para `authority`, `facility`, `territory`, `mandate` ou `contractor`. |
+| `GET /api/reputation/{entity_type}/{entity_id}` | Perfil completo dos 2 Índices Transparentes para `authority`, `facility`, `territory`, `mandate` ou `contractor` (inclui `capacity_support_needed` desacoplado de conectores pendentes e flag `digital_coercion_shadow_flag`). |
 | `GET /api/capital/contracts` | Contratos públicos reais (PNCP) com alertas de divergência financeira × campo. |
 | `GET /api/capital/loa` | Execução orçamentária real (SICONFI DCA-Anexo I-E) em centavos inteiros (`i64`). |
 | `GET /api/capital/amendments` | Emendas parlamentares reais (TransfereGov/MGI) vinculadas ao território. |
@@ -113,7 +113,7 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | `POST /api/federation/fork-manifest` | Registro auditável de linhagem de *fork* pacífico (`ForkLocalLineage`). |
 | `POST /api/federation/emergency-lease` · `care-ledger` · `solar/reading` · `s3star/reconcile` · `GET /api/federation/reopen-log` | Contratos operacionais de emergência, cuidado alostático, telemetria solar, reconciliação CRDT `S3*` e log de reaberturas federadas. |
 | `GET /api/federation/events` · `POST /api/federation/events/push` | Replicação S2 (outbox/cursor) entre nós federados (protegido por mTLS quando habilitado). |
-| `POST /api/vault/seal` · `GET /api/vault/verify/{seal_id}` | **Cofre Temporal Anti-Retaliação**: selagem de hash SHA-256 sem login/PII e verificação PQC + `CustodyLedger`. |
+| `POST /api/vault/seal` · `GET /api/vault/verify/{seal_id}` | **Cofre Temporal v2 Anti-Retaliação**: selagem de hash SHA-256 sem login/PII assinada em `capiba:vault:v2` (vinculando `protective_mode` na assinatura Ed25519 para impedir downgrade MITM, blindagem automática para `< 5 mil hab` e territórios sub-municipais, e devolução de `seal_salt_hex` CSPRNG 32 B apenas no recibo privado — ausente no `audit_ledger` e no `verify`) + verificação PQC e `CustodyLedger`. |
 | `GET /api/notifications/algedonic` | Notificações algedônicas permanentes geradas automaticamente pelas atualizações reais dos dados. |
 
 ---

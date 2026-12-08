@@ -27,7 +27,7 @@
 
 ## 1. Auditoria Completa do Schema SQL (`sql/schema.sql` e `data/capiba_brasil.db`)
 
-O banco público cívico `data/capiba_brasil.db` implementa **45 tabelas** em `sql/schema.sql` (com paridade estrita em `sql/schema_postgres.sql`, incluindo os 37 núcleos originais + `territory_stoch_snapshots`, `schema_migrations`, `custody_ledger_kv`, `territory_meshes`, `territory_memberships`, `territory_closure`, `territory_rollup_snapshots` e `protected_signal_dead_drops` + `14` triggers), organizadas abaixo por domínio funcional, com contagem no baseline de referência, granularidade, chave primária e chaves de junção.
+O banco público cívico `data/capiba_brasil.db` implementa **45 tabelas** em `sql/schema.sql` (com paridade estrita em `sql/schema_postgres.sql`, incluindo os 37 núcleos originais + `territory_stoch_snapshots`, `schema_migrations`, `custody_ledger_kv`, `territory_meshes`, `territory_memberships`, `territory_closure`, `territory_rollup_snapshots` e `protected_signal_dead_drops`, além de **17 triggers** no SQLite e **15** no PostgreSQL com proteção append-only, RACI `BEFORE INSERT`/`BEFORE UPDATE OF territory_id` e anti-ciclo `depth >= 2`), organizadas abaixo por domínio funcional, com contagem no baseline de referência, granularidade, chave primária e chaves de junção.
 
 ### 1.1 Núcleo Territorial, Autoridades e Matriz 3D/RACI
 
@@ -70,7 +70,7 @@ O banco público cívico `data/capiba_brasil.db` implementa **45 tabelas** em `s
 | :-: | :--- | ---: | :--- | :--- | :--- |
 | 12 | `community_orgs` | **2.656** | Organizações populares / OSCs (`osc_mapa_ipea`, todas em `verification_status='pending'`) | `id` (`TEXT`) | `territory_id -> territories(id)` (`2.427` mun., `229` bairro) |
 | 13 | `community_org_rehab_states` | **0** | Estado CRDT `RehabLattice` de quarentena/reabilitação de OSC | `org_id` (`TEXT`) | `org_id -> community_orgs(id)` |
-| 14 | `algedonic_signals` | **0** | Sinais algedônicos coletivos (zero PII de menores — ECA/LGPD) | `id` (`TEXT`) | `territory_id -> territories(id)`, `facility_id -> public_facilities(id)`, `policy_domain_code -> policy_domains(code)`, `primary_authority_unit_id -> authority_units(id)` |
+| 14 | `algedonic_signals` | **0** | Sinais algedônicos coletivos (zero PII de menores — ECA/LGPD; inclui `embargo_status` e `protective_embargo_until` para embargo protetivo) | `id` (`TEXT`) | `territory_id -> territories(id)`, `facility_id -> public_facilities(id)`, `policy_domain_code -> policy_domains(code)`, `primary_authority_unit_id -> authority_units(id)` |
 | 15 | `signal_authority_targets` | **0** | Alvos RACI por sinal e estágio (com triggers anti-captura `trg_no_delete/update_legal_authority_target`) | `id` (`TEXT`) | `signal_id -> algedonic_signals(id)`, `authority_unit_id -> authority_units(id)`, `mandate_id -> mandates(id)`, `added_by_org_id -> community_orgs(id)` |
 | 16 | `signal_corroborations` | **0** | Corroborações cidadãs (`me-too`) e de OSCs | `id` (`INTEGER`) | `signal_id -> algedonic_signals(id)`, `community_org_id -> community_orgs(id)` |
 | 17 | `signal_community_attestations` | **0** | Atestações individuais Ed25519 para contestação ou confirmação | `id` (`TEXT`) | `signal_id -> algedonic_signals(id)` |
@@ -105,6 +105,19 @@ O banco público cívico `data/capiba_brasil.db` implementa **45 tabelas** em `s
 | 36 | `federation_peer_cursors` | **0** | Último `seq` aplicado por par | `peer_node_id` (`TEXT`) | — |
 | 37 | `federation_applied_events` | **0** | Log idempotente de eventos S2 já aplicados | `event_id` (`TEXT`) | — |
 
+### 1.6 Custódia, Migrações, Malhas Multiescala (Plano B) e Canal Seguro (`#38`–`#45`)
+
+| # | Tabela | Papel Funcional | Chave Primária | Detalhes & Chaves Principais |
+| :-: | :--- | :--- | :--- | :--- |
+| 38 | `osc_rehab_vote_nullifiers` | Nulificadores anti-replay de votação CRDT em reabilitação de OSC | `(org_id, nullifier_hash)` | `org_id -> community_orgs(id)` |
+| 39 | `custody_ledger_kv` | KV durável para trilha bitemporal espelhada em OLTP | `key` (`TEXT`) | — |
+| 40 | `schema_migrations` | Controle idempotente de migrações SQL aplicadas (`0003_patch_p0_hardening`, etc.) | `version` (`TEXT`) | — |
+| 41 | `territory_meshes` | Metadados das malhas DAG Plano B (`mesh_kind`, `vintage_year`, `is_exact_partition`) | `mesh_id` (`TEXT`) | Alimentada pelo snapshot oficial `data/static/ibge_regions_2017.json` (`5.571` municípios, `510` RGIs, `133` RGInts) |
+| 42 | `territory_memberships` | Arestas diretas pai→filho da malha analítica (`parent_id = NULL` em `territories` para nós Plano B) | `(mesh_id, parent_territory_id, child_territory_id, valid_from)` | `mesh_id -> territory_meshes(mesh_id)`, `parent/child -> territories(id)` |
+| 43 | `territory_closure` | Fecho transitivo do DAG limitado a `depth BETWEEN 0 AND 15` (guardado por trigger anti-ciclo) | `(mesh_id, ancestor_id, descendant_id)` | `mesh_id -> territory_meshes(mesh_id)`, `ancestor/descendant -> territories(id)` |
+| 44 | `territory_rollup_snapshots` | Rollups estocológicos folha-direta pré-computados (`P10/P50/P90`, Gini, Leontief, LPA2v, `data_epoch_sha256` anti-burn de histerese/FROST) | `(mesh_id, territory_id, valid_year, metric_code)` | `territory_id -> territories(id)` |
+| 45 | `protected_signal_dead_drops` | Dead-drop cifrado do Canal Seguro v2 (`super_bucket 0..7`, `bucket_seq`, `day_epoch`, `box_quota_hmac`, `payload_b64`, `padded_len`) | `seq` (`INTEGER`) | FIFO `<= 64` mensagens por super-bucket; feed jamais retorna `box_id` ou timestamp em segundos |
+
 > **Bancos Isolados Complementares (fora do Lakehouse e fora das 45 tabelas públicas):**
 > - **Cofre de Identidade LGPD (`data/capiba_identity.db`, `sql/identity_schema.sql`)**: **9 tabelas** (`citizen_accounts`, `citizen_sessions`, `citizen_temporary_stays`, `citizen_profile_updates`, `territorial_pass_daily_counters`, `citizen_email_challenges`, `govbr_oauth_states`, `govbr_pending_signups`, `schema_migrations`), todas com **0** registros no baseline.
 > - **Custódia Bitemporal (`data/capiba_custody.redb`)**: `33 KB` (banco key-value `redb` para FROST `t-of-n` e recibos bitemporais).
@@ -129,7 +142,7 @@ O diretório `crates/capiba-etl/src/connectors/` contém os conectores modulares
 | 8 | `sipia.rs` | **B** | `sipia_conselhos_tutelares` | `www.sipia.gov.br/` e API `dados.gov.br` (`SIPIA-CT`) | `authority_units`, `public_facilities`, `territory_data_provenance` | `www.sipia.gov.br` retorna `HTTP 502` e `dados.gov.br` exige `DADOS_GOV_API_KEY` (`HTTP 401`); `data/raw/sipia/` vazio. |
 | 9 | `oscs.rs` | **B** | `mapa_oscs_ipea` | `mapaosc.ipea.gov.br/download/20260806_MOSC_baseDivulgacao.csv` (local `data/raw/oscs/`) | `public_facilities`, `community_orgs`, `territory_data_provenance` | **CSV local de 329 MB já presente em `data/raw/oscs/`**; só aplicado a `178` municípios de PE, faltando `314` ativos e demais UFs. |
 | 10 | `cultural_maps.rs` | **B** | `mapas_culturais` | `mapas.cultura.gov.br/api/space/find` ou `--import-mapas-culturais <json>` | `public_facilities`, `territory_data_provenance` | **Zero registros em `territory_data_provenance`**; nunca foi executado no banco atual. |
-| 11 | `ibge.rs` | **C / E** | `ibge_censo2022_detalhado`, `ibge_malhas_bairros_setores` | IBGE Agregado `9514` (`0–17`/`0–3`), Localidades (`distritos`/`subdistritos`), `Agregados_por_bairros_basico_BR_20260520.zip` | `territory_indicators`, `territories`, `territory_data_provenance` | Agregado `9514` é consultado município a município em `city_detail.rs` (não em lote `N6[all]`), causando `275` `source_unavailable` no lote offline. |
+| 11 | `ibge.rs` | **C / E** | `ibge_censo2022_detalhado`, `ibge_malhas_bairros_setores`, `ibge_regions_2017` | IBGE Agregado `9514` (`0–17`/`0–3`), Localidades (`distritos`/`subdistritos`), `Agregados_por_bairros_basico_BR_20260520.zip` e snapshot estático offline `data/static/ibge_regions_2017.json` (`5.571` municípios, `510` RGIs, `133` RGInts) | `territory_indicators`, `territories`, `territory_meshes`, `territory_memberships`, `territory_closure`, `territory_data_provenance` | Agregado `9514` é consultado município a município em `city_detail.rs` no baseline; `ibge.rs` carrega o snapshot regional offline (`5.571`/`510`/`133`) para popular Plano B sem dependência de rede. |
 | 12 | `outcomes.rs` | **C** | `inep_ideb_snis_sim`, `ibge_censo2022_renda_setores`, `ibge_pib_municipal_5938` | IBGE Pesquisas `40` (IDEB), `39` (SIM), `38` (PIB pc) + Agregados `10295` (Renda) e `5938` (PIB) | `territory_indicators`, `territory_data_provenance` | Agregados `10295`/`5938` cobrem 5.570 municípios em lote, mas `sync_outcomes_batch` tem flag `active_only` e os 275 offline ficaram sem IDEB/SIM. |
 | 13 | `chamber_deputies.rs` | **D** | `camara_deputados_mandatos` | `dadosabertos.camara.leg.br/api/v2/deputados?idLegislatura=57` | `mandates`, `authority_units`, `territory_data_provenance` | `648` deputados ingeridos nas `27` UFs (`reference_year = 2022`). |
 | 14 | `federal_senate.rs` | **D** | `senado_federal_mandatos` | `legis.senado.leg.br/dadosabertos/senador/lista/atual.json` | `mandates`, `authority_units`, `territory_data_provenance` | `81` senadores ingeridos nas `27` UFs (`reference_year = 2026`). |

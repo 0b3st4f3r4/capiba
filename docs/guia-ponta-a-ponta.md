@@ -87,16 +87,16 @@ O Capiba recebe **exclusivamente sinais coletivos, estruturais e de ouvidoria de
 
 O fluxo protege tanto quem relata quanto a seriedade do sistema:
 
-1. **Barreira automática ECA & LGPD**: antes de aceitar qualquer texto, o núcleo puro (`capiba-core`) bloqueia números de CPF, telefone, e-mail e relatos de violência individual envolvendo crianças ou adolescentes, redirecionando imediatamente para o **Disque 100** e **190**.
+1. **Barreira automática ECA & LGPD e Acolhimento**: antes de aceitar qualquer texto, o núcleo puro (`capiba-core`) bloqueia números de CPF, telefone, e-mail e relatos de violência individual envolvendo crianças ou adolescentes, redirecionando imediatamente para o **Disque 100** e **190** contextualizado, além de preservar **Linguagem Simples** ativa por padrão (Lei nº 15.263/2025) com botão para alternar para o Modo Auditoria.
 2. **Conta cidadã soberana com inclusão habitacional**:
    - Ler é 100% aberto; criar um sinal ou clicar em **"Eu também passo por isso!"** exige conta cidadã com CPF único (armazenado apenas como `HMAC-SHA256` irreversível e máscara `***.***.***-XX`, com 2FA por e-mail e suporte opcional ao **Gov.br OIDC**).
-   - O cadastro trata com igual dignidade três realidades: **residência fixa**, **situação de rua / vulnerabilidade** (sem exigir CEP ou rua, com vínculo opcional a CRAS/Centro Pop) e **mobilidade / escolha nômade**, além de **estadias temporárias** (`1..=90` dias) para quem está viajando ou trabalhando em outra cidade.
+   - O cadastro trata com igual dignidade três realidades: **residência fixa**, **situação de rua / vulnerabilidade** (sem exigir CEP ou rua, com ancoragem pública opcional em `Centro POP / CRAS / Abrigo`) e **mobilidade / escolha nômade**, além de **estadias temporárias** (`1..=90` dias) para quem está viajando ou trabalhando em outra cidade.
 3. **Matriz 3D de Competências (RACI Determinístico)**: ao escolher o tema (um dos 10 macrocampos orçamentários da LOA) e a natureza do problema (déficit de serviço, omissão de direito, necessidade de lei/verba, má conduta interna, descumprimento judicial ou parceria), o sistema calcula automaticamente quem deve responder em **4 estágios de escalonamento**:
    - **Estágio 1 (Operacional)**: órgão executor + conselho local;
    - **Estágio 2 (Controle Político/Interno)**: chefia executiva + controladoria + comissão temática + **Top-3 parlamentares mais votados no território pelo TSE**;
    - **Estágio 3 (Garantia Jurídica & Contas)**: Ministério Público, Defensoria Pública, Tribunal de Contas (e referência informativa ao foro judicial);
    - **Estágio 4 (Federativo)**: secretarias estaduais, ministérios, Congresso, MPF e TCU.
-   - Os alvos derivados da matriz são protegidos por **trigger SQLite anti-remoção**: ninguém pode apagar uma autoridade responsável do registro.
+   - Os alvos derivados da matriz são protegidos por **triggers anti-remoção** (`17` triggers no SQLite / `15` no PostgreSQL): ninguém pode apagar uma autoridade responsável do registro. Em casos sensíveis ou municípios pequenos (`< 5 mil hab` / `k < 5`), o sinal pode receber **embargo protetivo** e supressão automática até haver mediação coletiva qualificada.
 4. **Ciclo de Vida Anti-Spam e Anti-Maquiagem**:
    - Todo relato nasce registrado no `audit_ledger` (`logged`), mas só ganha peso operacional após **corroboração** (1 organização popular verificada ou `>= 3` moradores distintos).
    - Quando atinge o limiar de urgência (`alert_ready`), gera um **Pacote de Despacho Pós-Quântico** (`dispatch-pack`) pronto para protocolo no **Fala.BR**, SEI ou Ministério Público.
@@ -122,8 +122,8 @@ Na aba **Diagnóstico → Dinheiro Público** (e **Sistema 3\***), você acompan
 
 A aba **Curadoria** reúne os mecanismos de auditoria independente, proteção de testemunhas e soberania dos dados:
 
-#### 1. Cofre Temporal Pré-Retaliação (`Zero Login · Zero Upload`)
-Servidores públicos, terceirizados ou cidadãos que temam retaliação podem registrar uma prova de anterioridade de um documento, áudio, foto ou planilha **sem criar conta e sem enviar o arquivo para o servidor**. O navegador calcula o hash `SHA-256` localmente, assina com chave efêmera do dispositivo e recebe um recibo contrassinado em criptografia pós-quântica (`ed25519+ml-dsa-65`) e espelhado na fita bitemporal `CustodyLedger`.
+#### 1. Cofre Temporal v2 & Canal Seguro v2 (`Zero Login · Zero Upload`)
+Servidores públicos, terceirizados ou cidadãos que temam retaliação podem registrar uma prova de anterioridade de um documento, áudio, foto ou planilha **sem criar conta e sem enviar o arquivo para o servidor**. O navegador calcula o hash `SHA-256` localmente, assina em `capiba:vault:v2` vinculando `protective_mode` (com blindagem automática em municípios `< 5 mil hab` e territórios sub-municipais) e recebe um recibo privado com `seal_salt_hex` CSPRNG (não gravado no ledger público), contrassinado em criptografia pós-quântica (`ed25519+ml-dsa-65`) e espelhado na fita bitemporal `CustodyLedger`. Para comunicações sigilosas de testemunhas e conselhos sem vazar remetente ou destinatário, o **Canal Seguro v2** usa dead-drop cifrado ponta a ponta (`HKDF-SHA256` + AAD, padding discreto e *trial decryption* no navegador).
 
 ![Cofre Temporal Pré-Retaliação com cálculo de hash SHA-256 local no navegador sem login e sem upload](assets/07-curadoria-cofre.png)
 
@@ -151,7 +151,7 @@ No celular (`<= 768px`), a navegação passa para a barra inferior fixa, e rascu
 ```mermaid
 flowchart LR
     A["1. Fontes Oficiais<br/>(IBGE, SICONFI, PNCP, TSE...)"] --> B["2. capiba-etl<br/>Valida, calcula SHA-256,<br/>grava proveniência"]
-    B --> C["3. capiba-store<br/>Banco Cívico (45 tabelas)<br/>!= Cofre LGPD (9 tabelas)"]
+    B --> C["3. capiba-store<br/>Banco Cívico (45 tabelas · 17 triggers)<br/>!= Cofre LGPD (9 tabelas)"]
     B --> D["4. capiba-lakehouse<br/>Parquet zero-float · PMTiles<br/>Grafo CSR · Vetorial"]
     C --> E["5. capiba-api (Axum)<br/>Hardening CSP/HSTS/mTLS<br/>+ Harness IA"]
     D --> E
