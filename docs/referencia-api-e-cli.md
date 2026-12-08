@@ -51,6 +51,9 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | `GET /api/safe-channel/feed` | **Canal Seguro v2**: lê envelopes cifrados em `super_bucket=0..7` com cursor `bucket_seq` (`after_seq` / `since_seq`), granularidade temporal restrita a `day_epoch` (zero `box_id` e zero timestamp em segundos), *trial decryption* no cliente e cabeçalho obrigatório `Cache-Control: no-store, no-cache, max-age=0`. |
 | `POST /api/safe-channel/messages` | Persiste envelope binário Base64url (`version=2 \| epk:65B \| iv:12B \| ct+tag`, `ECDH P-256 + HKDF-SHA256 + AES-GCM + AAD`, padding discreto `128/512/1024/2048/4096 B`) com cota anti-flood `box_quota_hmac` e retenção FIFO `<= 64` mensagens por super-bucket (zero log de IP/UA). |
 | `GET /api/territories/{territory_id}/dossier` | Dossiê completo do território (indicadores IBGE/INEP/SIM, rede física, mandatos TSE, `digital_coercion_shadow_flag` via `anatel_sombra_digital_flag` + `mte_lista_suja_empregadores_total`, e supressão unificada small-cell via `routes/privacy.rs`). |
+| `GET /api/territories/{territory_id}/contracted-subjects` | **Fase 2**: lista sujeitos contratados/delegados do município em 4 grupos (`Contratos Municipais`, `Estaduais Multi-Municipais & Consórcios`, `Federais Locais`, `Concessionárias`) com `policy_domain_code` e `federative_sphere` traváveis para o formulário de sinais. |
+| `GET /api/territories/{territory_id}/intersectional-equity` | **Fase 2**: retorna `IntersectionalEquitySummary` (`intersectional_floor_ppm`, `equity_gap_ppm`, `intra_mun_sanitation_gap_ppm`, `favela_sanitation_gap_ppm`, escalonando automaticamente para RGI/RGInt quando `< 5 mil hab` ou `< 5` eventos). |
+| `GET /api/territories/{territory_id}/did-3-level` | **Fase 2**: diferença-em-diferenças (`DiD`) em 3 níveis estratificada por `(population_size_tier, rcl_per_capita_tier)` em aritmética inteira `i128`. |
 | `GET /api/territories/{territory_id}/provenance` | Proveniência oficial dos 6 Eixos (`ingested`, `entity_omission_verified`, `connector_pending`, `source_unavailable`) + `payload_sha256`. |
 | `GET /api/territories/{territory_id}/geojson` | Malha GeoJSON oficial do território (RPAs, bairros Censo 2022, distritos, setores urbano/rural). |
 | `GET /api/territories/{territory_id}/hero-image` · `/meta` | Imagem do panorama hero em 5 camadas soberanas (curadoria local WebP, cache em disco versionado, Wikidata `P18`/`P373`/`P625`, Wikipedia PT `pageimages`/`images`, Wikimedia Commons categoria e `geosearch`), sem reutilizar foto de outra cidade. |
@@ -66,14 +69,14 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | Método & Rota | Descrição |
 | :--- | :--- |
 | `POST /api/signals/preview-routing` | Simula o roteamento determinístico da Matriz 3D (4 estágios RACI + Top-3 parlamentares + foro judicial) antes de enviar. |
-| `GET /api/signals/similar` | Busca sinais coletivos similares no mesmo território para evitar duplicação e incentivar `me-too` (aplica supressão small-cell unificada `routes/privacy.rs` e preserva sigilo mesmo sob embargo). |
-| `GET /api/signals` · `POST /api/signals` | Listagem pública (com supressão unificada `< 5 mil hab` / `k < 5` / `embargo_status`, imune a `?include_anomalies=true`) e criação de novo sinal (passa por `sanitize_signal_text` ECA/LGPD; `protective_mode` ativa `embargoed_pending_guarantor` / janela `+168h` em `protective_embargo_until`). |
-| `GET /api/signals/{signal_id}` | Detalhe completo do sinal, linha do tempo, alvos RACI e eventos oficiais (com redação automática de campos sensíveis quando suprimido por small-cell ou embargo). |
+| `GET /api/signals/similar` | Busca sinais coletivos similares no mesmo território para evitar duplicação e incentivar `me-too` (aplica supressão small-cell unificada `routes/privacy.rs`, proteção **Súmula 227 STJ** pré-quórum para contratadas/concessionárias e preserva sigilo mesmo sob embargo). |
+| `GET /api/signals` · `POST /api/signals` | Listagem pública (com supressão unificada `< 5 mil hab` / `k < 5` / `embargo_status`, imune a `?include_anomalies=true`, além de omissão HTTP de `logged`/`flagged_anomaly` contra `public_contract`/`concession_operator` até quórum dual) e criação de novo sinal (aceita `target_subject_kind`, `contract_id`, `contractor_id`, `contractor_cnpj`, `cnpj_root_8`, `concession_id` via `submit_signal_with_target`; passa por `sanitize_signal_text` ECA/LGPD; `protective_mode` ativa `+168h`). |
+| `GET /api/signals/{signal_id}` | Detalhe completo do sinal, linha do tempo, alvos RACI e eventos oficiais (com redação automática por small-cell/embargo e proteção **Súmula 227 STJ** via cabeçalho `x-capiba-sumula227-protected`). |
 | `POST /api/signals/{signal_id}/corroborate` | Corroboração por organização comunitária verificada. |
 | `POST /api/signals/{signal_id}/me-too` | Adesão cidadã `"Eu também passo por isso!"` (soma corroboração sem expor CPF). |
 | `POST /api/signals/{signal_id}/authorities` | Inclusão auditada de co-responsável por OSC verificada (`community_org_addition`). |
 | `POST /api/signals/{signal_id}/dossier` | Emissão de dossiê verificável do sinal. |
-| `GET /api/signals/{signal_id}/dispatch-pack` | Gera pacote de ofício pronto para protocolo (Fala.BR/SEI/MP) assinado com `ed25519+ml-dsa-65` + canais oficiais (com proteção de supressão small-cell / embargo protetivo). |
+| `GET /api/signals/{signal_id}/dispatch-pack` | Gera pacote de ofício pronto para protocolo (Fala.BR/SEI/MP) assinado com `ed25519+ml-dsa-65` + canais oficiais, anexando `contextual_evidence_pack` estritamente restrito a elos `DeterministicKey` e contexto não-causal (`S2iD`/diários/`territory_data_provenance`, nunca `OpaqueGap`/`FungiblePool`), protegido por small-cell, embargo e quórum Súmula 227 (`403` pré-quórum). |
 | `POST /api/signals/{signal_id}/respond` | Registra resposta oficial (move para `response_under_review` — nunca encerra unilateralmente). |
 | `POST /api/signals/{signal_id}/contest` | Contestação comunitária com evidência (dispara escalonamento automático estágio +1). |
 | `POST /api/signals/{signal_id}/escalate` | Escalonamento explícito por SLA vencido. |
@@ -86,11 +89,14 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | :--- | :--- |
 | `GET /api/reputation/rankings` | Diagnóstico 4D Anti-Goodhart (Piso de Leontief, Selo de Carga Estrutural, Codd, Decisão 2-A) filtrável por perfil e território. |
 | `GET /api/reputation/{entity_type}/{entity_id}` | Perfil completo dos 2 Índices Transparentes para `authority`, `facility`, `territory`, `mandate` ou `contractor` (inclui `capacity_support_needed` desacoplado de conectores pendentes e flag `digital_coercion_shadow_flag`). |
+| `GET /api/reputation/regulatory-inertia` | **Fase 2**: métricas de **Inércia Regulatória** (`protelatory_response_ppm`, `regulator_s3_divergence_ppm`, `tariff_hike_under_stress_flag`, `fine_collection_ppm`) e disparo do gate paralelo S1 → S2/S3. |
 | `GET /api/capital/contracts` | Contratos públicos reais (PNCP) com alertas de divergência financeira × campo. |
 | `GET /api/capital/loa` | Execução orçamentária real (SICONFI DCA-Anexo I-E) em centavos inteiros (`i64`). |
 | `GET /api/capital/amendments` | Emendas parlamentares reais (TransfereGov/MGI) vinculadas ao território. |
 | `GET /api/capital/qsa-alerts` | Alertas societários (sócios compartilhados e coincidência nominal com mandatos TSE marcada para checagem de homonímia). |
 | `GET /api/capital/equivocations` | Certificados de equivocação / contradição detectados em auditorias. |
+| `GET /api/capital/fiscal-flows` | **Fase 2**: lista e sumariza `fiscal_flow_edges` distinguindo causalidade estrita (`DeterministicKey`) de `StructuralAffiliation`, `FungiblePool` e `OpaqueGap`. |
+| `GET /api/capital/clientelism-risk` | **Fase 2**: avalia `clientelism_risk_alert` (HHI eleitoral + `(emendas_pix + individuais)/RCL` apenas em co-ocorrência com `OpaqueGap` ou divergência `S3*`). |
 | `GET /api/audit/silent-high-value` | Fila proativa **Sistema 3\*** de contratos `>= R$ 500.000,00` sem relatos nem vistorias em campo. |
 | `POST /api/audit/field-audits` | Registra vistoria comunitária `S3*` (`regular_verified`, `irregularity_found`, `access_denied`) no `audit_ledger`. |
 
@@ -105,11 +111,12 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | `GET /api/lakehouse/snapshots` | Consulta bitemporal (*time-travel*) dos snapshots Ouro Pure-TCB (`?as_of_snapshot_id=...&uf=...`). |
 | `GET /api/lakehouse/trajectories/{territory_id}` | Trajetória multi-ano das 3 Superfícies (`S_vital`, `S_epi`, `S_gov`) no Lakehouse (`?from_year=...&to_year=...`). |
 | `GET /api/lakehouse/diagnostics` | Relatório `GoldDiagnosticsReport`: spot-checks `S3*`, clusters de fracionamento, *threshold bunching* e Brier/Murphy. |
-| `GET /api/lakehouse/graph/{entity_kind}/{entity_id}` | Travessia determinística no grafo societário `CSR` (`QSA × PNCP × TSE × Emendas × Sanções CGU/TCU/PGFN`). |
+| `GET /api/lakehouse/graph/{entity_kind}/{entity_id}` | Travessia determinística no grafo societário `CSR` (`QSA × PNCP × TSE × Emendas × Sanções CGU/TCU/PGFN`) com tipagem epistêmica `FiscalEdgeKind`. |
+| `GET /api/lakehouse/graph/regional-overlap` | **Fase 2**: consulta sobreposição contratual/societária multientidade em uma malha/região (`?mesh_id=...&territory_ids=...`) via `analyze_regional_overlap` no `CsrCivicGraph`. |
 | `GET /api/tiles/br.pmtiles` | Arquivo vetorial `PMTiles v3` servido com suporte a `HTTP 206 Range Requests`. |
 | `GET /api/federation/status` · `metrics` · `cue` · `audit-drilldown` | Estado da federação (`HyParView`, `Level1Cue <= 10 bits/s`, métricas lock-free e drill-down Nível 2). |
 | `POST /api/federation/peers/announce` | Anúncio/ingresso de par na topologia `HyParView`. |
-| `POST /api/federation/frost/{ceremony,dkg/init,round1,round2,super-checkpoint}` | Orquestração local e distribuída de DKG e cerimônias de limiar `FROST t-of-n` + `ML-DSA-65`. |
+| `POST /api/federation/frost/{ceremony,dkg/init,round1,round2,super-checkpoint}` | Orquestração local e distribuída de DKG e cerimônias de limiar `FROST t-of-n` + `ML-DSA-65`, com validação completa das **cotas geopolíticas e anti-Sybil `12-de-20`** (`QuotaCommitteeRoster`, `dkg_committee_root_sha256`, `committee_quota_sha256`). |
 | `POST /api/federation/fork-manifest` | Registro auditável de linhagem de *fork* pacífico (`ForkLocalLineage`). |
 | `POST /api/federation/emergency-lease` · `care-ledger` · `solar/reading` · `s3star/reconcile` · `GET /api/federation/reopen-log` | Contratos operacionais de emergência, cuidado alostático, telemetria solar, reconciliação CRDT `S3*` e log de reaberturas federadas. |
 | `GET /api/federation/events` · `POST /api/federation/events/push` | Replicação S2 (outbox/cursor) entre nós federados (protegido por mTLS quando habilitado). |

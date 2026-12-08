@@ -91,12 +91,12 @@ O fluxo protege tanto quem relata quanto a seriedade do sistema:
 2. **Conta cidadã soberana com inclusão habitacional**:
    - Ler é 100% aberto; criar um sinal ou clicar em **"Eu também passo por isso!"** exige conta cidadã com CPF único (armazenado apenas como `HMAC-SHA256` irreversível e máscara `***.***.***-XX`, com 2FA por e-mail e suporte opcional ao **Gov.br OIDC**).
    - O cadastro trata com igual dignidade três realidades: **residência fixa**, **situação de rua / vulnerabilidade** (sem exigir CEP ou rua, com ancoragem pública opcional em `Centro POP / CRAS / Abrigo`) e **mobilidade / escolha nômade**, além de **estadias temporárias** (`1..=90` dias) para quem está viajando ou trabalhando em outra cidade.
-3. **Matriz 3D de Competências (RACI Determinístico)**: ao escolher o tema (um dos 10 macrocampos orçamentários da LOA) e a natureza do problema (déficit de serviço, omissão de direito, necessidade de lei/verba, má conduta interna, descumprimento judicial ou parceria), o sistema calcula automaticamente quem deve responder em **4 estágios de escalonamento**:
-   - **Estágio 1 (Operacional)**: órgão executor + conselho local;
-   - **Estágio 2 (Controle Político/Interno)**: chefia executiva + controladoria + comissão temática + **Top-3 parlamentares mais votados no território pelo TSE**;
-   - **Estágio 3 (Garantia Jurídica & Contas)**: Ministério Público, Defensoria Pública, Tribunal de Contas (e referência informativa ao foro judicial);
+3. **Matriz 3D de Competências (RACI Determinístico)**: ao escolher o tema (um dos 10 macrocampos orçamentários da LOA) e a natureza do problema (ou ao selecionar diretamente um contrato/concessionária no formulário), o sistema calcula automaticamente quem deve responder em **4 estágios de escalonamento**:
+   - **Estágio 1 (Operacional)**: órgão executor + conselho local (`CMS/CME/CMAS/CMDCA`); em serviços concedidos, aponta para **Agência Reguladora + Poder Concedente + PROCON**; e em territórios tradicionais/indígenas respeita a jurisdição específica (como `DSEI/SESAI + FUNAI`).
+   - **Estágio 2 (Controle Político/Interno)**: chefia executiva + controladoria + comissão temática pareada com **Top-3 parlamentares mais votados no território pelo TSE**.
+   - **Estágio 3 (Garantia Jurídica & Contas)**: Ministério Público, Defensoria Pública, Tribunal de Contas (com separação exata **`TCM` vs `TCE`** para `BA/GO/PA` e capitais `SP`/`RJ`) e referência informativa ao foro judicial.
    - **Estágio 4 (Federativo)**: secretarias estaduais, ministérios, Congresso, MPF e TCU.
-   - Os alvos derivados da matriz são protegidos por **triggers anti-remoção** (`17` triggers no SQLite / `15` no PostgreSQL): ninguém pode apagar uma autoridade responsável do registro. Em casos sensíveis ou municípios pequenos (`< 5 mil hab` / `k < 5`), o sinal pode receber **embargo protetivo** e supressão automática até haver mediação coletiva qualificada.
+   - Os alvos derivados da matriz são protegidos por **triggers anti-remoção** (`17` triggers no SQLite / `15` no PostgreSQL). Em casos sensíveis ou municípios pequenos (`< 5 mil hab` / `k < 5`), há embargo protetivo; já relatos contra contratadas/concessionárias passam por quórum protetivo dual (**Súmula 227 STJ**: `K >= 5` + `48h`) antes da vitrine pública.
 4. **Ciclo de Vida Anti-Spam e Anti-Maquiagem**:
    - Todo relato nasce registrado no `audit_ledger` (`logged`), mas só ganha peso operacional após **corroboração** (1 organização popular verificada ou `>= 3` moradores distintos).
    - Quando atinge o limiar de urgência (`alert_ready`), gera um **Pacote de Despacho Pós-Quântico** (`dispatch-pack`) pronto para protocolo no **Fala.BR**, SEI ou Ministério Público.
@@ -151,7 +151,7 @@ No celular (`<= 768px`), a navegação passa para a barra inferior fixa, e rascu
 ```mermaid
 flowchart LR
     A["1. Fontes Oficiais<br/>(IBGE, SICONFI, PNCP, TSE...)"] --> B["2. capiba-etl<br/>Valida, calcula SHA-256,<br/>grava proveniência"]
-    B --> C["3. capiba-store<br/>Banco Cívico (45 tabelas · 17 triggers)<br/>!= Cofre LGPD (9 tabelas)"]
+    B --> C["3. capiba-store<br/>Banco Cívico (51 tabelas · 17 triggers)<br/>!= Cofre LGPD (9 tabelas)"]
     B --> D["4. capiba-lakehouse<br/>Parquet zero-float · PMTiles<br/>Grafo CSR · Vetorial"]
     C --> E["5. capiba-api (Axum)<br/>Hardening CSP/HSTS/mTLS<br/>+ Harness IA"]
     D --> E

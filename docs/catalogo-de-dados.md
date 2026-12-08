@@ -27,7 +27,7 @@
 
 ## 1. Auditoria Completa do Schema SQL (`sql/schema.sql` e `data/capiba_brasil.db`)
 
-O banco público cívico `data/capiba_brasil.db` implementa **45 tabelas** em `sql/schema.sql` (com paridade estrita em `sql/schema_postgres.sql`, incluindo os 37 núcleos originais + `territory_stoch_snapshots`, `schema_migrations`, `custody_ledger_kv`, `territory_meshes`, `territory_memberships`, `territory_closure`, `territory_rollup_snapshots` e `protected_signal_dead_drops`, além de **17 triggers** no SQLite e **15** no PostgreSQL com proteção append-only, RACI `BEFORE INSERT`/`BEFORE UPDATE OF territory_id` e anti-ciclo `depth >= 2`), organizadas abaixo por domínio funcional, com contagem no baseline de referência, granularidade, chave primária e chaves de junção.
+O banco público cívico `data/capiba_brasil.db` implementa **51 tabelas** em `sql/schema.sql` (com paridade estrita em `sql/schema_postgres.sql`, incluindo os 37 núcleos originais + 8 tabelas P0 + **6 tabelas da Fase 2** via migração `0004`: `authority_jurisdiction_meshes`, `fiscal_flow_edges`, `regulated_concessions`, `municipality_concessions`, `contract_target_territories` e `territory_flows`, além de **17 triggers** no SQLite e **15** no PostgreSQL com proteção append-only, RACI `BEFORE INSERT`/`BEFORE UPDATE OF territory_id` e anti-ciclo `depth >= 2`), organizadas abaixo por domínio funcional, com contagem no baseline de referência, granularidade, chave primária e chaves de junção.
 
 ### 1.1 Núcleo Territorial, Autoridades e Matriz 3D/RACI
 
@@ -118,7 +118,20 @@ O banco público cívico `data/capiba_brasil.db` implementa **45 tabelas** em `s
 | 44 | `territory_rollup_snapshots` | Rollups estocológicos folha-direta pré-computados (`P10/P50/P90`, Gini, Leontief, LPA2v, `data_epoch_sha256` anti-burn de histerese/FROST) | `(mesh_id, territory_id, valid_year, metric_code)` | `territory_id -> territories(id)` |
 | 45 | `protected_signal_dead_drops` | Dead-drop cifrado do Canal Seguro v2 (`super_bucket 0..7`, `bucket_seq`, `day_epoch`, `box_quota_hmac`, `payload_b64`, `padded_len`) | `seq` (`INTEGER`) | FIFO `<= 64` mensagens por super-bucket; feed jamais retorna `box_id` ou timestamp em segundos |
 
-> **Bancos Isolados Complementares (fora do Lakehouse e fora das 45 tabelas públicas):**
+### 1.7 Extensões da Fase 2: Jurisdições Classe (ii), Fluxos Fiscais Epistêmicos, Concessões & Fluxos Intermunicipais (`#46`–`#51`)
+
+| # | Tabela | Papel Funcional | Chave Primária | Detalhes & Chaves Principais |
+| :-: | :--- | :--- | :--- | :--- |
+| 46 | `authority_jurisdiction_meshes` | Camadas Classe (ii) e jurisdições transversais (`dsei_sesai`, `terra_indigena`, `quilombo`, `resex`, `favela_comunidade_urbana`, `rm_ride`, `sus_cir`, `munic_consortia`, `watershed_basin`, `biome`, `custom_jurisdiction`) | `id` (`TEXT`) | `authority_unit_id -> authority_units(id)`, `territory_id -> territories(id)`, `excludes_municipal_prefecture` |
+| 47 | `fiscal_flow_edges` | Arestas de rastro fiscal com tipagem epistêmica estrita (`DeterministicKey`, `StructuralAffiliation`, `FungiblePool`, `OpaqueGap`) e `weight_cents` | `id` (`TEXT`) | `territory_id -> territories(id)`, `policy_domain_code -> policy_domains(code)`, `contract_id -> public_contracts(id)`, `cnpj_root_8` |
+| 48 | `regulated_concessions` | Concessões reguladas (saneamento, energia, transporte, resíduos) vinculando Poder Concedente, Agência Reguladora e PROCON | `id` (`TEXT`) | `granting_authority_id`, `regulator_authority_id`, `consumer_authority_id -> authority_units(id)`, `contractor_id -> contractors(id)`, `cnpj_root_8` |
+| 49 | `municipality_concessions` | Vínculo N:N município × concessão regulada por macrocampo e delegação (`concession`, `ppp`, `program_contract`, etc.) | `(concession_id, territory_id, policy_domain_code)` | `concession_id -> regulated_concessions(id)`, `territory_id -> territories(id)` |
+| 50 | `contract_target_territories` | Territórios-alvo de contratos estaduais multi-municipais, consórcios e federais locais sem duplicar contratos | `(contract_id, territory_id)` | `contract_id -> public_contracts(id)`, `territory_id -> territories(id)`, `allocation_share_ppm` |
+| 51 | `territory_flows` | Fluxos intermunicipais assimétricos `satélite -> polo` (`regic_2018`, `datasus_sih_od`, `commuting`, `consortium_hub`, `watershed_flow`) | `id` (`INTEGER`) | `origin/destination_territory_id -> territories(id)` |
+
+*(Além dessas 6 tabelas, a migração `0004_phase2_fiscal_regulators_concessions` adicionou `contractors.cnpj_root_8` indexado, ampliou `authority_units.{scope_level,unit_kind,institution_taxonomy_code}`, incluiu vínculo contratado/concessão `target_subject_kind`/CNPJ/contrato em `algedonic_signals` e adicionou `intra_mun_sanitation_gap_ppm` / `favela_sanitation_gap_ppm` em `territory_rollup_snapshots`.)*
+
+> **Bancos Isolados Complementares (fora do Lakehouse e fora das 51 tabelas públicas):**
 > - **Cofre de Identidade LGPD (`data/capiba_identity.db`, `sql/identity_schema.sql`)**: **9 tabelas** (`citizen_accounts`, `citizen_sessions`, `citizen_temporary_stays`, `citizen_profile_updates`, `territorial_pass_daily_counters`, `citizen_email_challenges`, `govbr_oauth_states`, `govbr_pending_signups`, `schema_migrations`), todas com **0** registros no baseline.
 > - **Custódia Bitemporal (`data/capiba_custody.redb`)**: `33 KB` (banco key-value `redb` para FROST `t-of-n` e recibos bitemporais).
 
@@ -313,7 +326,7 @@ Além das correções críticas nos conectores existentes (`ibge.rs` lote `N6[al
 | **ANATEL Conectividade (`anatel.rs`)** | **C** | `anatel_conectividade` | `anatel.gov.br/dadosabertos/paineis_de_dados/acessos/acessos_{banda_larga_fixa,telefonia_movel}.zip` | `territory_indicators` (banda larga fixa, móvel, 4G/5G e densidades `/100hab`, viés digital $\rho_{R,Y}$) | `--sync-anatel` | `5.571` municípios `ingested`, `27.851` indicadores (`ref 2026-10`, `is_provisional=1`). |
 | **Point-in-Polygon Equipamentos (`facility_geo.rs`)** | **E/B** | — | `data/static/municipalities/*.geojson` (`1.024`) + `data/raw/ibge/*.gpkg` (`44` GPKGs / `37.036` polígonos) | Reatribuição sub-municipal de `public_facilities.territory_id` via ray-casting puro-Rust | `--sync-facility-geo` | `366.761` equipamentos checados; `84.193` reatribuídos em `986` municípios (`52.239` bairros, `18.835` distritos/RPAs, `13.119` setores). |
 
-*(Schema estendido em `sql/schema.sql` e `sql/schema_postgres.sql` totalizando **45 tabelas** públicas: além das colunas estocológicas adicionadas em `contractors.metadata_json`, `public_contracts.metadata_json`, `contractor_partners_qsa.cpf_cnpj_socio`, `territory_indicators.{is_provisional,reference_period}`, `budget_execution_loa.{reference_period,is_provisional,budget_basis}` e `territory_data_provenance.{source_total_records,is_truncated,reference_period,is_provisional,budget_basis}`, inclui `territory_stoch_snapshots`, `schema_migrations`, `custody_ledger_kv`, `territory_meshes`, `territory_memberships`, `territory_closure`, `territory_rollup_snapshots` e `protected_signal_dead_drops`.)*
+*(Schema estendido em `sql/schema.sql` e `sql/schema_postgres.sql` totalizando **51 tabelas** públicas: além das colunas estocológicas adicionadas em `contractors.{metadata_json,cnpj_root_8}`, `public_contracts.metadata_json`, `contractor_partners_qsa.cpf_cnpj_socio`, `territory_indicators.{is_provisional,reference_period}`, `budget_execution_loa.{reference_period,is_provisional,budget_basis}` e `territory_data_provenance.{source_total_records,is_truncated,reference_period,is_provisional,budget_basis}`, inclui as 8 tabelas P0 e as 6 tabelas da Fase 2: `authority_jurisdiction_meshes`, `fiscal_flow_edges`, `regulated_concessions`, `municipality_concessions`, `contract_target_territories` e `territory_flows`.)*
 
 ---
 
