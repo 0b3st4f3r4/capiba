@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_core::geo::{
@@ -19,7 +19,7 @@ use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
 use crate::comparison_repo::{
-    MunicipalityComparisonItem, StateOverviewOut,
+    DidThreeLevelResult, MunicipalityComparisonItem, StateOverviewOut,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::geo_repo::{
@@ -47,9 +47,10 @@ use crate::reputation_repo::{
 };
 use crate::territory_repo::{
     AuthorityUnitOut, AxisProvenanceSummary, CatalogMunicipalityOut, CommunityOrgOut,
+    ContractedSubjectGroup, ContractedSubjectItemOut, ContractedSubjectsForTerritoryOut,
     DataProvenanceEntryOut, MunicipalitySummaryOut, PolicyDomainOut, PublicFacilityOut,
-    TerritoryDossierOut, TerritoryOut, TerritoryProvenanceReportOut,
-    TopMandateOut, is_synthetic_community_org,
+    TerritoryDossierOut, TerritoryOut, TerritoryProvenanceReportOut, TopMandateOut,
+    assemble_contracted_subjects_out, classify_contract_subject_group, is_synthetic_community_org,
 };
 
 use super::vault_notif_fed::pg_record_algedonic_notification;
@@ -2452,4 +2453,281 @@ impl TerritoryStorePort for PostgresCivicStore {
         })
     }
 
+    fn list_contracted_subjects_for_territory<'a>(
+        &'a self,
+        territory_id: &'a str,
+        policy_domain_code: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<ContractedSubjectsForTerritoryOut>> {
+        Box::pin(async move {
+            let client = self.client().await?;
+            pg_list_contracted_subjects_for_territory(&client, territory_id, policy_domain_code)
+                .await
+        })
+    }
+
+    fn evaluate_did_3_level_for_municipality<'a>(
+        &'a self,
+        territory_id: &'a str,
+        metric_key: &'a str,
+        pre_year: i64,
+        post_year: i64,
+        treated_territory_ids: &'a [String],
+    ) -> BoxFuture<'a, StoreResult<DidThreeLevelResult>> {
+        Box::pin(comparison::pg_evaluate_did_3_level_for_municipality_port(
+            self,
+            territory_id,
+            metric_key,
+            pre_year,
+            post_year,
+            treated_territory_ids,
+        ))
+    }
+}
+
+async fn pg_list_contracted_subjects_for_territory<C: GenericClient + Sync>(
+    client: &C,
+    territory_id: &str,
+    policy_domain_code: Option<&str>,
+) -> StoreResult<ContractedSubjectsForTerritoryOut> {
+    let ancestry_rows = client
+        .query(PG_TERRITORY_ANCESTRY_SQL, &[&territory_id])
+        .await
+        .map_err(|e| pg_err("contracted_subjects_ancestry", e))?;
+    let ancestry: Vec<String> = ancestry_rows.into_iter().map(|r| r.get(0)).collect();
+    let domain_filter = policy_domain_code.map(str::trim).filter(|s| !s.is_empty());
+    let mut items: Vec<ContractedSubjectItemOut> = Vec::new();
+
+    if !ancestry.is_empty() {
+        let rank_by_tid: HashMap<&str, usize> = ancestry
+            .iter()
+            .enumerate()
+            .map(|(idx, tid)| (tid.as_str(), idx))
+            .collect();
+
+        let contract_rows = if let Some(dom) = domain_filter {
+            client
+                .query(
+                    "SELECT pc.id, pc.contract_number, pc.contractor_id, c.legal_name, c.cnpj,
+                            c.cnpj_root_8, c.entity_kind, pc.authority_unit_id, au.name, au.unit_kind,
+                            au.scope_level, pc.policy_domain_code,
+                            (pc.initial_value_cents + pc.amendments_value_cents)::BIGINT AS total_value_cents,
+                            COALESCE(ctt.allocation_share_ppm, 1000000)::BIGINT AS share_ppm,
+                            pc.status, pc.source_name,
+                            COALESCE(ctt.territory_id, pc.territory_id) AS matched_tid
+                     FROM public_contracts pc
+                     JOIN contractors c ON c.id = pc.contractor_id
+                     JOIN authority_units au ON au.id = pc.authority_unit_id
+                     LEFT JOIN contract_target_territories ctt
+                       ON ctt.contract_id = pc.id
+                      AND ctt.territory_id = ANY($1)
+                     WHERE (pc.territory_id = ANY($1) OR ctt.territory_id IS NOT NULL)
+                       AND pc.policy_domain_code = $2
+                     ORDER BY CASE WHEN pc.status = 'active' THEN 0 ELSE 1 END,
+                              total_value_cents DESC, pc.id ASC",
+                    &[&ancestry, &dom],
+                )
+                .await
+                .map_err(|e| pg_err("contracted_subjects_contracts_dom", e))?
+        } else {
+            client
+                .query(
+                    "SELECT pc.id, pc.contract_number, pc.contractor_id, c.legal_name, c.cnpj,
+                            c.cnpj_root_8, c.entity_kind, pc.authority_unit_id, au.name, au.unit_kind,
+                            au.scope_level, pc.policy_domain_code,
+                            (pc.initial_value_cents + pc.amendments_value_cents)::BIGINT AS total_value_cents,
+                            COALESCE(ctt.allocation_share_ppm, 1000000)::BIGINT AS share_ppm,
+                            pc.status, pc.source_name,
+                            COALESCE(ctt.territory_id, pc.territory_id) AS matched_tid
+                     FROM public_contracts pc
+                     JOIN contractors c ON c.id = pc.contractor_id
+                     JOIN authority_units au ON au.id = pc.authority_unit_id
+                     LEFT JOIN contract_target_territories ctt
+                       ON ctt.contract_id = pc.id
+                      AND ctt.territory_id = ANY($1)
+                     WHERE (pc.territory_id = ANY($1) OR ctt.territory_id IS NOT NULL)
+                     ORDER BY CASE WHEN pc.status = 'active' THEN 0 ELSE 1 END,
+                              total_value_cents DESC, pc.id ASC",
+                    &[&ancestry],
+                )
+                .await
+                .map_err(|e| pg_err("contracted_subjects_contracts", e))?
+        };
+
+        let mut best_contracts: HashMap<String, (usize, ContractedSubjectItemOut)> = HashMap::new();
+        for r in contract_rows {
+            let cid: String = r.get(0);
+            let cnum: String = r.get(1);
+            let contractor_id: String = r.get(2);
+            let contractor_name: String = r.get(3);
+            let cnpj: Option<String> = r.get(4);
+            let root8: Option<String> = r.get(5);
+            let entity_kind: String = r.get(6);
+            let au_id: String = r.get(7);
+            let au_name: String = r.get(8);
+            let au_kind: String = r.get(9);
+            let scope_level: String = r.get(10);
+            let dom: String = r.get(11);
+            let total_value_cents: i64 = r.get(12);
+            let share_ppm: i64 = r.get(13);
+            let status: String = r.get(14);
+            let source_name: String = r.get(15);
+            let matched_tid: String = r.get(16);
+
+            let rank = *rank_by_tid.get(matched_tid.as_str()).unwrap_or(&usize::MAX);
+            let (group, sphere) = classify_contract_subject_group(&scope_level, &au_kind, &entity_kind);
+            let computed_root8 =
+                crate::algedonia_repo::extract_cnpj_root_8(cnpj.as_deref(), root8.as_deref());
+            let item = ContractedSubjectItemOut {
+                subject_kind: String::from("public_contract"),
+                group,
+                subject_id: cid.clone(),
+                label: format!("{contractor_name} ({cnum})"),
+                contract_id: Some(cid.clone()),
+                contract_number: Some(cnum),
+                concession_id: None,
+                concession_code: None,
+                contractor_id: Some(contractor_id),
+                contractor_name,
+                contractor_cnpj: cnpj,
+                cnpj_root_8: computed_root8,
+                authority_unit_id: au_id,
+                authority_unit_name: au_name,
+                authority_unit_kind: au_kind,
+                regulator_authority_id: None,
+                policy_domain_code: dom,
+                federative_sphere: String::from(sphere),
+                policy_domain_locked: true,
+                federative_sphere_locked: true,
+                total_value_cents,
+                allocation_share_ppm: share_ppm,
+                status,
+                source_name,
+            };
+            match best_contracts.get(&cid) {
+                Some((prev_rank, _)) if *prev_rank <= rank => {}
+                _ => {
+                    best_contracts.insert(cid, (rank, item));
+                }
+            }
+        }
+        let mut contract_list: Vec<(usize, ContractedSubjectItemOut)> =
+            best_contracts.into_values().collect();
+        contract_list.sort_by(|a, b| {
+            a.1.status
+                .cmp(&b.1.status)
+                .then_with(|| b.1.total_value_cents.cmp(&a.1.total_value_cents))
+                .then_with(|| a.1.subject_id.cmp(&b.1.subject_id))
+        });
+        items.extend(contract_list.into_iter().map(|(_, it)| it));
+
+        let conc_rows = if let Some(dom) = domain_filter {
+            client
+                .query(
+                    "SELECT rc.id, rc.concession_code, rc.concession_name, rc.contractor_id,
+                            rc.operator_cnpj, rc.cnpj_root_8, rc.operator_name,
+                            rc.granting_authority_id, ga.name, ga.unit_kind,
+                            rc.regulator_authority_id, rc.policy_domain_code, rc.federative_sphere,
+                            rc.status, rc.source_name, mc.territory_id
+                     FROM municipality_concessions mc
+                     JOIN regulated_concessions rc ON rc.id = mc.concession_id
+                     JOIN authority_units ga ON ga.id = rc.granting_authority_id
+                     WHERE mc.territory_id = ANY($1)
+                       AND mc.policy_domain_code = $2
+                     ORDER BY CASE WHEN rc.status = 'active' THEN 0 ELSE 1 END, rc.id ASC",
+                    &[&ancestry, &dom],
+                )
+                .await
+                .map_err(|e| pg_err("contracted_subjects_concs_dom", e))?
+        } else {
+            client
+                .query(
+                    "SELECT rc.id, rc.concession_code, rc.concession_name, rc.contractor_id,
+                            rc.operator_cnpj, rc.cnpj_root_8, rc.operator_name,
+                            rc.granting_authority_id, ga.name, ga.unit_kind,
+                            rc.regulator_authority_id, rc.policy_domain_code, rc.federative_sphere,
+                            rc.status, rc.source_name, mc.territory_id
+                     FROM municipality_concessions mc
+                     JOIN regulated_concessions rc ON rc.id = mc.concession_id
+                     JOIN authority_units ga ON ga.id = rc.granting_authority_id
+                     WHERE mc.territory_id = ANY($1)
+                     ORDER BY CASE WHEN rc.status = 'active' THEN 0 ELSE 1 END, rc.id ASC",
+                    &[&ancestry],
+                )
+                .await
+                .map_err(|e| pg_err("contracted_subjects_concs", e))?
+        };
+
+        let mut best_concs: HashMap<String, (usize, ContractedSubjectItemOut)> = HashMap::new();
+        for r in conc_rows {
+            let concession_id: String = r.get(0);
+            let concession_code: String = r.get(1);
+            let concession_name: String = r.get(2);
+            let contractor_id: Option<String> = r.get(3);
+            let operator_cnpj: Option<String> = r.get(4);
+            let root8: Option<String> = r.get(5);
+            let operator_name: String = r.get(6);
+            let granting_id: String = r.get(7);
+            let granting_name: String = r.get(8);
+            let granting_kind: String = r.get(9);
+            let regulator_id: String = r.get(10);
+            let dom: String = r.get(11);
+            let sphere: String = r.get(12);
+            let status: String = r.get(13);
+            let source_name: String = r.get(14);
+            let matched_tid: String = r.get(15);
+
+            let rank = *rank_by_tid.get(matched_tid.as_str()).unwrap_or(&usize::MAX);
+            let computed_root8 = crate::algedonia_repo::extract_cnpj_root_8(
+                operator_cnpj.as_deref(),
+                root8.as_deref(),
+            );
+            let label = if concession_code.trim().is_empty() {
+                format!("{operator_name} ({concession_name})")
+            } else {
+                format!("{operator_name} ({concession_code})")
+            };
+            let item = ContractedSubjectItemOut {
+                subject_kind: String::from("concession_operator"),
+                group: ContractedSubjectGroup::ConcessionOperators,
+                subject_id: concession_id.clone(),
+                label,
+                contract_id: None,
+                contract_number: None,
+                concession_id: Some(concession_id.clone()),
+                concession_code: if concession_code.trim().is_empty() {
+                    None
+                } else {
+                    Some(concession_code)
+                },
+                contractor_id,
+                contractor_name: operator_name,
+                contractor_cnpj: operator_cnpj,
+                cnpj_root_8: computed_root8,
+                authority_unit_id: granting_id,
+                authority_unit_name: granting_name,
+                authority_unit_kind: granting_kind,
+                regulator_authority_id: Some(regulator_id),
+                policy_domain_code: dom,
+                federative_sphere: sphere,
+                policy_domain_locked: true,
+                federative_sphere_locked: true,
+                total_value_cents: 0,
+                allocation_share_ppm: 1_000_000,
+                status,
+                source_name,
+            };
+            match best_concs.get(&concession_id) {
+                Some((prev_rank, _)) if *prev_rank <= rank => {}
+                _ => {
+                    best_concs.insert(concession_id, (rank, item));
+                }
+            }
+        }
+        let mut conc_list: Vec<(usize, ContractedSubjectItemOut)> =
+            best_concs.into_values().collect();
+        conc_list.sort_by(|a, b| a.1.subject_id.cmp(&b.1.subject_id));
+        items.extend(conc_list.into_iter().map(|(_, it)| it));
+    }
+
+    Ok(assemble_contracted_subjects_out(territory_id, domain_filter, items))
 }

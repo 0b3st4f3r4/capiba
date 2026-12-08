@@ -183,3 +183,207 @@
         );
         assert!(prot_detail.signal.protective_embargo_until.is_some());
     }
+
+    #[test]
+    fn phase2_contract_subject_dual_quorum_suppression_and_cooptation_bypass() {
+        use super::{
+            CommunityAttestationInput, ContractSubjectTargetInput, SubmitSignalInput,
+            SubmitSignalWithTargetInput, community_attestation_message, get_signal_detail,
+            is_contract_subject_suppressed_pre_quorum, list_signals, submit_community_attestation,
+            submit_signal_with_target,
+        };
+        use crate::db::{init_schema, open_connection};
+        use capiba_core::sha256::sha256_hex;
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_p2_alg_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let mut conn = open_connection(&tmp).expect("open");
+        init_schema(&conn).expect("schema");
+        let now = "2026-12-08T10:00:00Z";
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO policy_domains (code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description) VALUES
+                ('saneamento', 'Saneamento', '17', '512', 1, 'Saneamento');
+             INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                ('br-pe-rec', NULL, 'municipality', 'Recife', '2611606', '{\"uf\":\"PE\"}', '2026-12-08T10:00:00Z'),
+                ('br-pe-rec-b1', 'br-pe-rec', 'neighborhood', 'Boa Vista', NULL, '{}', '2026-12-08T10:00:00Z');
+             INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, official_channels_json, policy_domain_code, institution_taxonomy_code, active, created_at) VALUES
+                ('sec-san-rec', 'Secretaria Saneamento', 'executive', 'secretariat_or_ministry', 'municipal', 1, 15, '{}', 'saneamento', NULL, 1, '2026-12-08T10:00:00Z'),
+                ('cms-rec', 'CMS Recife', 'participatory_council', 'rights_or_policy_council', 'municipal', 1, 15, '{}', 'saude', 'CMS', 1, '2026-12-08T10:00:00Z'),
+                ('tce-pe', 'TCE-PE', 'audit_and_control', 'audit_court', 'state', 1, 30, '{}', NULL, NULL, 1, '2026-12-08T10:00:00Z');
+             INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role) VALUES
+                ('sec-san-rec', 'br-pe-rec', 'primary'),
+                ('cms-rec', 'br-pe-rec', 'primary'),
+                ('tce-pe', 'br-pe-rec', 'primary');
+             INSERT INTO contractors (id, cnpj, legal_name, entity_kind, source_name, cnpj_root_8, created_at) VALUES
+                ('ctr-1', '12345678000199', 'Empresa Água Limpa LTDA', 'empresa_privada', 'PNCP', '12345678', '2026-12-08T10:00:00Z');
+             INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, start_date, status, source_name, updated_at) VALUES
+                ('ct-1', 'CT-2026-01', 'ctr-1', 'sec-san-rec', 'br-pe-rec', 'saneamento', 'Manutenção de rede', 50000000, '2026-01-01', 'active', 'PNCP', '2026-12-08T10:00:00Z');
+             INSERT OR IGNORE INTO competence_routing_rules (id, policy_domain_code, demand_nature, federative_sphere, target_unit_kind, target_scope_level, raci_role, activation_stage, include_top_k_legislators, notes) VALUES
+                ('p2-alg-san', 'saneamento', 'service_or_infrastructure_gap', 'municipal', 'secretariat_or_ministry', 'municipal', 'primary_executor', 1, 0, 'Executivo saneamento');",
+        )
+        .expect("seed");
+        let _ = now;
+
+        // 1. Submit signal against public_contract -> enriched fields persisted, suppressed from public listing pre-quorum!
+        let rec = submit_signal_with_target(
+            &mut conn,
+            &SubmitSignalWithTargetInput {
+                base: SubmitSignalInput {
+                    territory_id: String::from("br-pe-rec"),
+                    summary: String::from("Obra contratada paralisada sem justificativa"),
+                    severity: 4,
+                    reporter_pseudonym_hash: String::from("rep-ct-1"),
+                    policy_domain_code: Some(String::from("saneamento")),
+                    demand_nature: String::from("service_or_infrastructure_gap"),
+                    location_verification_status: String::from("not_provided"),
+                    ..Default::default()
+                },
+                subject: ContractSubjectTargetInput {
+                    target_subject_kind: Some(String::from("public_contract")),
+                    contract_id: Some(String::from("ct-1")),
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .expect("submit contract signal");
+
+        let detail = get_signal_detail(&conn, &rec.signal_id).expect("detail");
+        assert_eq!(detail.signal.target_subject_kind, "public_contract");
+        assert_eq!(detail.signal.contract_id.as_deref(), Some("ct-1"));
+        assert_eq!(detail.signal.contractor_id.as_deref(), Some("ctr-1"));
+        assert_eq!(detail.signal.cnpj_root_8.as_deref(), Some("12345678"));
+
+        let public_pre = list_signals(&conn, Some("br-pe-rec"), None, None, None, 50)
+            .expect("list pre-quorum");
+        assert!(
+            public_pre.iter().all(|s| s.id != rec.signal_id),
+            "Sinal contra contrato em logged deve ficar suprimido da listagem pública antes do quórum dual"
+        );
+
+        // Dual quorum helper checks K>=5, >=48h, and >=2 locations for continuous/concession
+        assert!(is_contract_subject_suppressed_pre_quorum(
+            "public_contract",
+            "logged",
+            4,
+            72,
+            1,
+            false,
+            false
+        ));
+        assert!(!is_contract_subject_suppressed_pre_quorum(
+            "public_contract",
+            "logged",
+            5,
+            48,
+            1,
+            false,
+            false
+        ));
+        assert!(is_contract_subject_suppressed_pre_quorum(
+            "concession_operator",
+            "logged",
+            5,
+            48,
+            1,
+            true,
+            false
+        ));
+        assert!(!is_contract_subject_suppressed_pre_quorum(
+            "concession_operator",
+            "logged",
+            5,
+            48,
+            2,
+            true,
+            false
+        ));
+        assert!(!is_contract_subject_suppressed_pre_quorum(
+            "public_contract",
+            "logged",
+            1,
+            0,
+            1,
+            false,
+            true
+        ));
+
+        // 2. Cooptation bypass rule on 1st citizen contestation when sector council + S3* irregularity co-exist
+        let sig_coop = submit_signal_with_target(
+            &mut conn,
+            &SubmitSignalWithTargetInput {
+                base: SubmitSignalInput {
+                    territory_id: String::from("br-pe-rec"),
+                    summary: String::from("Falta de medicamento na UBS"),
+                    severity: 4,
+                    reporter_pseudonym_hash: String::from("rep-coop-1"),
+                    policy_domain_code: Some(String::from("saude")),
+                    demand_nature: String::from("rights_omission_or_denial"),
+                    location_verification_status: String::from("not_provided"),
+                    ..Default::default()
+                },
+                subject: ContractSubjectTargetInput {
+                    target_subject_kind: Some(String::from("public_contract")),
+                    contract_id: Some(String::from("ct-1")),
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .expect("submit sig_coop");
+        conn.execute_batch(&format!(
+            "UPDATE algedonic_signals
+             SET trust_tier = 'response_under_review',
+                 current_escalation_stage = 1
+             WHERE id = '{}';
+             INSERT OR IGNORE INTO signal_authority_targets (
+                signal_id, authority_unit_id, raci_role, activation_stage,
+                assignment_origin, status, justification, updated_at
+             ) VALUES (
+                '{}', 'cms-rec', 'articulator_requester', 1, 'matrix_rule', 'active', 'Conselho local', '2026-12-08T10:00:00Z'
+             );
+             INSERT INTO field_audits_s3star (id, territory_id, contract_id, finding_status, summary, created_at)
+             VALUES ('fa-coop-1', 'br-pe-rec', 'ct-1', 'irregularity_found', 'Desabastecimento constatado em S3*', '2026-12-08T09:00:00Z');",
+            sig_coop.signal_id, sig_coop.signal_id
+        ))
+        .expect("mark dispatched with cms + s3* irregularity");
+
+        let sk = SigningKey::from_bytes(&[42u8; 32]);
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let contest_summary = "Conselho local endossou prefeitura sem resolver.";
+        let msg = community_attestation_message(
+            &sig_coop.signal_id,
+            "contest",
+            Some("sec-san-rec"),
+            &sha256_hex(contest_summary.as_bytes()),
+            None,
+        );
+        let sig_hex = hex::encode(sk.sign(msg.as_bytes()).to_bytes());
+
+        let att_res = submit_community_attestation(
+            &mut conn,
+            &CommunityAttestationInput {
+                signal_id: sig_coop.signal_id.clone(),
+                action_kind: String::from("contest"),
+                contested_authority_id: Some(String::from("sec-san-rec")),
+                actor_pubkey_hex: pk_hex,
+                actor_signature_hex: sig_hex,
+                summary: String::from(contest_summary),
+                evidence_hash: None,
+                action_nullifier: Some(String::from("nullif-bypass-1")),
+                actor_pep_declared: false,
+            },
+        )
+        .expect("contest cooptation");
+        assert!(att_res.transitioned, "1st contestation must escalate under cooptation bypass");
+        assert_eq!(att_res.quorum_required, 1);
+        assert_eq!(att_res.new_trust_tier, "escalated");
+    }

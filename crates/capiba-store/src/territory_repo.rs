@@ -2253,6 +2253,399 @@ fn append_aggregated_descendant_indicators(
     Ok(())
 }
 
+/// Four contracted-subject categories exposed per territory for citizen inspection and signal targeting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractedSubjectGroup {
+    MunicipalContracts,
+    StateOrConsortiumContracts,
+    FederalLocalContracts,
+    ConcessionOperators,
+}
+
+/// Contracted supplier or regulated concessionaire eligible to be selected as a target subject.
+/// `policy_domain_locked` and `federative_sphere_locked` are `true` so downstream UIs/APIs keep
+/// the domain and sphere locked to the authoritative contract or concession record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContractedSubjectItemOut {
+    pub subject_kind: String,
+    pub group: ContractedSubjectGroup,
+    pub subject_id: String,
+    pub label: String,
+    pub contract_id: Option<String>,
+    pub contract_number: Option<String>,
+    pub concession_id: Option<String>,
+    pub concession_code: Option<String>,
+    pub contractor_id: Option<String>,
+    pub contractor_name: String,
+    pub contractor_cnpj: Option<String>,
+    pub cnpj_root_8: Option<String>,
+    pub authority_unit_id: String,
+    pub authority_unit_name: String,
+    pub authority_unit_kind: String,
+    pub regulator_authority_id: Option<String>,
+    pub policy_domain_code: String,
+    pub federative_sphere: String,
+    pub policy_domain_locked: bool,
+    pub federative_sphere_locked: bool,
+    pub total_value_cents: i64,
+    pub allocation_share_ppm: i64,
+    pub status: String,
+    pub source_name: String,
+}
+
+/// Grouped contracted subjects serving a territory, split into 4 accountability buckets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContractedSubjectsForTerritoryOut {
+    pub territory_id: String,
+    pub policy_domain_filter: Option<String>,
+    pub municipal_contracts: Vec<ContractedSubjectItemOut>,
+    pub state_or_consortium_contracts: Vec<ContractedSubjectItemOut>,
+    pub federal_local_contracts: Vec<ContractedSubjectItemOut>,
+    pub concession_operators: Vec<ContractedSubjectItemOut>,
+    pub total_count: usize,
+}
+
+pub(crate) fn classify_contract_subject_group(
+    scope_level: &str,
+    unit_kind: &str,
+    entity_kind: &str,
+) -> (ContractedSubjectGroup, &'static str) {
+    if scope_level == "federal" {
+        return (ContractedSubjectGroup::FederalLocalContracts, "federal");
+    }
+    if unit_kind == "public_consortium"
+        || entity_kind == "consorcio"
+        || matches!(
+            scope_level,
+            "state" | "regional_sectoral" | "intermunicipal" | "metropolitan_ride" | "macro_regional"
+        )
+    {
+        let sphere = match scope_level {
+            "sub_municipal" => "sub_municipal",
+            "municipal" | "intermunicipal" => "municipal",
+            _ => "state",
+        };
+        return (ContractedSubjectGroup::StateOrConsortiumContracts, sphere);
+    }
+    let sphere = if scope_level == "sub_municipal" {
+        "sub_municipal"
+    } else {
+        "municipal"
+    };
+    (ContractedSubjectGroup::MunicipalContracts, sphere)
+}
+
+pub(crate) fn assemble_contracted_subjects_out(
+    territory_id: &str,
+    policy_domain_filter: Option<&str>,
+    items: Vec<ContractedSubjectItemOut>,
+) -> ContractedSubjectsForTerritoryOut {
+    let mut municipal_contracts = Vec::new();
+    let mut state_or_consortium_contracts = Vec::new();
+    let mut federal_local_contracts = Vec::new();
+    let mut concession_operators = Vec::new();
+    for item in items {
+        match item.group {
+            ContractedSubjectGroup::MunicipalContracts => municipal_contracts.push(item),
+            ContractedSubjectGroup::StateOrConsortiumContracts => {
+                state_or_consortium_contracts.push(item);
+            }
+            ContractedSubjectGroup::FederalLocalContracts => federal_local_contracts.push(item),
+            ContractedSubjectGroup::ConcessionOperators => concession_operators.push(item),
+        }
+    }
+    let total_count = municipal_contracts.len()
+        + state_or_consortium_contracts.len()
+        + federal_local_contracts.len()
+        + concession_operators.len();
+    ContractedSubjectsForTerritoryOut {
+        territory_id: String::from(territory_id),
+        policy_domain_filter: policy_domain_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        municipal_contracts,
+        state_or_consortium_contracts,
+        federal_local_contracts,
+        concession_operators,
+        total_count,
+    }
+}
+
+/// Lists all public contracts (via `public_contracts.territory_id` or `contract_target_territories`)
+/// and regulated concessions (`municipality_concessions`) covering `territory_id` or its ancestry,
+/// organized into the 4 Phase 2 accountability buckets with locked domain & sphere metadata.
+pub fn list_contracted_subjects_for_territory(
+    conn: &Connection,
+    territory_id: &str,
+    policy_domain_code: Option<&str>,
+) -> StoreResult<ContractedSubjectsForTerritoryOut> {
+    let ancestry = get_territory_ancestry(conn, territory_id)?;
+    let domain_filter = policy_domain_code.map(str::trim).filter(|s| !s.is_empty());
+    let mut items: Vec<ContractedSubjectItemOut> = Vec::new();
+
+    if !ancestry.is_empty() {
+        let rank_by_tid: HashMap<&str, usize> = ancestry
+            .iter()
+            .enumerate()
+            .map(|(idx, tid)| (tid.as_str(), idx))
+            .collect();
+        let placeholders = std::iter::repeat_n("?", ancestry.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let contract_sql = format!(
+            "SELECT pc.id, pc.contract_number, pc.contractor_id, c.legal_name, c.cnpj, c.cnpj_root_8,
+                    c.entity_kind, pc.authority_unit_id, au.name, au.unit_kind, au.scope_level,
+                    pc.policy_domain_code,
+                    (pc.initial_value_cents + pc.amendments_value_cents) AS total_value_cents,
+                    COALESCE(ctt.allocation_share_ppm, 1000000) AS share_ppm,
+                    pc.status, pc.source_name,
+                    COALESCE(ctt.territory_id, pc.territory_id) AS matched_tid
+             FROM public_contracts pc
+             JOIN contractors c ON c.id = pc.contractor_id
+             JOIN authority_units au ON au.id = pc.authority_unit_id
+             LEFT JOIN contract_target_territories ctt
+               ON ctt.contract_id = pc.id
+              AND ctt.territory_id IN ({placeholders})
+             WHERE (pc.territory_id IN ({placeholders}) OR ctt.territory_id IS NOT NULL)
+               {}
+             ORDER BY CASE WHEN pc.status = 'active' THEN 0 ELSE 1 END,
+                      total_value_cents DESC, pc.id ASC",
+            if domain_filter.is_some() {
+                "AND pc.policy_domain_code = ?"
+            } else {
+                ""
+            }
+        );
+
+        let mut bind: Vec<rusqlite::types::Value> =
+            Vec::with_capacity(ancestry.len() * 2 + usize::from(domain_filter.is_some()));
+        for tid in &ancestry {
+            bind.push(rusqlite::types::Value::Text(tid.clone()));
+        }
+        for tid in &ancestry {
+            bind.push(rusqlite::types::Value::Text(tid.clone()));
+        }
+        if let Some(dom) = domain_filter {
+            bind.push(rusqlite::types::Value::Text(String::from(dom)));
+        }
+
+        let mut best_contracts: HashMap<String, (usize, ContractedSubjectItemOut)> = HashMap::new();
+        let mut stmt = conn.prepare(&contract_sql)?;
+        let rows = stmt.query_map(params_from_iter(bind.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, i64>(12)?,
+                r.get::<_, i64>(13)?,
+                r.get::<_, String>(14)?,
+                r.get::<_, String>(15)?,
+                r.get::<_, String>(16)?,
+            ))
+        })?;
+
+        for row_res in rows {
+            let (
+                cid,
+                cnum,
+                contractor_id,
+                contractor_name,
+                cnpj,
+                root8,
+                entity_kind,
+                au_id,
+                au_name,
+                au_kind,
+                scope_level,
+                dom,
+                total_value_cents,
+                share_ppm,
+                status,
+                source_name,
+                matched_tid,
+            ) = row_res?;
+            let rank = *rank_by_tid.get(matched_tid.as_str()).unwrap_or(&usize::MAX);
+            let (group, sphere) = classify_contract_subject_group(&scope_level, &au_kind, &entity_kind);
+            let computed_root8 =
+                crate::algedonia_repo::extract_cnpj_root_8(cnpj.as_deref(), root8.as_deref());
+            let item = ContractedSubjectItemOut {
+                subject_kind: String::from("public_contract"),
+                group,
+                subject_id: cid.clone(),
+                label: format!("{contractor_name} ({cnum})"),
+                contract_id: Some(cid.clone()),
+                contract_number: Some(cnum),
+                concession_id: None,
+                concession_code: None,
+                contractor_id: Some(contractor_id),
+                contractor_name,
+                contractor_cnpj: cnpj,
+                cnpj_root_8: computed_root8,
+                authority_unit_id: au_id,
+                authority_unit_name: au_name,
+                authority_unit_kind: au_kind,
+                regulator_authority_id: None,
+                policy_domain_code: dom,
+                federative_sphere: String::from(sphere),
+                policy_domain_locked: true,
+                federative_sphere_locked: true,
+                total_value_cents,
+                allocation_share_ppm: share_ppm,
+                status,
+                source_name,
+            };
+            match best_contracts.get(&cid) {
+                Some((prev_rank, _)) if *prev_rank <= rank => {}
+                _ => {
+                    best_contracts.insert(cid, (rank, item));
+                }
+            }
+        }
+        let mut contract_list: Vec<(usize, ContractedSubjectItemOut)> =
+            best_contracts.into_values().collect();
+        contract_list.sort_by(|a, b| {
+            a.1.status
+                .cmp(&b.1.status)
+                .then_with(|| b.1.total_value_cents.cmp(&a.1.total_value_cents))
+                .then_with(|| a.1.subject_id.cmp(&b.1.subject_id))
+        });
+        items.extend(contract_list.into_iter().map(|(_, it)| it));
+
+        let conc_sql = format!(
+            "SELECT rc.id, rc.concession_code, rc.concession_name, rc.contractor_id,
+                    rc.operator_cnpj, rc.cnpj_root_8, rc.operator_name,
+                    rc.granting_authority_id, ga.name, ga.unit_kind,
+                    rc.regulator_authority_id, rc.policy_domain_code, rc.federative_sphere,
+                    rc.status, rc.source_name, mc.territory_id
+             FROM municipality_concessions mc
+             JOIN regulated_concessions rc ON rc.id = mc.concession_id
+             JOIN authority_units ga ON ga.id = rc.granting_authority_id
+             WHERE mc.territory_id IN ({placeholders})
+               {}
+             ORDER BY CASE WHEN rc.status = 'active' THEN 0 ELSE 1 END, rc.id ASC",
+            if domain_filter.is_some() {
+                "AND mc.policy_domain_code = ?"
+            } else {
+                ""
+            }
+        );
+        let mut cbind: Vec<rusqlite::types::Value> =
+            Vec::with_capacity(ancestry.len() + usize::from(domain_filter.is_some()));
+        for tid in &ancestry {
+            cbind.push(rusqlite::types::Value::Text(tid.clone()));
+        }
+        if let Some(dom) = domain_filter {
+            cbind.push(rusqlite::types::Value::Text(String::from(dom)));
+        }
+        let mut best_concs: HashMap<String, (usize, ContractedSubjectItemOut)> = HashMap::new();
+        let mut cstmt = conn.prepare(&conc_sql)?;
+        let crows = cstmt.query_map(params_from_iter(cbind.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, String>(13)?,
+                r.get::<_, String>(14)?,
+                r.get::<_, String>(15)?,
+            ))
+        })?;
+        for row_res in crows {
+            let (
+                concession_id,
+                concession_code,
+                concession_name,
+                contractor_id,
+                operator_cnpj,
+                root8,
+                operator_name,
+                granting_id,
+                granting_name,
+                granting_kind,
+                regulator_id,
+                dom,
+                sphere,
+                status,
+                source_name,
+                matched_tid,
+            ) = row_res?;
+            let rank = *rank_by_tid.get(matched_tid.as_str()).unwrap_or(&usize::MAX);
+            let computed_root8 = crate::algedonia_repo::extract_cnpj_root_8(
+                operator_cnpj.as_deref(),
+                root8.as_deref(),
+            );
+            let label = if concession_code.trim().is_empty() {
+                format!("{operator_name} ({concession_name})")
+            } else {
+                format!("{operator_name} ({concession_code})")
+            };
+            let item = ContractedSubjectItemOut {
+                subject_kind: String::from("concession_operator"),
+                group: ContractedSubjectGroup::ConcessionOperators,
+                subject_id: concession_id.clone(),
+                label,
+                contract_id: None,
+                contract_number: None,
+                concession_id: Some(concession_id.clone()),
+                concession_code: if concession_code.trim().is_empty() {
+                    None
+                } else {
+                    Some(concession_code)
+                },
+                contractor_id,
+                contractor_name: operator_name,
+                contractor_cnpj: operator_cnpj,
+                cnpj_root_8: computed_root8,
+                authority_unit_id: granting_id,
+                authority_unit_name: granting_name,
+                authority_unit_kind: granting_kind,
+                regulator_authority_id: Some(regulator_id),
+                policy_domain_code: dom,
+                federative_sphere: sphere,
+                policy_domain_locked: true,
+                federative_sphere_locked: true,
+                total_value_cents: 0,
+                allocation_share_ppm: 1_000_000,
+                status,
+                source_name,
+            };
+            match best_concs.get(&concession_id) {
+                Some((prev_rank, _)) if *prev_rank <= rank => {}
+                _ => {
+                    best_concs.insert(concession_id, (rank, item));
+                }
+            }
+        }
+        let mut conc_list: Vec<(usize, ContractedSubjectItemOut)> =
+            best_concs.into_values().collect();
+        conc_list.sort_by(|a, b| a.1.subject_id.cmp(&b.1.subject_id));
+        items.extend(conc_list.into_iter().map(|(_, it)| it));
+    }
+
+    Ok(assemble_contracted_subjects_out(territory_id, domain_filter, items))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2401,5 +2794,57 @@ mod tests {
                 .iter()
                 .any(|s| s.id == "sig-anom" && s.trust_tier == "flagged_anomaly")
         );
+    }
+
+    #[test]
+    fn contracted_subjects_returns_4_locked_groups_with_concessions_and_regional_targets() {
+        let conn = open_connection(std::path::Path::new(":memory:")).expect("mem");
+        init_schema(&conn).expect("schema");
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+                ('br', NULL, 'country', 'Brasil', '0', '2026-12-08T00:00:00Z'),
+                ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-12-08T00:00:00Z'),
+                ('br-pe-rec', 'br-pe', 'municipality', 'Recife', '2611606', '2026-12-08T00:00:00Z');
+             INSERT OR IGNORE INTO policy_domains (code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description) VALUES
+                ('saneamento', 'Saneamento', '17', '512', 1, 'Saneamento'),
+                ('educacao', 'Educação', '12', '361', 1, 'Educação');
+             INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, official_channels_json, created_at) VALUES
+                ('au-mun', 'Prefeitura Recife', 'executive', 'executive_head', 'municipal', '{}', '2026-12-08T00:00:00Z'),
+                ('au-cons', 'Consórcio RMR', 'executive', 'public_consortium', 'intermunicipal', '{}', '2026-12-08T00:00:00Z'),
+                ('au-fed', 'DSEI Pernambuco', 'executive', 'regional_sector_office', 'federal', '{}', '2026-12-08T00:00:00Z'),
+                ('au-reg', 'ARPE-PE', 'executive', 'regulatory_agency', 'state', '{}', '2026-12-08T00:00:00Z');
+             INSERT INTO contractors (id, cnpj, legal_name, entity_kind, source_name, cnpj_root_8, created_at) VALUES
+                ('c-mun', '11111111000111', 'Construtora Municipal SA', 'empresa_privada', 'PNCP', '11111111', '2026-12-08T00:00:00Z'),
+                ('c-cons', '22222222000122', 'Operadora Regional Consorciada', 'consorcio', 'PNCP', '22222222', '2026-12-08T00:00:00Z'),
+                ('c-fed', '33333333000133', 'Logística Federal Local', 'empresa_privada', 'PNCP', '33333333', '2026-12-08T00:00:00Z');
+             INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, start_date, status, source_name, updated_at) VALUES
+                ('ct-mun', 'CT-M1', 'c-mun', 'au-mun', 'br-pe-rec', 'educacao', 'Reforma escola', 10000000, '2026-01-01', 'active', 'PNCP', '2026-12-08T00:00:00Z'),
+                ('ct-cons', 'CT-C1', 'c-cons', 'au-cons', 'br-pe', 'saneamento', 'Coleta regional', 20000000, '2026-01-01', 'active', 'PNCP', '2026-12-08T00:00:00Z'),
+                ('ct-fed', 'CT-F1', 'c-fed', 'au-fed', 'br', 'saneamento', 'Apoio federal local', 30000000, '2026-01-01', 'active', 'PNCP', '2026-12-08T00:00:00Z');
+             INSERT INTO contract_target_territories (contract_id, territory_id, allocation_share_ppm, source_name, created_at) VALUES
+                ('ct-cons', 'br-pe-rec', 450000, 'PNCP', '2026-12-08T00:00:00Z');
+             INSERT INTO regulated_concessions (id, concession_code, concession_name, service_sector, policy_domain_code, operator_cnpj, cnpj_root_8, operator_name, granting_authority_id, regulator_authority_id, federative_sphere, status, source_name, updated_at) VALUES
+                ('conc-compesa', 'CONC-PE-01', 'Compesa RMR', 'saneamento', 'saneamento', '09769035000164', '09769035', 'COMPESA', 'au-mun', 'au-reg', 'state', 'active', 'ARPE', '2026-12-08T00:00:00Z');
+             INSERT INTO municipality_concessions (concession_id, territory_id, policy_domain_code, effective_from, source_name) VALUES
+                ('conc-compesa', 'br-pe-rec', 'saneamento', '2022-01-01', 'ARPE');",
+        )
+        .expect("seed contracted subjects");
+
+        let all = list_contracted_subjects_for_territory(&conn, "br-pe-rec", None)
+            .expect("list all contracted subjects");
+        assert_eq!(all.municipal_contracts.len(), 1);
+        assert_eq!(all.state_or_consortium_contracts.len(), 1);
+        assert_eq!(all.federal_local_contracts.len(), 1);
+        assert_eq!(all.concession_operators.len(), 1);
+        assert_eq!(all.total_count, 4);
+        assert_eq!(all.state_or_consortium_contracts[0].allocation_share_ppm, 450_000);
+        assert!(all.municipal_contracts[0].policy_domain_locked);
+        assert!(all.concession_operators[0].federative_sphere_locked);
+        assert_eq!(all.concession_operators[0].regulator_authority_id.as_deref(), Some("au-reg"));
+
+        let san_only = list_contracted_subjects_for_territory(&conn, "br-pe-rec", Some("saneamento"))
+            .expect("filter saneamento");
+        assert_eq!(san_only.municipal_contracts.len(), 0);
+        assert_eq!(san_only.total_count, 3);
     }
 }

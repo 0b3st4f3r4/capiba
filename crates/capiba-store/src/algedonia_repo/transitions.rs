@@ -968,13 +968,48 @@ pub fn submit_community_attestation(
 
     let quorum_count = valid_for_action.len();
     let pep_quorum_count = pep_issuers.len();
+    let mut quorum_required = COMMUNITY_QUORUM_THRESHOLD;
+    let mut quorum_kind = "citizen_witness_quorum";
+    if input.action_kind == "contest" {
+        let has_sector_council: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM signal_authority_targets sat
+                JOIN authority_units au ON au.id = sat.authority_unit_id
+                WHERE sat.signal_id = ?1 AND au.unit_kind = 'rights_or_policy_council'
+            )",
+            [&input.signal_id],
+            |r| r.get::<_, i64>(0),
+        )? != 0;
+        let has_s3_div: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM algedonic_signals s
+                JOIN field_audits_s3star fa ON (
+                    (s.contract_id IS NOT NULL AND fa.contract_id = s.contract_id)
+                    OR (s.facility_id IS NOT NULL AND fa.facility_id = s.facility_id)
+                )
+                WHERE s.id = ?1
+                  AND fa.finding_status IN ('irregularity_found', 'access_denied')
+            )",
+            [&input.signal_id],
+            |r| r.get::<_, i64>(0),
+        )? != 0;
+        let bypass = crate::routing_repo::evaluate_cooptation_bypass_rule(
+            has_sector_council,
+            has_s3_div,
+            quorum_count,
+        );
+        if bypass.elevate_to_state_mp_immediately {
+            quorum_required = 1;
+            quorum_kind = "cooptation_bypass_s3_divergence";
+        }
+    }
     let mut transitioned = false;
     let mut new_tier = current_tier;
     let mut ledger_entry = None;
 
     let current_issuer_bytes = witness_issuer_bytes(norm_nullifier, &norm_pk).unwrap_or(pk_arr);
     if !equivocating_issuers.contains(&current_issuer_bytes)
-        && quorum_count >= COMMUNITY_QUORUM_THRESHOLD
+        && quorum_count >= quorum_required
     {
         transitioned = true;
         if input.action_kind == "contest" {
@@ -991,7 +1026,7 @@ pub fn submit_community_attestation(
                 contested_auth,
                 clean_summary.as_str(),
                 input.evidence_hash.as_deref(),
-                "citizen_witness_quorum",
+                quorum_kind,
                 quorum_count,
                 input.actor_pep_declared,
                 pep_quorum_count,
@@ -1029,7 +1064,7 @@ pub fn submit_community_attestation(
         signal_id: input.signal_id.clone(),
         action_kind: input.action_kind.clone(),
         quorum_count,
-        quorum_required: COMMUNITY_QUORUM_THRESHOLD,
+        quorum_required,
         transitioned,
         new_trust_tier: new_tier,
         equivocation_detected,

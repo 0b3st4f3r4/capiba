@@ -14,6 +14,8 @@ use crate::ledger_repo::utc_now_iso;
 pub const PG_CIVIC_MIGRATION_LOCK_KEY: i64 = 824_197_630_001;
 pub const PG_IDENTITY_MIGRATION_LOCK_KEY: i64 = 824_197_630_002;
 pub const PG_MIGRATION_LOCK_TIMEOUT: &str = "3s";
+pub const MIGRATION_0004_VERSION: &str = "0004_phase2_fiscal_regulators_concessions";
+pub const MIGRATION_0004_DESCRIPTION: &str = "Phase 2: authority_units taxonomy/scopes, contractors cnpj_root_8, signal target_subject_kind & 6 new civic tables";
 
 /// Records an applied migration checksum into SQLite's `schema_migrations` table (idempotent).
 pub fn record_sqlite_migration(
@@ -111,6 +113,15 @@ mod tests {
             .expect("civic migration row");
         assert_eq!(ver, "0001_civic_baseline");
         assert_eq!(sha.len(), 64);
+
+        let ver4: String = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = '0004_phase2_fiscal_regulators_concessions'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("phase2 migration row");
+        assert_eq!(ver4, super::MIGRATION_0004_VERSION);
 
         let id_conn = open_identity_connection(Path::new(":memory:")).expect("open id mem");
         init_identity_schema(&id_conn).expect("init_identity_schema 1");

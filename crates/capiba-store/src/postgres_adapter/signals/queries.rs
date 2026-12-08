@@ -60,6 +60,7 @@ pub(crate) async fn pg_list_signals_page_filtered<C: GenericClient + Sync>(
     let mut owned_str: Vec<String> = Vec::new();
     enum BindSlot {
         Str(usize),
+        StrVec(Vec<String>),
         I32(i32),
     }
     let mut slots: Vec<BindSlot> = Vec::new();
@@ -102,11 +103,185 @@ pub(crate) async fn pg_list_signals_page_filtered<C: GenericClient + Sync>(
     } else {
         format!(" WHERE {}", clauses.join(" AND "))
     };
-    let count_sql = format!("SELECT COUNT(*)::BIGINT FROM algedonic_signals s{where_sql}");
+    let cand_sql = format!(
+        "SELECT s.id, s.target_subject_kind, s.trust_tier, s.created_at,
+                s.contract_id, s.concession_id, s.facility_id
+         FROM algedonic_signals s{where_sql}
+           {} s.target_subject_kind IN ('public_contract', 'concession_operator')
+           AND s.trust_tier IN ('logged', 'flagged_anomaly')",
+        if clauses.is_empty() { " WHERE" } else { " AND" }
+    );
+    let base_params: Vec<&(dyn ToSql + Sync)> = slots
+        .iter()
+        .map(|slot| match slot {
+            BindSlot::Str(i) => &owned_str[*i] as &(dyn ToSql + Sync),
+            BindSlot::StrVec(v) => v as &(dyn ToSql + Sync),
+            BindSlot::I32(v) => v as &(dyn ToSql + Sync),
+        })
+        .collect();
+    let cand_rows = client
+        .query(&cand_sql, &base_params)
+        .await
+        .map_err(|e| pg_err("list_signals_candidates", e))?;
+    let now = Utc::now();
+    let mut suppressed_ids: Vec<String> = Vec::new();
+    for r in cand_rows {
+        let sig_id: String = r.get(0);
+        let kind: String = r.get(1);
+        let tier: String = r.get(2);
+        let created_at: String = r.get(3);
+        let contract_id: Option<String> = r.get(4);
+        let concession_id: Option<String> = r.get(5);
+        let facility_id: Option<String> = r.get(6);
+        let elapsed_hours = DateTime::parse_from_rfc3339(&created_at)
+            .map(|dt| (now - dt.with_timezone(&Utc)).num_hours())
+            .unwrap_or(0);
+        let has_s3_div: bool = client
+            .query_one(
+                "SELECT EXISTS(
+                    SELECT 1 FROM field_audits_s3star fa
+                    WHERE fa.finding_status IN ('irregularity_found', 'access_denied')
+                      AND (
+                          ($1::TEXT IS NOT NULL AND fa.contract_id = $1)
+                          OR ($2::TEXT IS NOT NULL AND fa.facility_id = $2)
+                      )
+                )",
+                &[&contract_id, &facility_id],
+            )
+            .await
+            .map_err(|e| pg_err("list_signals_s3_div", e))?
+            .get(0);
+        let is_continuous = if kind == "concession_operator" || concession_id.is_some() {
+            true
+        } else if let Some(ref cid) = contract_id {
+            let meta_opt: Option<String> = client
+                .query_opt(
+                    "SELECT metadata_json FROM public_contracts WHERE id = $1",
+                    &[cid],
+                )
+                .await
+                .map_err(|e| pg_err("list_signals_contract_meta", e))?
+                .map(|m| m.get(0));
+            let fac_cnt: i64 = client
+                .query_one(
+                    "SELECT COUNT(*)::BIGINT FROM contract_facilities WHERE contract_id = $1",
+                    &[cid],
+                )
+                .await
+                .map_err(|e| pg_err("list_signals_fac_cnt", e))?
+                .get(0);
+            fac_cnt >= 2
+                || meta_opt.as_deref().is_some_and(|m| {
+                    m.contains("\"continuous\":true")
+                        || m.contains("\"continuous\": true")
+                        || m.contains("\"is_continuous\":true")
+                })
+        } else {
+            false
+        };
+        let (k_distinct, distinct_locs): (i64, i64) = if let Some(ref conc_id) = concession_id {
+            let k_authors: i64 = client
+                .query_one(
+                    "SELECT COUNT(DISTINCT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash))::BIGINT
+                     FROM algedonic_signals WHERE concession_id = $1 AND trust_tier <> 'retracted'",
+                    &[conc_id],
+                )
+                .await
+                .map_err(|e| pg_err("list_signals_conc_ka", e))?
+                .get(0);
+            let k_corr: i64 = client
+                .query_one(
+                    "SELECT COUNT(DISTINCT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash))::BIGINT
+                     FROM signal_corroborations sc
+                     JOIN algedonic_signals s ON s.id = sc.signal_id
+                     WHERE s.concession_id = $1 AND s.trust_tier <> 'retracted'",
+                    &[conc_id],
+                )
+                .await
+                .map_err(|e| pg_err("list_signals_conc_kc", e))?
+                .get(0);
+            let locs: i64 = client
+                .query_one(
+                    "SELECT COUNT(DISTINCT CASE WHEN facility_id IS NOT NULL THEN 'f:' || facility_id ELSE 't:' || territory_id END)::BIGINT
+                     FROM algedonic_signals WHERE concession_id = $1 AND trust_tier <> 'retracted'",
+                    &[conc_id],
+                )
+                .await
+                .map_err(|e| pg_err("list_signals_conc_locs", e))?
+                .get(0);
+            (k_authors.saturating_add(k_corr), locs)
+        } else if let Some(ref cid) = contract_id {
+            let k_authors: i64 = client
+                .query_one(
+                    "SELECT COUNT(DISTINCT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash))::BIGINT
+                     FROM algedonic_signals WHERE contract_id = $1 AND trust_tier <> 'retracted'",
+                    &[cid],
+                )
+                .await
+                .map_err(|e| pg_err("list_signals_ctr_ka", e))?
+                .get(0);
+            let k_corr: i64 = client
+                .query_one(
+                    "SELECT COUNT(DISTINCT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash))::BIGINT
+                     FROM signal_corroborations sc
+                     JOIN algedonic_signals s ON s.id = sc.signal_id
+                     WHERE s.contract_id = $1 AND s.trust_tier <> 'retracted'",
+                    &[cid],
+                )
+                .await
+                .map_err(|e| pg_err("list_signals_ctr_kc", e))?
+                .get(0);
+            let locs: i64 = client
+                .query_one(
+                    "SELECT COUNT(DISTINCT CASE WHEN facility_id IS NOT NULL THEN 'f:' || facility_id ELSE 't:' || territory_id END)::BIGINT
+                     FROM algedonic_signals WHERE contract_id = $1 AND trust_tier <> 'retracted'",
+                    &[cid],
+                )
+                .await
+                .map_err(|e| pg_err("list_signals_ctr_locs", e))?
+                .get(0);
+            (k_authors.saturating_add(k_corr), locs)
+        } else {
+            let k_corr: i64 = client
+                .query_one(
+                    "SELECT COUNT(DISTINCT COALESCE(action_nullifier, corroborator_ref_hash))::BIGINT
+                     FROM signal_corroborations WHERE signal_id = $1",
+                    &[&sig_id],
+                )
+                .await
+                .map_err(|e| pg_err("list_signals_sig_kc", e))?
+                .get(0);
+            (1_i64.saturating_add(k_corr), 1)
+        };
+        if crate::algedonia_repo::is_contract_subject_suppressed_pre_quorum(
+            &kind,
+            &tier,
+            k_distinct,
+            elapsed_hours,
+            distinct_locs,
+            is_continuous,
+            has_s3_div,
+        ) {
+            suppressed_ids.push(sig_id);
+        }
+    }
+    if !suppressed_ids.is_empty() {
+        let idx = slots.len() + 1;
+        slots.push(BindSlot::StrVec(suppressed_ids));
+        clauses.push(format!("NOT (s.id = ANY(${idx}))"));
+    }
+
+    let eff_where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    let count_sql = format!("SELECT COUNT(*)::BIGINT FROM algedonic_signals s{eff_where_sql}");
     let filter_params: Vec<&(dyn ToSql + Sync)> = slots
         .iter()
         .map(|slot| match slot {
             BindSlot::Str(i) => &owned_str[*i] as &(dyn ToSql + Sync),
+            BindSlot::StrVec(v) => v as &(dyn ToSql + Sync),
             BindSlot::I32(v) => v as &(dyn ToSql + Sync),
         })
         .collect();
@@ -119,7 +294,7 @@ pub(crate) async fn pg_list_signals_page_filtered<C: GenericClient + Sync>(
     let plim = slots.len() + 1;
     let poff = slots.len() + 2;
     let sql = format!(
-        "{PG_SIGNAL_SUMMARY_SELECT}{where_sql} ORDER BY s.algedonic_score_x100 DESC, s.created_at DESC, s.id ASC LIMIT ${plim} OFFSET ${poff}"
+        "{PG_SIGNAL_SUMMARY_SELECT}{eff_where_sql} ORDER BY s.algedonic_score_x100 DESC, s.created_at DESC, s.id ASC LIMIT ${plim} OFFSET ${poff}"
     );
     let lim_i64 = limit as i64;
     let off_i64 = offset as i64;

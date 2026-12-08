@@ -16,13 +16,14 @@ use crate::algedonia_repo::{
     CommunityAttestationInput, CommunityAttestationReceipt, MediatedEntityProfileOut,
     MediatedSignalInput, OverdueReviewSweepOut, ReopenPrecheckOut, ReopenSignalInput,
     ReopenSignalReceipt, RetractSignalInput, RetractSignalReceipt, SignalDetailOut,
-    SignalReceiptOut, SignalSummaryOut, SubmitSignalInput, commit_reopen_resolved_signal,
+    SignalReceiptOut, SignalSummaryOut, SubmitSignalInput, SubmitSignalWithTargetInput,
+    commit_reopen_resolved_signal,
     confirm_community_resolution, contest_authority_response, corroborate_signal_full,
     escalate_overdue_signal, generate_verifiable_dossier, get_mediated_entity_profile,
     get_signal_detail, list_signals, list_signals_page, precheck_reopen_signal,
     record_authority_response, record_reopen_attestation_only, retract_signal,
     submit_community_attestation, submit_mediated_signal, submit_signal,
-    sweep_overdue_response_reviews,
+    submit_signal_with_target, sweep_overdue_response_reviews,
 };
 use crate::auth_repo::{
     CitizenAccount, CompleteGovBrRegistrationInput, EligibilityResult, EmailOtpChallengeCreated,
@@ -38,14 +39,16 @@ use crate::auth_repo::{
     update_citizen_profile, verify_citizen_credentials, verify_email_2fa_challenge,
 };
 use crate::capital_repo::{
-    ContractAuditOut, EquivocationCertificateOut, FieldAuditQuorumOut, LoaExecutionOut,
+    ContractAuditOut, EquivocationCertificateOut, FieldAuditQuorumOut, FiscalEdgeKind,
+    FiscalFlowEdgeInput, FiscalFlowEdgeOut, FiscalFlowSummaryOut, LoaExecutionOut,
     ParliamentaryAmendmentOut, QsaRiskAlertOut, RecordFieldAuditInput, evaluate_qsa_risk_alerts,
     get_loa_execution, get_silent_high_value_audit_queue_scoped, list_contracts_with_audit_scoped,
-    list_equivocation_certificates, list_parliamentary_amendments,
-    record_s3star_field_audit_or_quorum,
+    list_equivocation_certificates, list_fiscal_flow_edges, list_parliamentary_amendments,
+    record_s3star_field_audit_or_quorum, summarize_fiscal_flow_edges, upsert_fiscal_flow_edge,
 };
 use crate::comparison_repo::{
-    MunicipalityComparisonItem, StateOverviewOut, compare_municipalities, get_states_overview,
+    DidThreeLevelResult, MunicipalityComparisonItem, StateOverviewOut, compare_municipalities,
+    evaluate_did_3_level_for_municipality, get_states_overview,
 };
 use crate::db::{
     Connection, open_connection, open_identity_connection, open_readonly_connection,
@@ -91,11 +94,12 @@ use crate::routing_repo::{
     infer_dimensions_from_facility, resolve_matrix_targets,
 };
 use crate::territory_repo::{
-    AuthorityUnitOut, CatalogMunicipalityOut, CommunityOrgOut, MunicipalitySummaryOut,
-    OscRehabStateOut, PolicyDomainOut, PublicFacilityOut, TerritoryDossierOut, TerritoryOut,
-    TerritoryProvenanceReportOut, TopMandateOut, count_municipalities_catalog, get_osc_rehab_state,
-    get_territory_dossier, get_territory_provenance, list_active_municipalities, list_authorities,
-    list_community_orgs, list_domains, list_facilities, list_territories,
+    AuthorityUnitOut, CatalogMunicipalityOut, CommunityOrgOut, ContractedSubjectsForTerritoryOut,
+    MunicipalitySummaryOut, OscRehabStateOut, PolicyDomainOut, PublicFacilityOut,
+    TerritoryDossierOut, TerritoryOut, TerritoryProvenanceReportOut, TopMandateOut,
+    count_municipalities_catalog, get_osc_rehab_state, get_territory_dossier,
+    get_territory_provenance, list_active_municipalities, list_authorities, list_community_orgs,
+    list_contracted_subjects_for_territory, list_domains, list_facilities, list_territories,
     list_territories_in_subtree, list_top_territory_mandates, search_municipalities_catalog,
     upsert_data_provenance, vote_osc_quarantine_with_nullifier,
     vote_osc_rehab_advance_with_nullifier,
@@ -887,6 +891,34 @@ impl TerritoryStorePort for SqliteCivicStore {
         let tid = territory_id.map(str::to_owned);
         Box::pin(self.run_write(move |conn| sync_notifications_from_data(conn, tid.as_deref())))
     }
+
+    fn list_contracted_subjects_for_territory<'a>(
+        &'a self,
+        territory_id: &'a str,
+        policy_domain_code: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<ContractedSubjectsForTerritoryOut>> {
+        let tid = String::from(territory_id);
+        let dom = policy_domain_code.map(str::to_owned);
+        Box::pin(self.run_read(move |conn| {
+            list_contracted_subjects_for_territory(conn, &tid, dom.as_deref())
+        }))
+    }
+
+    fn evaluate_did_3_level_for_municipality<'a>(
+        &'a self,
+        territory_id: &'a str,
+        metric_key: &'a str,
+        pre_year: i64,
+        post_year: i64,
+        treated_territory_ids: &'a [String],
+    ) -> BoxFuture<'a, StoreResult<DidThreeLevelResult>> {
+        let tid = String::from(territory_id);
+        let mk = String::from(metric_key);
+        let treated = treated_territory_ids.to_vec();
+        Box::pin(self.run_read(move |conn| {
+            evaluate_did_3_level_for_municipality(conn, &tid, &mk, pre_year, post_year, &treated)
+        }))
+    }
 }
 
 impl SignalStorePort for SqliteCivicStore {
@@ -960,6 +992,23 @@ impl SignalStorePort for SqliteCivicStore {
         Box::pin(self.run_write(move |conn| {
             let urgent = inp.severity >= 4;
             let receipt = submit_signal(conn, &inp, None)?;
+            if let Some(ref ctx) = ctx_opt {
+                emit_signal_outbox_with_ctx(conn, ctx, &receipt.signal_id, urgent)?;
+            }
+            Ok(receipt)
+        }))
+    }
+
+    fn submit_signal_with_target<'a>(
+        &'a self,
+        input: &'a SubmitSignalWithTargetInput,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<SignalReceiptOut>> {
+        let inp = input.clone();
+        let ctx_opt = outbox_ctx.cloned();
+        Box::pin(self.run_write(move |conn| {
+            let urgent = inp.base.severity >= 4;
+            let receipt = submit_signal_with_target(conn, &inp, None)?;
             if let Some(ref ctx) = ctx_opt {
                 emit_signal_outbox_with_ctx(conn, ctx, &receipt.signal_id, urgent)?;
             }
@@ -1847,6 +1896,33 @@ impl CapitalStorePort for SqliteCivicStore {
                 loa_paid_brl,
             })
         }))
+    }
+
+    fn upsert_fiscal_flow_edge<'a>(
+        &'a self,
+        input: &'a FiscalFlowEdgeInput,
+    ) -> BoxFuture<'a, StoreResult<FiscalFlowEdgeOut>> {
+        let owned = input.clone();
+        Box::pin(self.run_write(move |conn| upsert_fiscal_flow_edge(conn, &owned)))
+    }
+
+    fn list_fiscal_flow_edges<'a>(
+        &'a self,
+        territory_id: &'a str,
+        fiscal_year: Option<i64>,
+        edge_kind: Option<FiscalEdgeKind>,
+    ) -> BoxFuture<'a, StoreResult<Vec<FiscalFlowEdgeOut>>> {
+        let tid = String::from(territory_id);
+        Box::pin(self.run_read(move |conn| list_fiscal_flow_edges(conn, &tid, fiscal_year, edge_kind)))
+    }
+
+    fn summarize_fiscal_flow_edges<'a>(
+        &'a self,
+        territory_id: &'a str,
+        fiscal_year: Option<i64>,
+    ) -> BoxFuture<'a, StoreResult<FiscalFlowSummaryOut>> {
+        let tid = String::from(territory_id);
+        Box::pin(self.run_read(move |conn| summarize_fiscal_flow_edges(conn, &tid, fiscal_year)))
     }
 }
 

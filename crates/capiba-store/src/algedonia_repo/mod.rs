@@ -226,6 +226,18 @@ pub struct SignalSummaryOut {
     pub embargo_status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protective_embargo_until: Option<String>,
+    #[serde(default = "default_target_subject_kind")]
+    pub target_subject_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contractor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contractor_cnpj: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cnpj_root_8: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concession_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub sla_due_at: Option<String>,
@@ -312,8 +324,174 @@ pub struct SubmitSignalInput {
     pub protective_mode: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContractSubjectTargetInput {
+    pub target_subject_kind: Option<String>,
+    pub contract_id: Option<String>,
+    pub contractor_id: Option<String>,
+    pub contractor_cnpj: Option<String>,
+    pub cnpj_root_8: Option<String>,
+    pub concession_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SubmitSignalWithTargetInput {
+    pub base: SubmitSignalInput,
+    pub subject: ContractSubjectTargetInput,
+}
+
+impl From<SubmitSignalInput> for SubmitSignalWithTargetInput {
+    fn from(base: SubmitSignalInput) -> Self {
+        Self {
+            base,
+            subject: ContractSubjectTargetInput::default(),
+        }
+    }
+}
+
 pub(crate) fn default_embargo_status() -> String {
     String::from("none")
+}
+
+pub(crate) fn default_target_subject_kind() -> String {
+    String::from("public_service")
+}
+
+pub const CONTRACT_SUBJECT_MIN_QUORUM_K: i64 = 5;
+pub const CONTRACT_SUBJECT_MIN_WINDOW_HOURS: i64 = 48;
+pub const CONTRACT_SUBJECT_MIN_DISTINCT_LOCATIONS: i64 = 2;
+
+#[must_use]
+pub fn extract_cnpj_root_8(cnpj: Option<&str>, explicit_root: Option<&str>) -> Option<String> {
+    if let Some(root) = explicit_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let digits: String = root.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 8 {
+            return Some(digits[..8].to_owned());
+        }
+        return Some(root.to_owned());
+    }
+    let digits: String = cnpj
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    if digits.len() >= 8 {
+        Some(digits[..8].to_owned())
+    } else {
+        None
+    }
+}
+
+pub(crate) struct NormalizedSubjectTarget {
+    pub(crate) target_subject_kind: String,
+    pub(crate) contract_id: Option<String>,
+    pub(crate) contractor_id: Option<String>,
+    pub(crate) contractor_cnpj: Option<String>,
+    pub(crate) cnpj_root_8: Option<String>,
+    pub(crate) concession_id: Option<String>,
+}
+
+pub(crate) fn normalize_target_subject_fields(
+    input: &ContractSubjectTargetInput,
+    facility_id: Option<&str>,
+) -> StoreResult<NormalizedSubjectTarget> {
+    let contract_id = input
+        .contract_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let contractor_id = input
+        .contractor_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let contractor_cnpj = input
+        .contractor_cnpj
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let concession_id = input
+        .concession_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let cnpj_root_8 = extract_cnpj_root_8(
+        contractor_cnpj.as_deref(),
+        input.cnpj_root_8.as_deref(),
+    );
+
+    let kind = match input
+        .target_subject_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            if !matches!(
+                raw,
+                "public_service" | "public_facility" | "public_contract" | "concession_operator"
+            ) {
+                return Err(StoreError::BadRequest(format!(
+                    "target_subject_kind inválido: '{raw}'."
+                )));
+            }
+            String::from(raw)
+        }
+        None => {
+            if concession_id.is_some() {
+                String::from("concession_operator")
+            } else if contract_id.is_some() || contractor_id.is_some() || contractor_cnpj.is_some() {
+                String::from("public_contract")
+            } else if facility_id.is_some_and(|s| !s.trim().is_empty()) {
+                String::from("public_facility")
+            } else {
+                String::from("public_service")
+            }
+        }
+    };
+
+    Ok(NormalizedSubjectTarget {
+        target_subject_kind: kind,
+        contract_id,
+        contractor_id,
+        contractor_cnpj,
+        cnpj_root_8,
+        concession_id,
+    })
+}
+
+/// Anti-sabotage / Súmula 227 STJ public vitrine suppression for unverified signals targeting
+/// `public_contract` or `concession_operator`: suppresses `logged`/`flagged_anomaly` signals
+/// until dual quorum (`K >= 5`, `>= 48h`, and `>= 2` distinct locations for continuous/concession)
+/// OR a verified System 3* divergence (`irregularity_found` / `access_denied`).
+#[must_use]
+pub fn is_contract_subject_suppressed_pre_quorum(
+    target_subject_kind: &str,
+    trust_tier: &str,
+    distinct_participants_k: i64,
+    elapsed_hours: i64,
+    distinct_locations: i64,
+    is_continuous_or_concession: bool,
+    has_verified_s3star_divergence: bool,
+) -> bool {
+    if !matches!(target_subject_kind, "public_contract" | "concession_operator") {
+        return false;
+    }
+    if !matches!(trust_tier, "logged" | "flagged_anomaly") {
+        return false;
+    }
+    if has_verified_s3star_divergence {
+        return false;
+    }
+    let quorum_ok = distinct_participants_k >= CONTRACT_SUBJECT_MIN_QUORUM_K
+        && elapsed_hours >= CONTRACT_SUBJECT_MIN_WINDOW_HOURS
+        && (!is_continuous_or_concession
+            || distinct_locations >= CONTRACT_SUBJECT_MIN_DISTINCT_LOCATIONS);
+    !quorum_ok
 }
 
 
@@ -404,7 +582,9 @@ SELECT
               WHERE sc.signal_id = s.id AND sc.corroborator_type = 'citizen' AND sc.actor_pep_declared = 1), 0) AS pep_corroborations,
     COALESCE((SELECT COUNT(*) FROM signal_community_attestations sca
               WHERE sca.signal_id = s.id AND sca.actor_pep_declared = 1), 0) AS pep_attestations,
-    s.embargo_status, s.protective_embargo_until
+    s.embargo_status, s.protective_embargo_until,
+    s.target_subject_kind, s.contract_id, s.contractor_id,
+    s.contractor_cnpj, s.cnpj_root_8, s.concession_id
 FROM algedonic_signals s
 LEFT JOIN territories t ON t.id = s.territory_id
 LEFT JOIN authority_units au ON au.id = s.primary_authority_unit_id";
@@ -442,6 +622,14 @@ pub fn row_to_signal_summary(r: &Row<'_>) -> rusqlite::Result<SignalSummaryOut> 
             .get::<_, Option<String>>(26)?
             .unwrap_or_else(default_embargo_status),
         protective_embargo_until: r.get(27)?,
+        target_subject_kind: r
+            .get::<_, Option<String>>(28)?
+            .unwrap_or_else(default_target_subject_kind),
+        contract_id: r.get(29)?,
+        contractor_id: r.get(30)?,
+        contractor_cnpj: r.get(31)?,
+        cnpj_root_8: r.get(32)?,
+        concession_id: r.get(33)?,
         created_at: r.get(20)?,
         updated_at: r.get(21)?,
         sla_due_at: r.get(22)?,
@@ -558,7 +746,20 @@ pub fn submit_signal(
     input: &SubmitSignalInput,
     cfg: Option<AlgedoniaConfig>,
 ) -> StoreResult<SignalReceiptOut> {
+    let wrapped = SubmitSignalWithTargetInput {
+        base: input.clone(),
+        subject: ContractSubjectTargetInput::default(),
+    };
+    submit_signal_with_target(conn, &wrapped, cfg)
+}
+
+pub fn submit_signal_with_target(
+    conn: &mut Connection,
+    full_input: &SubmitSignalWithTargetInput,
+    cfg: Option<AlgedoniaConfig>,
+) -> StoreResult<SignalReceiptOut> {
     let cfg = cfg.unwrap_or_default();
+    let input = &full_input.base;
     let clean_summary = sanitize_signal_text(&input.summary)?;
 
     if !(1..=5).contains(&input.severity) {
@@ -575,13 +776,95 @@ pub fn submit_signal(
         )));
     }
 
+    let mut subj =
+        normalize_target_subject_fields(&full_input.subject, input.facility_id.as_deref())?;
+
     let tx = conn.transaction()?;
+
+    // Enrich contractor/domain/sphere from contract or concession when available
+    let mut inferred_dom = input.policy_domain_code.clone();
+    let mut inferred_sph = input.federative_sphere.clone();
+    if let Some(ref cid) = subj.contract_id
+        && let Some((ctr_id, cnpj, root8, dom, scope_lvl)) = tx
+            .query_row(
+                "SELECT pc.contractor_id, c.cnpj, c.cnpj_root_8, pc.policy_domain_code, au.scope_level
+                 FROM public_contracts pc
+                 JOIN contractors c ON c.id = pc.contractor_id
+                 JOIN authority_units au ON au.id = pc.authority_unit_id
+                 WHERE pc.id = ?1",
+                [cid],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?
+    {
+        if subj.contractor_id.is_none() {
+            subj.contractor_id = Some(ctr_id);
+        }
+        if subj.contractor_cnpj.is_none() {
+            subj.contractor_cnpj = Some(cnpj.clone());
+        }
+        if subj.cnpj_root_8.is_none() {
+            subj.cnpj_root_8 = root8.or_else(|| extract_cnpj_root_8(Some(&cnpj), None));
+        }
+        if inferred_dom.is_none() {
+            inferred_dom = Some(dom);
+        }
+        if inferred_sph.is_none() {
+            inferred_sph = Some(match scope_lvl.as_str() {
+                "sub_municipal" | "municipal" | "federal" | "state" => scope_lvl,
+                "macro_regional" => String::from("federal"),
+                _ => String::from("state"),
+            });
+        }
+    }
+    if let Some(ref conc_id) = subj.concession_id
+        && let Some((ctr_id, cnpj, root8, dom, fed_sph)) = tx
+            .query_row(
+                "SELECT contractor_id, operator_cnpj, cnpj_root_8, policy_domain_code, federative_sphere
+                 FROM regulated_concessions WHERE id = ?1",
+                [conc_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .optional()?
+    {
+        if subj.contractor_id.is_none() {
+            subj.contractor_id = ctr_id;
+        }
+        if subj.contractor_cnpj.is_none() {
+            subj.contractor_cnpj = cnpj.clone();
+        }
+        if subj.cnpj_root_8.is_none() {
+            subj.cnpj_root_8 = root8.or_else(|| extract_cnpj_root_8(cnpj.as_deref(), None));
+        }
+        if inferred_dom.is_none() {
+            inferred_dom = Some(dom);
+        }
+        if inferred_sph.is_none() {
+            inferred_sph = Some(fed_sph);
+        }
+    }
 
     let (domain_code, sphere, managing_auth_id) = infer_dimensions_from_facility(
         &tx,
         input.facility_id.as_deref(),
-        input.policy_domain_code.as_deref(),
-        input.federative_sphere.as_deref(),
+        inferred_dom.as_deref(),
+        inferred_sph.as_deref(),
     )?;
 
     let targets = resolve_matrix_targets(
@@ -686,8 +969,10 @@ pub fn submit_signal(
             location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
             author_corroborate_nullifier, author_attest_nullifier, trust_tier,
             algedonic_score_x100, embargo_status, protective_embargo_until,
+            target_subject_kind, contract_id, contractor_id, contractor_cnpj,
+            cnpj_root_8, concession_id,
             created_at, updated_at, sla_due_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
         params![
             signal_id,
             protocol_code,
@@ -710,6 +995,12 @@ pub fn submit_signal(
             score_x100,
             embargo_status,
             protective_embargo_until,
+            subj.target_subject_kind,
+            subj.contract_id,
+            subj.contractor_id,
+            subj.contractor_cnpj,
+            subj.cnpj_root_8,
+            subj.concession_id,
             now_str,
             now_str,
             sla_due
@@ -773,6 +1064,12 @@ pub fn submit_signal(
             "reporter_pep_declared": input.reporter_pep_declared,
             "trust_tier": trust_tier,
             "burst_review_kind": burst_review_kind,
+            "target_subject_kind": subj.target_subject_kind,
+            "contract_id": subj.contract_id,
+            "contractor_id": subj.contractor_id,
+            "contractor_cnpj": subj.contractor_cnpj,
+            "cnpj_root_8": subj.cnpj_root_8,
+            "concession_id": subj.concession_id,
             "algedonic_score": score,
             "algedonic_score_x100": score_x100,
         }),
@@ -1516,12 +1813,184 @@ pub(crate) fn list_signals_page_filtered(
         format!(" WHERE {}", clauses.join(" AND "))
     };
 
-    let count_sql = format!("SELECT COUNT(*) FROM algedonic_signals s{where_sql}");
+    let candidate_sql = format!(
+        "SELECT s.id, s.target_subject_kind, s.trust_tier, s.created_at,
+                s.contract_id, s.concession_id, s.facility_id, s.territory_id
+         FROM algedonic_signals s{where_sql}
+           {} s.target_subject_kind IN ('public_contract', 'concession_operator')
+           AND s.trust_tier IN ('logged', 'flagged_anomaly')",
+        if clauses.is_empty() { " WHERE" } else { " AND" }
+    );
+    struct SuppressionCandidate {
+        sig_id: String,
+        kind: String,
+        tier: String,
+        created_at: String,
+        contract_id: Option<String>,
+        concession_id: Option<String>,
+        facility_id: Option<String>,
+        territory_id: String,
+    }
+    let mut cand_stmt = conn.prepare(&candidate_sql)?;
+    let candidates: Vec<SuppressionCandidate> = cand_stmt
+        .query_map(params_from_iter(bind.iter()), |r| {
+            Ok(SuppressionCandidate {
+                sig_id: r.get(0)?,
+                kind: r.get(1)?,
+                tier: r.get(2)?,
+                created_at: r.get(3)?,
+                contract_id: r.get(4)?,
+                concession_id: r.get(5)?,
+                facility_id: r.get(6)?,
+                territory_id: r.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let now = Utc::now();
+    let mut suppressed_ids: Vec<String> = Vec::new();
+    for SuppressionCandidate {
+        sig_id,
+        kind,
+        tier,
+        created_at,
+        contract_id,
+        concession_id,
+        facility_id,
+        territory_id,
+    } in candidates
+    {
+        let elapsed_hours = DateTime::parse_from_rfc3339(&created_at)
+            .map(|dt| (now - dt.with_timezone(&Utc)).num_hours())
+            .unwrap_or(0);
+
+        let has_s3_div: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM field_audits_s3star fa
+                WHERE fa.finding_status IN ('irregularity_found', 'access_denied')
+                  AND (
+                      (?1 IS NOT NULL AND fa.contract_id = ?1)
+                      OR (?2 IS NOT NULL AND fa.facility_id = ?2)
+                  )
+            )",
+            params![contract_id, facility_id],
+            |r| r.get::<_, i64>(0),
+        )? != 0;
+
+        let is_continuous = if kind == "concession_operator" || concession_id.is_some() {
+            true
+        } else if let Some(ref cid) = contract_id {
+            let meta_opt: Option<String> = conn
+                .query_row(
+                    "SELECT metadata_json FROM public_contracts WHERE id = ?1",
+                    [cid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let fac_cnt: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM contract_facilities WHERE contract_id = ?1",
+                [cid],
+                |r| r.get(0),
+            )?;
+            fac_cnt >= 2
+                || meta_opt.as_deref().is_some_and(|m| {
+                    m.contains("\"continuous\":true")
+                        || m.contains("\"continuous\": true")
+                        || m.contains("\"is_continuous\":true")
+                })
+        } else {
+            false
+        };
+
+        let (k_distinct, distinct_locs): (i64, i64) = if let Some(ref conc_id) = concession_id {
+            let k_authors: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash))
+                 FROM algedonic_signals WHERE concession_id = ?1 AND trust_tier != 'retracted'",
+                [conc_id],
+                |r| r.get(0),
+            )?;
+            let k_corr: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash))
+                 FROM signal_corroborations sc
+                 JOIN algedonic_signals s ON s.id = sc.signal_id
+                 WHERE s.concession_id = ?1 AND s.trust_tier != 'retracted'",
+                [conc_id],
+                |r| r.get(0),
+            )?;
+            let locs: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT CASE WHEN facility_id IS NOT NULL THEN 'f:' || facility_id ELSE 't:' || territory_id END)
+                 FROM algedonic_signals WHERE concession_id = ?1 AND trust_tier != 'retracted'",
+                [conc_id],
+                |r| r.get(0),
+            )?;
+            (k_authors.saturating_add(k_corr), locs)
+        } else if let Some(ref cid) = contract_id {
+            let k_authors: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash))
+                 FROM algedonic_signals WHERE contract_id = ?1 AND trust_tier != 'retracted'",
+                [cid],
+                |r| r.get(0),
+            )?;
+            let k_corr: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash))
+                 FROM signal_corroborations sc
+                 JOIN algedonic_signals s ON s.id = sc.signal_id
+                 WHERE s.contract_id = ?1 AND s.trust_tier != 'retracted'",
+                [cid],
+                |r| r.get(0),
+            )?;
+            let locs: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT CASE WHEN facility_id IS NOT NULL THEN 'f:' || facility_id ELSE 't:' || territory_id END)
+                 FROM algedonic_signals WHERE contract_id = ?1 AND trust_tier != 'retracted'",
+                [cid],
+                |r| r.get(0),
+            )?;
+            (k_authors.saturating_add(k_corr), locs)
+        } else {
+            let k_corr: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT COALESCE(action_nullifier, corroborator_ref_hash))
+                 FROM signal_corroborations WHERE signal_id = ?1",
+                [&sig_id],
+                |r| r.get(0),
+            )?;
+            let _ = &territory_id;
+            (1_i64.saturating_add(k_corr), 1)
+        };
+
+        if is_contract_subject_suppressed_pre_quorum(
+            &kind,
+            &tier,
+            k_distinct,
+            elapsed_hours,
+            distinct_locs,
+            is_continuous,
+            has_s3_div,
+        ) {
+            suppressed_ids.push(sig_id);
+        }
+    }
+
+    if !suppressed_ids.is_empty() {
+        let sup_json = crate::routing_repo::encode_sql_id_list(&suppressed_ids)?;
+        clauses.push(format!(
+            "s.id NOT IN ({})",
+            crate::routing_repo::JSON_ARRAY_SUBQUERY_SQL
+        ));
+        bind.push(rusqlite::types::Value::Text(sup_json));
+    }
+
+    let eff_where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+
+    let count_sql = format!("SELECT COUNT(*) FROM algedonic_signals s{eff_where_sql}");
     let total_count: i64 =
         conn.query_row(&count_sql, params_from_iter(bind.iter()), |r| r.get(0))?;
 
     let sql = format!(
-        "{SIGNAL_SUMMARY_SELECT}{where_sql} ORDER BY s.algedonic_score_x100 DESC, s.created_at DESC, s.id ASC LIMIT ? OFFSET ?"
+        "{SIGNAL_SUMMARY_SELECT}{eff_where_sql} ORDER BY s.algedonic_score_x100 DESC, s.created_at DESC, s.id ASC LIMIT ? OFFSET ?"
     );
     bind.push(rusqlite::types::Value::Integer(limit as i64));
     bind.push(rusqlite::types::Value::Integer(offset as i64));

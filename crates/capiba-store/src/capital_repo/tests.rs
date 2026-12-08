@@ -305,3 +305,105 @@
         assert!(q_disb[0].s3star_reopened);
         assert!(q_disb[0].s3star_reopen_reasons[0].contains("desembolso"));
     }
+
+    #[test]
+    fn fiscal_flow_edges_computes_hub_capture_ratio_without_summing_fungible_or_opaque() {
+        let conn = rusqlite::Connection::open_in_memory().expect("mem");
+        crate::db::init_schema(&conn).expect("schema");
+        let now = "2026-12-08T00:00:00Z";
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, created_at)
+             VALUES ('br-pe-rec', NULL, 'municipality', 'Recife', ?1)",
+            rusqlite::params![now],
+        )
+        .expect("insert territory");
+
+        assert!(FiscalEdgeKind::DeterministicKey.can_sum_weight_cents());
+        assert!(FiscalEdgeKind::DeterministicKey.can_trigger_capital_divergence());
+        assert!(!FiscalEdgeKind::FungiblePool.can_sum_weight_cents());
+        assert!(!FiscalEdgeKind::OpaqueGap.can_sum_weight_cents());
+        assert!(!FiscalEdgeKind::StructuralAffiliation.can_trigger_capital_divergence());
+
+        let inputs = [
+            FiscalFlowEdgeInput {
+                id: String::from("e-det-hub"),
+                source_node_type: String::from("federal_transfer"),
+                source_node_id: String::from("sus-bloco-custeio"),
+                target_node_type: String::from("consortium_hub"),
+                target_node_id: String::from("cons-rmr"),
+                edge_kind: FiscalEdgeKind::DeterministicKey,
+                weight_cents: 750_000,
+                fiscal_year: 2026,
+                territory_id: Some(String::from("br-pe-rec")),
+                policy_domain_code: Some(String::from("saude")),
+                contract_id: None,
+                cnpj_root_8: Some(String::from("11112222")),
+                source_name: String::from("FNS"),
+                evidence_ref: None,
+                metadata_json: None,
+            },
+            FiscalFlowEdgeInput {
+                id: String::from("e-det-local"),
+                source_node_type: String::from("federal_transfer"),
+                source_node_id: String::from("sus-bloco-custeio"),
+                target_node_type: String::from("municipality"),
+                target_node_id: String::from("br-pe-rec"),
+                edge_kind: FiscalEdgeKind::DeterministicKey,
+                weight_cents: 250_000,
+                fiscal_year: 2026,
+                territory_id: Some(String::from("br-pe-rec")),
+                policy_domain_code: Some(String::from("saude")),
+                contract_id: None,
+                cnpj_root_8: Some(String::from("33334444")),
+                source_name: String::from("FNS"),
+                evidence_ref: None,
+                metadata_json: None,
+            },
+            FiscalFlowEdgeInput {
+                id: String::from("e-fungible"),
+                source_node_type: String::from("treasury"),
+                source_node_id: String::from("fpm"),
+                target_node_type: String::from("municipality"),
+                target_node_id: String::from("br-pe-rec"),
+                edge_kind: FiscalEdgeKind::FungiblePool,
+                weight_cents: 99_000_000,
+                fiscal_year: 2026,
+                territory_id: Some(String::from("br-pe-rec")),
+                policy_domain_code: None,
+                contract_id: None,
+                cnpj_root_8: None,
+                source_name: String::from("STN"),
+                evidence_ref: None,
+                metadata_json: None,
+            },
+            FiscalFlowEdgeInput {
+                id: String::from("e-opaque"),
+                source_node_type: String::from("emenda_pix"),
+                source_node_id: String::from("ep-1"),
+                target_node_type: String::from("municipality"),
+                target_node_id: String::from("br-pe-rec"),
+                edge_kind: FiscalEdgeKind::OpaqueGap,
+                weight_cents: 50_000_000,
+                fiscal_year: 2026,
+                territory_id: Some(String::from("br-pe-rec")),
+                policy_domain_code: None,
+                contract_id: None,
+                cnpj_root_8: None,
+                source_name: String::from("Transparencia"),
+                evidence_ref: None,
+                metadata_json: None,
+            },
+        ];
+        for edge in &inputs {
+            upsert_fiscal_flow_edge(&conn, edge).expect("upsert fiscal flow edge");
+        }
+
+        let summary = summarize_fiscal_flow_edges(&conn, "br-pe-rec", Some(2026)).expect("summary");
+        // Strictly sums DeterministicKey (750k + 250k = 1_000_000), ignoring FungiblePool (99M) and OpaqueGap (50M)
+        assert_eq!(summary.deterministic_weight_cents, 1_000_000);
+        assert_eq!(summary.hub_weight_cents, 750_000);
+        assert_eq!(summary.hub_capture_ratio_ppm, 750_000);
+        assert_eq!(summary.deterministic_edges, 2);
+        assert_eq!(summary.fungible_pool_edges, 1);
+        assert_eq!(summary.opaque_gap_edges, 1);
+    }

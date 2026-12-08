@@ -336,6 +336,33 @@ fn ensure_pre_schema_nullifier_columns(conn: &Connection) -> StoreResult<()> {
             )?;
         }
     }
+    let ctr_cols = table_column_names(conn, "contractors")?;
+    if !ctr_cols.is_empty() && !ctr_cols.iter().any(|c| c == "cnpj_root_8") {
+        conn.execute("ALTER TABLE contractors ADD COLUMN cnpj_root_8 TEXT", [])?;
+    }
+    let sig_cols = table_column_names(conn, "algedonic_signals")?;
+    if !sig_cols.is_empty() {
+        if !sig_cols.iter().any(|c| c == "target_subject_kind") {
+            conn.execute(
+                "ALTER TABLE algedonic_signals ADD COLUMN target_subject_kind TEXT NOT NULL DEFAULT 'public_service' CHECK (target_subject_kind IN ('public_service', 'public_facility', 'public_contract', 'concession_operator'))",
+                [],
+            )?;
+        }
+        for col in [
+            "contract_id",
+            "contractor_id",
+            "contractor_cnpj",
+            "cnpj_root_8",
+            "concession_id",
+        ] {
+            if !sig_cols.iter().any(|c| c == col) {
+                conn.execute(
+                    &format!("ALTER TABLE algedonic_signals ADD COLUMN {col} TEXT"),
+                    [],
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -382,6 +409,12 @@ pub fn init_schema(conn: &Connection) -> StoreResult<()> {
         conn,
         "0003_patch_p0_hardening",
         "P0 hardening: territory cycle guard, RACI UPDATE triggers, embargo status, rollup data epoch & safe-channel v2",
+        SCHEMA_SQL,
+    )?;
+    crate::migrations::record_sqlite_migration(
+        conn,
+        crate::migrations::MIGRATION_0004_VERSION,
+        crate::migrations::MIGRATION_0004_DESCRIPTION,
         SCHEMA_SQL,
     )?;
     Ok(())
@@ -450,12 +483,36 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
     let needs_votes_rebuild = vote_cols.iter().any(|c| c == "vote_share")
         && !vote_cols.iter().any(|c| c == "vote_share_ppm");
 
+    let au_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'authority_units'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let needs_authority_units_rebuild = au_sql
+        .as_deref()
+        .is_some_and(|s| !s.contains("regulatory_agency") || !s.contains("regional_sectoral"));
+
+    let crr_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'competence_routing_rules'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let needs_routing_rules_rebuild = crr_sql
+        .as_deref()
+        .is_some_and(|s| !s.contains("regional_sectoral"));
+
     if !needs_territories_rebuild
         && !needs_prov_rebuild
         && !needs_s3star_rebuild
         && !needs_signals_rebuild
         && !needs_indicators_rebuild
         && !needs_votes_rebuild
+        && !needs_authority_units_rebuild
+        && !needs_routing_rules_rebuild
     {
         return Ok(());
     }
@@ -748,6 +805,168 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
             )?;
         }
 
+        if needs_authority_units_rebuild {
+            let au_cols = table_column_names(&tx, "authority_units")?;
+            let domain_expr = if au_cols.iter().any(|c| c == "policy_domain_code") {
+                "policy_domain_code"
+            } else {
+                "NULL"
+            };
+            let tax_expr = if au_cols.iter().any(|c| c == "institution_taxonomy_code") {
+                "institution_taxonomy_code"
+            } else {
+                "NULL"
+            };
+            let rebuild_au_sql = format!(
+                "CREATE TABLE authority_units_new (
+                    id TEXT PRIMARY KEY,
+                    parent_unit_id TEXT REFERENCES authority_units_new(id) ON DELETE RESTRICT,
+                    name TEXT NOT NULL,
+                    branch TEXT NOT NULL CHECK (
+                        branch IN (
+                            'executive',
+                            'legislative',
+                            'judiciary',
+                            'public_prosecutor',
+                            'public_defender',
+                            'audit_and_control',
+                            'participatory_council'
+                        )
+                    ),
+                    unit_kind TEXT NOT NULL CHECK (
+                        unit_kind IN (
+                            'executive_head',
+                            'secretariat_or_ministry',
+                            'autarchy_or_agency',
+                            'regional_office',
+                            'legislative_house',
+                            'legislative_committee',
+                            'parliamentary_office',
+                            'judicial_court_or_vara',
+                            'judicial_corregedoria_or_cnj',
+                            'prosecutor_office',
+                            'defender_nucleus',
+                            'comptroller_or_ombudsman',
+                            'audit_court',
+                            'tutelary_council',
+                            'rights_or_policy_council',
+                            'regulatory_agency',
+                            'public_consortium',
+                            'state_owned_enterprise',
+                            'regional_sector_office',
+                            'development_or_foment_entity',
+                            'public_advocacy',
+                            'security_or_penal_force',
+                            'antitrust_or_consumer_body'
+                        )
+                    ),
+                    scope_level TEXT NOT NULL CHECK (
+                        scope_level IN (
+                            'sub_municipal',
+                            'municipal',
+                            'state',
+                            'federal',
+                            'regional_sectoral',
+                            'intermunicipal',
+                            'metropolitan_ride',
+                            'macro_regional'
+                        )
+                    ),
+                    can_receive_direct_dispatch INTEGER NOT NULL DEFAULT 1 CHECK (
+                        can_receive_direct_dispatch IN (0, 1)
+                    ),
+                    escalation_target_id TEXT REFERENCES authority_units_new(id) ON DELETE SET NULL,
+                    sla_days INTEGER NOT NULL DEFAULT 15 CHECK (sla_days > 0),
+                    policy_domain_code TEXT,
+                    institution_taxonomy_code TEXT,
+                    official_channels_json TEXT NOT NULL DEFAULT '{{}}',
+                    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO authority_units_new (
+                    id, parent_unit_id, name, branch, unit_kind, scope_level,
+                    can_receive_direct_dispatch, escalation_target_id, sla_days,
+                    policy_domain_code, institution_taxonomy_code, official_channels_json,
+                    active, created_at
+                )
+                SELECT
+                    id, parent_unit_id, name, branch, unit_kind, scope_level,
+                    can_receive_direct_dispatch, escalation_target_id, sla_days,
+                    {domain_expr}, {tax_expr}, official_channels_json,
+                    active, created_at
+                FROM authority_units;
+                DROP TABLE authority_units;
+                ALTER TABLE authority_units_new RENAME TO authority_units;
+                CREATE INDEX IF NOT EXISTS idx_authority_units_parent ON authority_units(parent_unit_id);
+                CREATE INDEX IF NOT EXISTS idx_authority_units_branch ON authority_units(branch, unit_kind);
+                CREATE INDEX IF NOT EXISTS idx_authority_units_scope ON authority_units(scope_level);"
+            );
+            tx.execute_batch(&rebuild_au_sql)?;
+        }
+
+        if needs_routing_rules_rebuild {
+            tx.execute_batch(
+                "CREATE TABLE competence_routing_rules_new (
+                    id TEXT PRIMARY KEY,
+                    policy_domain_code TEXT NOT NULL REFERENCES policy_domains(code) ON DELETE CASCADE,
+                    demand_nature TEXT NOT NULL CHECK (
+                        demand_nature IN (
+                            'service_or_infrastructure_gap',
+                            'rights_omission_or_denial',
+                            'normative_or_budget_need',
+                            'institutional_misconduct',
+                            'judicial_order_noncompliance',
+                            'community_partnership'
+                        )
+                    ),
+                    federative_sphere TEXT NOT NULL CHECK (
+                        federative_sphere IN ('sub_municipal', 'municipal', 'state', 'federal')
+                    ),
+                    target_unit_kind TEXT NOT NULL,
+                    target_scope_level TEXT NOT NULL CHECK (
+                        target_scope_level IN (
+                            'sub_municipal',
+                            'municipal',
+                            'state',
+                            'federal',
+                            'regional_sectoral',
+                            'intermunicipal',
+                            'metropolitan_ride',
+                            'macro_regional'
+                        )
+                    ),
+                    authority_unit_id TEXT REFERENCES authority_units(id) ON DELETE CASCADE,
+                    raci_role TEXT NOT NULL CHECK (
+                        raci_role IN (
+                            'primary_executor',
+                            'articulator_requester',
+                            'legislative_oversight',
+                            'legal_guarantor',
+                            'audit_control',
+                            'judicial_forum_ref'
+                        )
+                    ),
+                    activation_stage INTEGER NOT NULL CHECK (activation_stage BETWEEN 1 AND 4),
+                    include_top_k_legislators INTEGER NOT NULL DEFAULT 0 CHECK (include_top_k_legislators >= 0),
+                    notes TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO competence_routing_rules_new (
+                    id, policy_domain_code, demand_nature, federative_sphere,
+                    target_unit_kind, target_scope_level, authority_unit_id,
+                    raci_role, activation_stage, include_top_k_legislators, notes
+                )
+                SELECT
+                    id, policy_domain_code, demand_nature, federative_sphere,
+                    target_unit_kind, target_scope_level, authority_unit_id,
+                    raci_role, activation_stage, include_top_k_legislators, notes
+                FROM competence_routing_rules;
+                DROP TABLE competence_routing_rules;
+                ALTER TABLE competence_routing_rules_new RENAME TO competence_routing_rules;
+                CREATE INDEX IF NOT EXISTS idx_routing_rules_matrix
+                    ON competence_routing_rules(policy_domain_code, demand_nature, federative_sphere, activation_stage);",
+            )?;
+        }
+
         tx.commit()?;
         Ok(())
     })();
@@ -994,6 +1213,56 @@ fn ensure_idempotent_columns(conn: &Connection) -> StoreResult<()> {
         "protected_signal_dead_drops",
         "box_quota_hmac",
         "ALTER TABLE protected_signal_dead_drops ADD COLUMN box_quota_hmac TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_col(
+        "authority_units",
+        "institution_taxonomy_code",
+        "ALTER TABLE authority_units ADD COLUMN institution_taxonomy_code TEXT",
+    )?;
+    ensure_col(
+        "contractors",
+        "cnpj_root_8",
+        "ALTER TABLE contractors ADD COLUMN cnpj_root_8 TEXT",
+    )?;
+    ensure_col(
+        "algedonic_signals",
+        "target_subject_kind",
+        "ALTER TABLE algedonic_signals ADD COLUMN target_subject_kind TEXT NOT NULL DEFAULT 'public_service' CHECK (target_subject_kind IN ('public_service', 'public_facility', 'public_contract', 'concession_operator'))",
+    )?;
+    ensure_col(
+        "algedonic_signals",
+        "contract_id",
+        "ALTER TABLE algedonic_signals ADD COLUMN contract_id TEXT",
+    )?;
+    ensure_col(
+        "algedonic_signals",
+        "contractor_id",
+        "ALTER TABLE algedonic_signals ADD COLUMN contractor_id TEXT",
+    )?;
+    ensure_col(
+        "algedonic_signals",
+        "contractor_cnpj",
+        "ALTER TABLE algedonic_signals ADD COLUMN contractor_cnpj TEXT",
+    )?;
+    ensure_col(
+        "algedonic_signals",
+        "cnpj_root_8",
+        "ALTER TABLE algedonic_signals ADD COLUMN cnpj_root_8 TEXT",
+    )?;
+    ensure_col(
+        "algedonic_signals",
+        "concession_id",
+        "ALTER TABLE algedonic_signals ADD COLUMN concession_id TEXT",
+    )?;
+    ensure_col(
+        "territory_rollup_snapshots",
+        "intra_mun_sanitation_gap_ppm",
+        "ALTER TABLE territory_rollup_snapshots ADD COLUMN intra_mun_sanitation_gap_ppm INTEGER",
+    )?;
+    ensure_col(
+        "territory_rollup_snapshots",
+        "favela_sanitation_gap_ppm",
+        "ALTER TABLE territory_rollup_snapshots ADD COLUMN favela_sanitation_gap_ppm INTEGER",
     )?;
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_qsa_contractor_partner_unique

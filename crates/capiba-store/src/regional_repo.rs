@@ -21,7 +21,44 @@ use crate::ledger_repo::utc_now_iso;
 use crate::sql_db::{CivicSqlDb, SqlParam};
 
 pub const DEFAULT_MACROREGION_MESH_ID: &str = "ibge_macro_5";
+pub const MESH_KIND_RM_RIDE: &str = "rm_ride";
+pub const MESH_KIND_SUS_CIR: &str = "sus_cir";
+pub const MESH_KIND_MUNIC_CONSORTIA: &str = "munic_consortia";
 pub const MAX_CLOSURE_DEPTH: usize = 15;
+
+#[must_use]
+pub fn is_transversal_mesh_kind(mesh_kind: &str) -> bool {
+    matches!(
+        mesh_kind.trim(),
+        MESH_KIND_RM_RIDE
+            | MESH_KIND_SUS_CIR
+            | MESH_KIND_MUNIC_CONSORTIA
+            | "transversal"
+            | "watershed"
+            | "metro"
+            | "sus_region"
+            | "consortium"
+    )
+}
+
+#[must_use]
+pub fn default_territory_level_for_mesh_kind(mesh_kind: &str) -> &'static str {
+    match mesh_kind.trim() {
+        MESH_KIND_RM_RIDE | "metro" => "metropolitan_region",
+        MESH_KIND_SUS_CIR | "sus_region" => "health_region",
+        MESH_KIND_MUNIC_CONSORTIA | "consortium" => "intermunicipal_consortium",
+        "watershed" => "watershed_basin",
+        _ => "custom_zone",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransversalMeshGroupSeed {
+    pub group_id: String,
+    pub name: String,
+    pub ibge_code: Option<String>,
+    pub member_municipality_ids: Vec<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegionalMembershipSeed {
@@ -98,6 +135,10 @@ pub struct TerritoryRollupOut {
     pub sync_age_secs: Option<i64>,
     pub hysteresis_streak_epochs: i64,
     pub data_epoch_sha256: String,
+    #[serde(default)]
+    pub intra_mun_sanitation_gap_ppm: Option<i64>,
+    #[serde(default)]
+    pub favela_sanitation_gap_ppm: Option<i64>,
     pub computed_at: String,
 }
 
@@ -510,6 +551,76 @@ pub fn seed_macroregions_and_mesh_db(
     upsert_regional_mesh_db(db, &mesh, &memberships)
 }
 
+/// Upserts transversal Phase 2 regional meshes (`rm_ride`, `sus_cir`, `munic_consortia`) by
+/// creating any missing regional group territory nodes (`metropolitan_region`, `health_region`,
+/// `intermunicipal_consortium`) with `parent_id = NULL` and building `territory_closure`.
+pub fn seed_transversal_mesh_db(
+    db: &CivicSqlDb,
+    mesh: &RegionalMeshSeed,
+    groups: &[TransversalMeshGroupSeed],
+) -> StoreResult<usize> {
+    if !is_transversal_mesh_kind(&mesh.mesh_kind) {
+        return Err(StoreError::BadRequest(format!(
+            "mesh_kind transversal não suportado: '{}'. Esperado rm_ride, sus_cir ou munic_consortia.",
+            mesh.mesh_kind
+        )));
+    }
+    let level = default_territory_level_for_mesh_kind(&mesh.mesh_kind);
+    let now = utc_now_iso();
+    let v_from = if mesh.valid_from.trim().is_empty() {
+        "2024-01-01"
+    } else {
+        mesh.valid_from.trim()
+    };
+
+    db.in_transaction(|tx| {
+        for grp in groups {
+            let gid = grp.group_id.trim();
+            if gid.is_empty() {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
+                 VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (id) DO UPDATE SET
+                    name = excluded.name,
+                    ibge_code = COALESCE(excluded.ibge_code, territories.ibge_code)",
+                &[
+                    SqlParam::from(gid),
+                    SqlParam::from(level),
+                    SqlParam::from(grp.name.trim()),
+                    SqlParam::from(grp.ibge_code.as_deref()),
+                    SqlParam::from("{\"transversal_mesh\":true}"),
+                    SqlParam::from(now.as_str()),
+                ],
+            )?;
+        }
+        Ok(())
+    })?;
+
+    let mut memberships = Vec::new();
+    for grp in groups {
+        let gid = grp.group_id.trim();
+        if gid.is_empty() {
+            continue;
+        }
+        for mun_id in &grp.member_municipality_ids {
+            let cid = mun_id.trim();
+            if cid.is_empty() {
+                continue;
+            }
+            memberships.push(RegionalMembershipSeed {
+                parent_territory_id: gid.to_owned(),
+                child_territory_id: cid.to_owned(),
+                valid_from: v_from.to_owned(),
+                valid_to: mesh.valid_to.clone(),
+                source_sha256: String::new(),
+            });
+        }
+    }
+    upsert_regional_mesh_db(db, mesh, &memberships)
+}
+
 /// Deterministic SHA-256 of active regional memberships in `mesh_id` for `valid_year`.
 pub fn compute_membership_manifest_sha256_db(
     db: &CivicSqlDb,
@@ -555,13 +666,172 @@ pub fn compute_membership_manifest_sha256_db(
 
 fn level_topo_rank(level: &str) -> u8 {
     match level {
-        "immediate_region" => 0,
+        "immediate_region" | "health_region" | "intermunicipal_consortium" | "metropolitan_region" => {
+            0
+        }
         "intermediate_region" => 1,
         "state" => 2,
         "macroregion" => 3,
         "country" => 4,
         _ => 5,
     }
+}
+
+fn indicator_raw_to_ppm(val_x10000: i64) -> i64 {
+    // 100.0000% = 1_000_000 x10000 -> scale 1:1 to ppm (1_000_000 ppm = 100%)
+    let scaled = i128::from(val_x10000.max(0));
+    i64::try_from(scaled.clamp(0, 1_000_000)).unwrap_or(1_000_000)
+}
+
+fn is_favela_territory(name: &str, metadata_json: &str) -> bool {
+    let low_meta = metadata_json.to_ascii_lowercase();
+    let low_name = name.to_ascii_lowercase();
+    low_meta.contains("\"is_favela\":true")
+        || low_meta.contains("\"is_favela\": true")
+        || low_meta.contains("favela")
+        || low_meta.contains("aglomerado_subnormal")
+        || low_meta.contains("comunidade_urbana")
+        || low_name.contains("favela")
+        || low_name.contains("aglomerado subnormal")
+}
+
+/// Computes `(intra_mun_sanitation_gap_ppm, favela_sanitation_gap_ppm)` purely in integer `i128`
+/// from direct `intra_mun_sanitation_gap_ppm` / `favela_sanitation_gap_ppm` indicators or from
+/// sub-municipal sanitation indicators (`saneamento_adequado_pct`, `agua_encanada_pct`, etc.)
+/// across `leaf_ids`.
+pub(crate) fn compute_intersectional_sanitation_gaps_db(
+    db: &CivicSqlDb,
+    leaf_ids: &[&str],
+    valid_year: i64,
+) -> StoreResult<(Option<i64>, Option<i64>)> {
+    if leaf_ids.is_empty() {
+        return Ok((None, None));
+    }
+    let leaf_set: BTreeSet<&str> = leaf_ids.iter().copied().collect();
+
+    // 1. Check for pre-computed intersectional scalars persisted on leaf municipalities
+    let precomputed_intra = load_indicator_map_at_or_before_year(
+        db,
+        "intra_mun_sanitation_gap_ppm",
+        valid_year,
+        false,
+    )?;
+    let precomputed_favela = load_indicator_map_at_or_before_year(
+        db,
+        "favela_sanitation_gap_ppm",
+        valid_year,
+        false,
+    )?;
+    let mut direct_intra_max: Option<i64> = None;
+    let mut direct_favela_max: Option<i64> = None;
+    for lid in leaf_ids {
+        if let Some(&v) = precomputed_intra.get(*lid) {
+            let ppm = i64::try_from((i128::from(v.max(0)) / 10_000_i128).clamp(0, 1_000_000))
+                .unwrap_or(1_000_000);
+            direct_intra_max = Some(direct_intra_max.map_or(ppm, |cur| cur.max(ppm)));
+        }
+        if let Some(&v) = precomputed_favela.get(*lid) {
+            let ppm = i64::try_from((i128::from(v.max(0)) / 10_000_i128).clamp(0, 1_000_000))
+                .unwrap_or(1_000_000);
+            direct_favela_max = Some(direct_favela_max.map_or(ppm, |cur| cur.max(ppm)));
+        }
+    }
+
+    // 2. Compute from sub-municipal sanitation indicators when direct scalars are absent
+    let mun_sanitation = load_indicator_map_at_or_before_year(
+        db,
+        "saneamento_adequado_pct",
+        valid_year,
+        false,
+    )?;
+    let sub_rows = db.query_rows(
+        "WITH RECURSIVE sub_tree(sub_id, mun_id, depth) AS (
+            SELECT c.id, p.id, 1
+            FROM territories c
+            JOIN territories p ON p.id = c.parent_id
+            WHERE p.level = 'municipality'
+              AND c.level IN ('rpa_or_district', 'neighborhood', 'census_tract', 'custom_zone')
+            UNION ALL
+            SELECT c.id, st.mun_id, st.depth + 1
+            FROM territories c
+            JOIN sub_tree st ON c.parent_id = st.sub_id
+            WHERE st.depth < 6
+              AND c.level IN ('rpa_or_district', 'neighborhood', 'census_tract', 'custom_zone')
+        )
+        SELECT st.mun_id, t.id AS sub_id, t.name, t.metadata_json,
+               ti.metric_key, ti.metric_value_x10000, ti.reference_year
+        FROM sub_tree st
+        JOIN territories t ON t.id = st.sub_id
+        JOIN territory_indicators ti ON ti.territory_id = t.id
+        WHERE ti.metric_key IN ('saneamento_adequado_pct', 'agua_encanada_pct', 'esgotamento_sanitario_pct')
+          AND ti.reference_year <= ?1
+        ORDER BY st.mun_id ASC, t.id ASC, ti.reference_year DESC",
+        &[SqlParam::from(valid_year)],
+    )?;
+
+    let mut per_mun_sub: BTreeMap<String, BTreeMap<String, (i64, bool)>> = BTreeMap::new();
+    for r in sub_rows {
+        let mun_id: String = r.get_by_name("mun_id")?;
+        if !leaf_set.contains(mun_id.as_str()) {
+            continue;
+        }
+        let sub_id: String = r.get_by_name("sub_id")?;
+        let sub_name: String = r.get_by_name("name")?;
+        let meta_json: String = r.get_by_name("metadata_json")?;
+        let metric_key: String = r.get_by_name("metric_key")?;
+        let val_x10k: i64 = r.get_by_name("metric_value_x10000")?;
+        let is_fav = is_favela_territory(&sub_name, &meta_json);
+        let mun_entry = per_mun_sub.entry(mun_id).or_default();
+        if !mun_entry.contains_key(&sub_id) || metric_key == "saneamento_adequado_pct" {
+            mun_entry.insert(sub_id, (indicator_raw_to_ppm(val_x10k), is_fav));
+        }
+    }
+
+    let mut computed_intra_max: Option<i64> = None;
+    let mut computed_favela_max: Option<i64> = None;
+    for (mun_id, sub_map) in &per_mun_sub {
+        if sub_map.len() >= 2 {
+            let mut min_ppm = i64::MAX;
+            let mut max_ppm = i64::MIN;
+            for (ppm, _) in sub_map.values() {
+                min_ppm = min_ppm.min(*ppm);
+                max_ppm = max_ppm.max(*ppm);
+            }
+            let gap = (max_ppm - min_ppm).clamp(0, 1_000_000);
+            computed_intra_max = Some(computed_intra_max.map_or(gap, |cur| cur.max(gap)));
+        }
+
+        let mut fav_sum: i128 = 0;
+        let mut fav_cnt: i128 = 0;
+        let mut non_fav_sum: i128 = 0;
+        let mut non_fav_cnt: i128 = 0;
+        for (ppm, is_fav) in sub_map.values() {
+            if *is_fav {
+                fav_sum += i128::from(*ppm);
+                fav_cnt += 1;
+            } else {
+                non_fav_sum += i128::from(*ppm);
+                non_fav_cnt += 1;
+            }
+        }
+        if fav_cnt > 0 {
+            let fav_avg = (fav_sum + fav_cnt / 2) / fav_cnt;
+            let baseline_ppm = if non_fav_cnt > 0 {
+                (non_fav_sum + non_fav_cnt / 2) / non_fav_cnt
+            } else if let Some(&mun_raw) = mun_sanitation.get(mun_id) {
+                i128::from(indicator_raw_to_ppm(mun_raw))
+            } else {
+                fav_avg
+            };
+            let fav_gap = i64::try_from((baseline_ppm - fav_avg).clamp(0, 1_000_000)).unwrap_or(0);
+            computed_favela_max = Some(computed_favela_max.map_or(fav_gap, |cur| cur.max(fav_gap)));
+        }
+    }
+
+    Ok((
+        direct_intra_max.or(computed_intra_max),
+        direct_favela_max.or(computed_favela_max),
+    ))
 }
 
 fn provenance_source_for_extensive_metric(metric_code: &str) -> Option<&'static str> {
@@ -1259,6 +1529,8 @@ pub fn recompute_regional_rollups_from_leaves_db(
             | (if env.coverage_regression_alert { 4 } else { 0 })
             | (if eff_is_provisional { 8 } else { 0 });
         let packed_byte = i64::from(decision.level1_cue.pack());
+        let (intra_mun_sanitation_gap_ppm, favela_sanitation_gap_ppm) =
+            compute_intersectional_sanitation_gaps_db(db, &leaf_refs, valid_year)?;
 
         snapshots.push(TerritoryRollupOut {
             mesh_id: mesh_id.to_owned(),
@@ -1307,6 +1579,8 @@ pub fn recompute_regional_rollups_from_leaves_db(
             sync_age_secs,
             hysteresis_streak_epochs: eff_streak,
             data_epoch_sha256,
+            intra_mun_sanitation_gap_ppm,
+            favela_sanitation_gap_ppm,
             computed_at: now.clone(),
         });
     }
@@ -1323,7 +1597,8 @@ pub fn recompute_regional_rollups_from_leaves_db(
                     kish_deff_ppm, n_eff, fde_u8, lpa2v_mu, lpa2v_lambda, flags_bitmask,
                     level1_packed_byte, algedonic_global, algedonic_interior, algedonic_rgi_cluster,
                     is_provisional, local_membership_manifest_sha256, synced_frost_manifest_sha256,
-                    sync_age_secs, hysteresis_streak_epochs, data_epoch_sha256, computed_at
+                    sync_age_secs, hysteresis_streak_epochs, data_epoch_sha256,
+                    intra_mun_sanitation_gap_ppm, favela_sanitation_gap_ppm, computed_at
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
                     ?6, ?7, ?8, ?9, ?10,
@@ -1333,7 +1608,8 @@ pub fn recompute_regional_rollups_from_leaves_db(
                     ?26, ?27, ?28, ?29, ?30, ?31,
                     ?32, ?33, ?34, ?35,
                     ?36, ?37, ?38,
-                    ?39, ?40, ?41, ?42
+                    ?39, ?40, ?41,
+                    ?42, ?43, ?44
                  )
                  ON CONFLICT (mesh_id, territory_id, valid_year, metric_code) DO UPDATE SET
                     territory_level = excluded.territory_level,
@@ -1373,6 +1649,8 @@ pub fn recompute_regional_rollups_from_leaves_db(
                     sync_age_secs = excluded.sync_age_secs,
                     hysteresis_streak_epochs = excluded.hysteresis_streak_epochs,
                     data_epoch_sha256 = excluded.data_epoch_sha256,
+                    intra_mun_sanitation_gap_ppm = excluded.intra_mun_sanitation_gap_ppm,
+                    favela_sanitation_gap_ppm = excluded.favela_sanitation_gap_ppm,
                     computed_at = excluded.computed_at
                  WHERE NOT (
                     territory_rollup_snapshots.is_provisional = 0
@@ -1422,6 +1700,8 @@ pub fn recompute_regional_rollups_from_leaves_db(
                     SqlParam::from(snap.sync_age_secs),
                     SqlParam::from(snap.hysteresis_streak_epochs),
                     SqlParam::from(snap.data_epoch_sha256.as_str()),
+                    SqlParam::from(snap.intra_mun_sanitation_gap_ppm),
+                    SqlParam::from(snap.favela_sanitation_gap_ppm),
                     SqlParam::from(snap.computed_at.as_str()),
                 ],
             )?;
@@ -1565,6 +1845,8 @@ pub fn get_region_rollup_db(
         sync_age_secs: r.get_by_name("sync_age_secs")?,
         hysteresis_streak_epochs: r.get_by_name("hysteresis_streak_epochs")?,
         data_epoch_sha256: r.get_by_name("data_epoch_sha256")?,
+        intra_mun_sanitation_gap_ppm: r.get_by_name("intra_mun_sanitation_gap_ppm")?,
+        favela_sanitation_gap_ppm: r.get_by_name("favela_sanitation_gap_ppm")?,
         computed_at: r.get_by_name("computed_at")?,
     }))
 }
@@ -1644,6 +1926,234 @@ pub fn get_region_drilldown_db(
         rollup,
         children,
     }))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IntersectionalSanitationGapsOut {
+    pub territory_id: String,
+    pub valid_year: i64,
+    pub intra_mun_sanitation_gap_ppm: Option<i64>,
+    pub favela_sanitation_gap_ppm: Option<i64>,
+}
+
+/// Computes intersectional sanitation gap scalars `(intra_mun_sanitation_gap_ppm, favela_sanitation_gap_ppm)`
+/// for either a leaf municipality or a regional ancestor via `territory_closure`.
+pub fn get_territory_intersectional_sanitation_gaps_db(
+    db: &CivicSqlDb,
+    territory_id: &str,
+    valid_year: i64,
+) -> StoreResult<IntersectionalSanitationGapsOut> {
+    let leaf_rows = db.query_rows(
+        "SELECT DISTINCT leaf.id
+         FROM territories leaf
+         WHERE (leaf.id = ?1 AND leaf.level = 'municipality')
+            OR EXISTS (
+                SELECT 1 FROM territory_closure tc
+                WHERE tc.ancestor_id = ?1
+                  AND tc.descendant_id = leaf.id
+                  AND leaf.level = 'municipality'
+            )",
+        &[SqlParam::from(territory_id)],
+    )?;
+    let leaf_ids: Vec<String> = leaf_rows
+        .into_iter()
+        .filter_map(|r| r.get_by_name::<String>("id").ok())
+        .collect();
+    let leaf_refs: Vec<&str> = leaf_ids.iter().map(String::as_str).collect();
+    let (intra_mun_sanitation_gap_ppm, favela_sanitation_gap_ppm) =
+        compute_intersectional_sanitation_gaps_db(db, &leaf_refs, valid_year)?;
+    Ok(IntersectionalSanitationGapsOut {
+        territory_id: String::from(territory_id),
+        valid_year,
+        intra_mun_sanitation_gap_ppm,
+        favela_sanitation_gap_ppm,
+    })
+}
+
+/// Supported inter-municipal flow taxonomies for `territory_flows` (`REGIC 2018`, `DATASUS SIH OD`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerritoryFlowKind {
+    Regic2018,
+    DatasusSihOd,
+    Commuting,
+    ConsortiumHub,
+    WatershedFlow,
+}
+
+impl TerritoryFlowKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Regic2018 => "regic_2018",
+            Self::DatasusSihOd => "datasus_sih_od",
+            Self::Commuting => "commuting",
+            Self::ConsortiumHub => "consortium_hub",
+            Self::WatershedFlow => "watershed_flow",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> StoreResult<Self> {
+        match raw.trim() {
+            "regic_2018" | "REGIC2018" => Ok(Self::Regic2018),
+            "datasus_sih_od" => Ok(Self::DatasusSihOd),
+            "commuting" => Ok(Self::Commuting),
+            "consortium_hub" => Ok(Self::ConsortiumHub),
+            "watershed_flow" => Ok(Self::WatershedFlow),
+            other => Err(StoreError::BadRequest(format!(
+                "flow_kind inválido para territory_flows: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerritoryFlowInput {
+    pub flow_kind: TerritoryFlowKind,
+    pub origin_territory_id: String,
+    pub destination_territory_id: String,
+    pub reference_year: i64,
+    pub flow_count: i64,
+    pub flow_value_x10000: i64,
+    pub flow_share_ppm: i64,
+    pub policy_domain_code: Option<String>,
+    pub source_name: String,
+    pub metadata_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerritoryFlowOut {
+    pub id: i64,
+    pub flow_kind: TerritoryFlowKind,
+    pub origin_territory_id: String,
+    pub origin_name: String,
+    pub destination_territory_id: String,
+    pub destination_name: String,
+    pub reference_year: i64,
+    pub flow_count: i64,
+    pub flow_value_x10000: i64,
+    pub flow_share_ppm: i64,
+    pub policy_domain_code: Option<String>,
+    pub source_name: String,
+    pub metadata_json: String,
+    pub updated_at: String,
+}
+
+/// Persists or updates inter-municipal flows (`REGIC 2018`, `DATASUS SIH OD`, `commuting`, etc.).
+pub fn upsert_territory_flows_db(
+    db: &CivicSqlDb,
+    flows: &[TerritoryFlowInput],
+) -> StoreResult<usize> {
+    if flows.is_empty() {
+        return Ok(0);
+    }
+    let now = utc_now_iso();
+    for f in flows {
+        if f.flow_count < 0 || f.flow_share_ppm < 0 {
+            return Err(StoreError::BadRequest(String::from(
+                "flow_count e flow_share_ppm não podem ser negativos.",
+            )));
+        }
+        if f.origin_territory_id.trim().is_empty() || f.destination_territory_id.trim().is_empty() {
+            return Err(StoreError::BadRequest(String::from(
+                "origin_territory_id e destination_territory_id são obrigatórios.",
+            )));
+        }
+    }
+    db.in_transaction(|tx| {
+        let mut count = 0usize;
+        for f in flows {
+            let meta = f
+                .metadata_json
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("{}");
+            tx.execute(
+                "INSERT INTO territory_flows (
+                    flow_kind, origin_territory_id, destination_territory_id, reference_year,
+                    flow_count, flow_value_x10000, flow_share_ppm, policy_domain_code,
+                    source_name, metadata_json, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT (flow_kind, origin_territory_id, destination_territory_id, reference_year, source_name)
+                 DO UPDATE SET
+                    flow_count = excluded.flow_count,
+                    flow_value_x10000 = excluded.flow_value_x10000,
+                    flow_share_ppm = excluded.flow_share_ppm,
+                    policy_domain_code = excluded.policy_domain_code,
+                    metadata_json = excluded.metadata_json,
+                    updated_at = excluded.updated_at",
+                &[
+                    SqlParam::from(f.flow_kind.as_str()),
+                    SqlParam::from(f.origin_territory_id.trim()),
+                    SqlParam::from(f.destination_territory_id.trim()),
+                    SqlParam::from(f.reference_year),
+                    SqlParam::from(f.flow_count),
+                    SqlParam::from(f.flow_value_x10000),
+                    SqlParam::from(f.flow_share_ppm),
+                    SqlParam::from(f.policy_domain_code.as_deref()),
+                    SqlParam::from(f.source_name.trim()),
+                    SqlParam::from(meta),
+                    SqlParam::from(now.as_str()),
+                ],
+            )?;
+            count += 1;
+        }
+        Ok(count)
+    })
+}
+
+/// Lists incoming/outgoing inter-municipal flows involving `territory_id` (optionally filtered by kind/year).
+pub fn list_territory_flows_db(
+    db: &CivicSqlDb,
+    territory_id: &str,
+    flow_kind: Option<TerritoryFlowKind>,
+    reference_year: Option<i64>,
+) -> StoreResult<Vec<TerritoryFlowOut>> {
+    let mut sql = String::from(
+        "SELECT tf.id, tf.flow_kind, tf.origin_territory_id, orig.name AS origin_name,
+                tf.destination_territory_id, dest.name AS destination_name,
+                tf.reference_year, tf.flow_count, tf.flow_value_x10000, tf.flow_share_ppm,
+                tf.policy_domain_code, tf.source_name, tf.metadata_json, tf.updated_at
+         FROM territory_flows tf
+         JOIN territories orig ON orig.id = tf.origin_territory_id
+         JOIN territories dest ON dest.id = tf.destination_territory_id
+         WHERE (tf.origin_territory_id = ?1 OR tf.destination_territory_id = ?1)",
+    );
+    let mut bind = vec![SqlParam::from(territory_id)];
+    let mut idx = 2usize;
+    if let Some(fk) = flow_kind {
+        sql.push_str(&format!(" AND tf.flow_kind = ?{idx}"));
+        bind.push(SqlParam::from(fk.as_str()));
+        idx += 1;
+    }
+    if let Some(yr) = reference_year {
+        sql.push_str(&format!(" AND tf.reference_year = ?{idx}"));
+        bind.push(SqlParam::from(yr));
+    }
+    sql.push_str(" ORDER BY tf.flow_share_ppm DESC, tf.flow_count DESC, tf.id ASC");
+    let rows = db.query_rows(&sql, &bind)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let fk_raw: String = r.get_by_name("flow_kind")?;
+        out.push(TerritoryFlowOut {
+            id: r.get_by_name("id")?,
+            flow_kind: TerritoryFlowKind::parse_str(&fk_raw)?,
+            origin_territory_id: r.get_by_name("origin_territory_id")?,
+            origin_name: r.get_by_name("origin_name")?,
+            destination_territory_id: r.get_by_name("destination_territory_id")?,
+            destination_name: r.get_by_name("destination_name")?,
+            reference_year: r.get_by_name("reference_year")?,
+            flow_count: r.get_by_name("flow_count")?,
+            flow_value_x10000: r.get_by_name("flow_value_x10000")?,
+            flow_share_ppm: r.get_by_name("flow_share_ppm")?,
+            policy_domain_code: r.get_by_name("policy_domain_code")?,
+            source_name: r.get_by_name("source_name")?,
+            metadata_json: r.get_by_name("metadata_json")?,
+            updated_at: r.get_by_name("updated_at")?,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2032,5 +2542,130 @@ mod tests {
             .expect("mte rgi");
         assert_eq!(mte_rgi.n_known, 2);
         assert_eq!(mte_rgi.num_sum_text, "2");
+    }
+
+    #[test]
+    fn transversal_meshes_flows_and_intersectional_sanitation_gaps_persist_in_i128() {
+        let db = CivicSqlDb::open_sqlite(std::path::Path::new(":memory:")).expect("open mem");
+        db.init_schema().expect("schema");
+        let now = "2026-12-08T00:00:00Z";
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                    ('br-pe', NULL, 'state', 'Pernambuco', '26', '{}', ?1),
+                    ('br-pe-rec', 'br-pe', 'municipality', 'Recife', '2611606', '{}', ?1),
+                    ('br-pe-oli', 'br-pe', 'municipality', 'Olinda', '2609600', '{}', ?1),
+                    ('rec-bv', 'br-pe-rec', 'neighborhood', 'Boa Viagem', NULL, '{}', ?1),
+                    ('rec-coque', 'br-pe-rec', 'neighborhood', 'Coque', NULL, '{\"is_favela\":true}', ?1)",
+                &[SqlParam::from(now)],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                    ('br-pe-rec', 'populacao_total', 15000000000, 'hab', 2024, 'IBGE', ?1),
+                    ('br-pe-oli', 'populacao_total', 3500000000, 'hab', 2024, 'IBGE', ?1),
+                    ('br-pe-rec', 'saneamento_adequado_pct', 700000, '%', 2024, 'SNIS', ?1),
+                    ('br-pe-oli', 'saneamento_adequado_pct', 600000, '%', 2024, 'SNIS', ?1),
+                    ('rec-bv', 'saneamento_adequado_pct', 900000, '%', 2024, 'Censo', ?1),
+                    ('rec-coque', 'saneamento_adequado_pct', 300000, '%', 2024, 'Censo', ?1)",
+                &[SqlParam::from(now)],
+            )?;
+            Ok(())
+        })
+        .expect("seed transversal");
+
+        // 1. Seed transversal meshes rm_ride, sus_cir, munic_consortia
+        for (mesh_id, kind, group_id, name) in [
+            ("rm_recife", MESH_KIND_RM_RIDE, "rm-pe-recife", "RM Recife"),
+            ("sus_cir_pe", MESH_KIND_SUS_CIR, "cir-pe-01", "CIR I Pernambuco"),
+            ("munic_cons_pe", MESH_KIND_MUNIC_CONSORTIA, "cons-pe-rmr", "Consórcio RMR"),
+        ] {
+            let cnt = seed_transversal_mesh_db(
+                &db,
+                &RegionalMeshSeed {
+                    mesh_id: String::from(mesh_id),
+                    mesh_kind: String::from(kind),
+                    vintage_year: 2024,
+                    valid_from: String::from("2024-01-01"),
+                    valid_to: None,
+                    is_exact_partition: false,
+                    source_name: String::from("IBGE_MUNIC"),
+                },
+                &[TransversalMeshGroupSeed {
+                    group_id: String::from(group_id),
+                    name: String::from(name),
+                    ibge_code: None,
+                    member_municipality_ids: vec![
+                        String::from("br-pe-rec"),
+                        String::from("br-pe-oli"),
+                    ],
+                }],
+            )
+            .expect("seed transversal mesh");
+            assert_eq!(cnt, 2);
+        }
+
+        // 2. Rollup on sus_cir carries intra_mun_sanitation_gap_ppm (900k - 300k = 600_000) & favela_sanitation_gap_ppm (600_000)
+        let cir_snaps = recompute_regional_rollups_from_leaves_db(
+            &db,
+            "sus_cir_pe",
+            2024,
+            "saneamento_adequado_pct",
+            true,
+            None,
+            Some(0),
+        )
+        .expect("recompute sus_cir");
+        assert_eq!(cir_snaps.len(), 1);
+        assert_eq!(cir_snaps[0].intra_mun_sanitation_gap_ppm, Some(600_000));
+        assert_eq!(cir_snaps[0].favela_sanitation_gap_ppm, Some(600_000));
+
+        let fetched = get_region_rollup_db(&db, "sus_cir_pe", "cir-pe-01", 2024, "saneamento_adequado_pct")
+            .expect("get cir rollup")
+            .expect("some");
+        assert_eq!(fetched.intra_mun_sanitation_gap_ppm, Some(600_000));
+        assert_eq!(fetched.favela_sanitation_gap_ppm, Some(600_000));
+
+        let gaps = get_territory_intersectional_sanitation_gaps_db(&db, "br-pe-rec", 2024)
+            .expect("gaps");
+        assert_eq!(gaps.intra_mun_sanitation_gap_ppm, Some(600_000));
+        assert_eq!(gaps.favela_sanitation_gap_ppm, Some(600_000));
+
+        // 3. Inter-municipal flows (REGIC 2018 & DATASUS SIH OD)
+        let flow_n = upsert_territory_flows_db(
+            &db,
+            &[
+                TerritoryFlowInput {
+                    flow_kind: TerritoryFlowKind::Regic2018,
+                    origin_territory_id: String::from("br-pe-oli"),
+                    destination_territory_id: String::from("br-pe-rec"),
+                    reference_year: 2018,
+                    flow_count: 125_000,
+                    flow_value_x10000: 0,
+                    flow_share_ppm: 780_000,
+                    policy_domain_code: None,
+                    source_name: String::from("IBGE REGIC 2018"),
+                    metadata_json: None,
+                },
+                TerritoryFlowInput {
+                    flow_kind: TerritoryFlowKind::DatasusSihOd,
+                    origin_territory_id: String::from("br-pe-oli"),
+                    destination_territory_id: String::from("br-pe-rec"),
+                    reference_year: 2024,
+                    flow_count: 8_400,
+                    flow_value_x10000: 14_500_000_000,
+                    flow_share_ppm: 640_000,
+                    policy_domain_code: None,
+                    source_name: String::from("DATASUS SIH"),
+                    metadata_json: None,
+                },
+            ],
+        )
+        .expect("upsert flows");
+        assert_eq!(flow_n, 2);
+
+        let flows = list_territory_flows_db(&db, "br-pe-rec", Some(TerritoryFlowKind::Regic2018), None)
+            .expect("list flows");
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].flow_share_ppm, 780_000);
     }
 }

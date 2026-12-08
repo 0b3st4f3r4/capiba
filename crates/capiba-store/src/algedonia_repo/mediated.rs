@@ -14,9 +14,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    SignalReceiptOut, SubmitSignalInput, extract_entity_pubkeys_hex,
-    generate_protocol_code, resolve_municipality_id_sqlite,
-    select_primary_authority,
+    ContractSubjectTargetInput, SignalReceiptOut, SubmitSignalInput, extract_entity_pubkeys_hex,
+    generate_protocol_code, resolve_municipality_id_sqlite, select_primary_authority,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::append_event;
@@ -317,6 +316,10 @@ pub fn submit_mediated_signal(
         });
     }
 
+    let subj = super::normalize_target_subject_fields(
+        &ContractSubjectTargetInput::default(),
+        input.submit.facility_id.as_deref(),
+    )?;
     let (domain_code, sphere, managing_auth_id) = infer_dimensions_from_facility(
         &tx,
         input.submit.facility_id.as_deref(),
@@ -419,8 +422,10 @@ pub fn submit_mediated_signal(
             location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
             author_corroborate_nullifier, author_attest_nullifier, trust_tier,
             algedonic_score_x100, embargo_status, protective_embargo_until,
+            target_subject_kind, contract_id, contractor_id, contractor_cnpj,
+            cnpj_root_8, concession_id,
             created_at, updated_at, sla_due_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, 0, NULL, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, 0, NULL, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
         params![
             signal_id,
             protocol_code,
@@ -440,6 +445,12 @@ pub fn submit_mediated_signal(
             score_x100,
             embargo_status,
             protective_embargo_until,
+            subj.target_subject_kind,
+            subj.contract_id,
+            subj.contractor_id,
+            subj.contractor_cnpj,
+            subj.cnpj_root_8,
+            subj.concession_id,
             now_str,
             now_str,
             sla_due

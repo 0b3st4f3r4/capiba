@@ -87,11 +87,28 @@ CREATE TABLE IF NOT EXISTS authority_units (
             'comptroller_or_ombudsman',
             'audit_court',
             'tutelary_council',
-            'rights_or_policy_council'
+            'rights_or_policy_council',
+            'regulatory_agency',
+            'public_consortium',
+            'state_owned_enterprise',
+            'regional_sector_office',
+            'development_or_foment_entity',
+            'public_advocacy',
+            'security_or_penal_force',
+            'antitrust_or_consumer_body'
         )
     ),
     scope_level TEXT NOT NULL CHECK (
-        scope_level IN ('sub_municipal', 'municipal', 'state', 'federal')
+        scope_level IN (
+            'sub_municipal',
+            'municipal',
+            'state',
+            'federal',
+            'regional_sectoral',
+            'intermunicipal',
+            'metropolitan_ride',
+            'macro_regional'
+        )
     ),
     can_receive_direct_dispatch INTEGER NOT NULL DEFAULT 1 CHECK (
         can_receive_direct_dispatch IN (0, 1)
@@ -99,6 +116,7 @@ CREATE TABLE IF NOT EXISTS authority_units (
     escalation_target_id TEXT REFERENCES authority_units(id) ON DELETE SET NULL,
     sla_days INTEGER NOT NULL DEFAULT 15 CHECK (sla_days > 0),
     policy_domain_code TEXT,
+    institution_taxonomy_code TEXT,
     official_channels_json TEXT NOT NULL DEFAULT '{}',
     active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
     created_at TEXT NOT NULL
@@ -175,7 +193,16 @@ CREATE TABLE IF NOT EXISTS competence_routing_rules (
     ),
     target_unit_kind TEXT NOT NULL,
     target_scope_level TEXT NOT NULL CHECK (
-        target_scope_level IN ('sub_municipal', 'municipal', 'state', 'federal')
+        target_scope_level IN (
+            'sub_municipal',
+            'municipal',
+            'state',
+            'federal',
+            'regional_sectoral',
+            'intermunicipal',
+            'metropolitan_ride',
+            'macro_regional'
+        )
     ),
     authority_unit_id TEXT REFERENCES authority_units(id) ON DELETE CASCADE,
     raci_role TEXT NOT NULL CHECK (
@@ -329,6 +356,19 @@ CREATE TABLE IF NOT EXISTS algedonic_signals (
         )
     ),
     protective_embargo_until TEXT,
+    target_subject_kind TEXT NOT NULL DEFAULT 'public_service' CHECK (
+        target_subject_kind IN (
+            'public_service',
+            'public_facility',
+            'public_contract',
+            'concession_operator'
+        )
+    ),
+    contract_id TEXT,
+    contractor_id TEXT,
+    contractor_cnpj TEXT,
+    cnpj_root_8 TEXT,
+    concession_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     sla_due_at TEXT
@@ -339,6 +379,10 @@ CREATE INDEX IF NOT EXISTS idx_signals_territory_domain
 CREATE INDEX IF NOT EXISTS idx_signals_primary_tier
     ON algedonic_signals(primary_authority_unit_id, trust_tier);
 CREATE INDEX IF NOT EXISTS idx_signals_score ON algedonic_signals(algedonic_score_x100 DESC);
+CREATE INDEX IF NOT EXISTS idx_signals_subject_kind
+    ON algedonic_signals(target_subject_kind, trust_tier);
+CREATE INDEX IF NOT EXISTS idx_signals_contract ON algedonic_signals(contract_id);
+CREATE INDEX IF NOT EXISTS idx_signals_concession ON algedonic_signals(concession_id);
 
 -- 12. Destinatários RACI Cívicos por Sinal e Estágio (com trava anti-captura)
 CREATE TABLE IF NOT EXISTS signal_authority_targets (
@@ -614,11 +658,13 @@ CREATE TABLE IF NOT EXISTS contractors (
         )
     ),
     source_name TEXT NOT NULL,
+    cnpj_root_8 TEXT,
     metadata_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_contractors_name ON contractors(legal_name);
+CREATE INDEX IF NOT EXISTS idx_contractors_cnpj_root_8 ON contractors(cnpj_root_8);
 
 -- 21. Quadro Societário (QSA / Receita Federal) — schema pronto p/ detectar grupos que trocam de CNPJ
 CREATE TABLE IF NOT EXISTS contractor_partners_qsa (
@@ -1141,6 +1187,8 @@ CREATE TABLE IF NOT EXISTS territory_rollup_snapshots (
     sync_age_secs INTEGER,
     hysteresis_streak_epochs INTEGER NOT NULL DEFAULT 0,
     data_epoch_sha256 TEXT NOT NULL DEFAULT '',
+    intra_mun_sanitation_gap_ppm INTEGER,
+    favela_sanitation_gap_ppm INTEGER,
     computed_at TEXT NOT NULL,
     PRIMARY KEY (mesh_id, territory_id, valid_year, metric_code)
 );
@@ -1165,3 +1213,179 @@ CREATE INDEX IF NOT EXISTS idx_dead_drops_bucket_seq
     ON protected_signal_dead_drops(super_bucket, seq ASC);
 CREATE INDEX IF NOT EXISTS idx_dead_drops_super_bucket_seq
     ON protected_signal_dead_drops(super_bucket, bucket_seq ASC);
+
+-- 36. Fase 2: Malhas de Jurisdição Classe (ii) (Favelas, DSEIs/TIs, Quilombos, RESEX)
+CREATE TABLE IF NOT EXISTS authority_jurisdiction_meshes (
+    id TEXT PRIMARY KEY,
+    authority_unit_id TEXT NOT NULL REFERENCES authority_units(id) ON DELETE CASCADE,
+    mesh_kind TEXT NOT NULL CHECK (
+        mesh_kind IN (
+            'dsei_sesai',
+            'terra_indigena',
+            'quilombo',
+            'resex',
+            'favela_comunidade_urbana',
+            'rm_ride',
+            'sus_cir',
+            'munic_consortia',
+            'watershed_basin',
+            'biome',
+            'custom_jurisdiction'
+        )
+    ),
+    mesh_code TEXT NOT NULL DEFAULT '',
+    mesh_name TEXT NOT NULL DEFAULT '',
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+    policy_domain_code TEXT REFERENCES policy_domains(code) ON DELETE SET NULL,
+    raci_role TEXT NOT NULL DEFAULT 'primary_executor' CHECK (
+        raci_role IN (
+            'primary_executor',
+            'articulator_requester',
+            'legislative_oversight',
+            'legal_guarantor',
+            'audit_control',
+            'judicial_forum_ref'
+        )
+    ),
+    priority_order INTEGER NOT NULL DEFAULT 1,
+    excludes_municipal_prefecture INTEGER NOT NULL DEFAULT 0 CHECK (
+        excludes_municipal_prefecture IN (0, 1)
+    ),
+    source_name TEXT NOT NULL DEFAULT 'capiba_phase2',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_juris_meshes_territory
+    ON authority_jurisdiction_meshes(territory_id, mesh_kind);
+CREATE INDEX IF NOT EXISTS idx_auth_juris_meshes_authority
+    ON authority_jurisdiction_meshes(authority_unit_id);
+
+-- 37. Fase 2: Arestas de Rastro Fiscal Epistêmico (Causalidade estrita vs Agregação/Opacidade)
+CREATE TABLE IF NOT EXISTS fiscal_flow_edges (
+    id TEXT PRIMARY KEY,
+    source_node_type TEXT NOT NULL,
+    source_node_id TEXT NOT NULL,
+    target_node_type TEXT NOT NULL,
+    target_node_id TEXT NOT NULL,
+    edge_kind TEXT NOT NULL CHECK (
+        edge_kind IN (
+            'DeterministicKey',
+            'StructuralAffiliation',
+            'FungiblePool',
+            'OpaqueGap'
+        )
+    ),
+    weight_cents INTEGER NOT NULL CHECK (weight_cents >= 0),
+    fiscal_year INTEGER NOT NULL,
+    territory_id TEXT REFERENCES territories(id) ON DELETE CASCADE,
+    policy_domain_code TEXT REFERENCES policy_domains(code) ON DELETE SET NULL,
+    contract_id TEXT REFERENCES public_contracts(id) ON DELETE SET NULL,
+    cnpj_root_8 TEXT,
+    source_name TEXT NOT NULL,
+    evidence_ref TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_fiscal_flow_edges_territory_year
+    ON fiscal_flow_edges(territory_id, fiscal_year, edge_kind);
+CREATE INDEX IF NOT EXISTS idx_fiscal_flow_edges_source
+    ON fiscal_flow_edges(source_node_type, source_node_id);
+CREATE INDEX IF NOT EXISTS idx_fiscal_flow_edges_target
+    ON fiscal_flow_edges(target_node_type, target_node_id);
+CREATE INDEX IF NOT EXISTS idx_fiscal_flow_edges_cnpj_root
+    ON fiscal_flow_edges(cnpj_root_8);
+
+-- 38. Fase 2: Concessões Reguladas (Saneamento, Energia, Transporte, Resíduos)
+CREATE TABLE IF NOT EXISTS regulated_concessions (
+    id TEXT PRIMARY KEY,
+    concession_code TEXT NOT NULL DEFAULT '',
+    concession_name TEXT NOT NULL,
+    service_sector TEXT NOT NULL,
+    policy_domain_code TEXT NOT NULL REFERENCES policy_domains(code) ON DELETE RESTRICT,
+    contractor_id TEXT REFERENCES contractors(id) ON DELETE SET NULL,
+    operator_cnpj TEXT,
+    cnpj_root_8 TEXT,
+    operator_name TEXT NOT NULL,
+    granting_authority_id TEXT NOT NULL REFERENCES authority_units(id) ON DELETE RESTRICT,
+    regulator_authority_id TEXT NOT NULL REFERENCES authority_units(id) ON DELETE RESTRICT,
+    consumer_authority_id TEXT REFERENCES authority_units(id) ON DELETE SET NULL,
+    federative_sphere TEXT NOT NULL DEFAULT 'state' CHECK (
+        federative_sphere IN ('sub_municipal', 'municipal', 'state', 'federal')
+    ),
+    contract_start_date TEXT,
+    contract_end_date TEXT,
+    tariff_index_code TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (
+        status IN ('active', 'suspended', 'terminated', 'expired')
+    ),
+    source_name TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_regulated_concessions_domain_status
+    ON regulated_concessions(policy_domain_code, status);
+CREATE INDEX IF NOT EXISTS idx_regulated_concessions_regulator
+    ON regulated_concessions(regulator_authority_id);
+CREATE INDEX IF NOT EXISTS idx_regulated_concessions_granting
+    ON regulated_concessions(granting_authority_id);
+CREATE INDEX IF NOT EXISTS idx_regulated_concessions_cnpj_root
+    ON regulated_concessions(cnpj_root_8);
+
+-- 39. Fase 2: Vínculo Município × Concessão Regulada
+CREATE TABLE IF NOT EXISTS municipality_concessions (
+    concession_id TEXT NOT NULL REFERENCES regulated_concessions(id) ON DELETE CASCADE,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+    policy_domain_code TEXT NOT NULL REFERENCES policy_domains(code) ON DELETE RESTRICT,
+    effective_from TEXT NOT NULL DEFAULT '2020-01-01',
+    effective_to TEXT,
+    delegation_kind TEXT NOT NULL DEFAULT 'concession' CHECK (
+        delegation_kind IN ('concession', 'permission', 'program_contract', 'ppp', 'regional_block')
+    ),
+    source_name TEXT NOT NULL DEFAULT 'capiba_phase2',
+    PRIMARY KEY (concession_id, territory_id, policy_domain_code)
+);
+
+CREATE INDEX IF NOT EXISTS idx_municipality_concessions_territory
+    ON municipality_concessions(territory_id, policy_domain_code);
+
+-- 40. Fase 2: Territórios-Alvo de Contratos Regionais/Consórcios/Federais Locais
+CREATE TABLE IF NOT EXISTS contract_target_territories (
+    contract_id TEXT NOT NULL REFERENCES public_contracts(id) ON DELETE CASCADE,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+    allocation_share_ppm INTEGER NOT NULL DEFAULT 1000000 CHECK (
+        allocation_share_ppm BETWEEN 0 AND 1000000
+    ),
+    source_name TEXT NOT NULL DEFAULT 'capiba_phase2',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (contract_id, territory_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_contract_target_territories_territory
+    ON contract_target_territories(territory_id);
+
+-- 41. Fase 2: Fluxos Intermunicipais (IBGE REGIC 2018 & DATASUS SIH/SUS Origem x Destino)
+CREATE TABLE IF NOT EXISTS territory_flows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    flow_kind TEXT NOT NULL CHECK (
+        flow_kind IN ('regic_2018', 'datasus_sih_od', 'commuting', 'consortium_hub', 'watershed_flow')
+    ),
+    origin_territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+    destination_territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+    reference_year INTEGER NOT NULL,
+    flow_count INTEGER NOT NULL DEFAULT 0 CHECK (flow_count >= 0),
+    flow_value_x10000 INTEGER NOT NULL DEFAULT 0,
+    flow_share_ppm INTEGER NOT NULL DEFAULT 0 CHECK (flow_share_ppm >= 0),
+    policy_domain_code TEXT REFERENCES policy_domains(code) ON DELETE SET NULL,
+    source_name TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    UNIQUE (flow_kind, origin_territory_id, destination_territory_id, reference_year, source_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_territory_flows_origin
+    ON territory_flows(origin_territory_id, flow_kind, reference_year);
+CREATE INDEX IF NOT EXISTS idx_territory_flows_dest
+    ON territory_flows(destination_territory_id, flow_kind, reference_year);

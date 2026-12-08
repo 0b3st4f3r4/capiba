@@ -20,7 +20,7 @@ use crate::algedonia_repo::{
     CommunityAttestationInput, CommunityAttestationReceipt, MediatedEntityProfileOut,
     MediatedSignalInput, OverdueReviewSweepOut, ReopenPrecheckOut, ReopenSignalInput,
     ReopenSignalReceipt, RetractSignalInput, RetractSignalReceipt, SignalDetailOut,
-    SignalReceiptOut, SignalSummaryOut, SubmitSignalInput,
+    SignalReceiptOut, SignalSummaryOut, SubmitSignalInput, SubmitSignalWithTargetInput,
 };
 use crate::auth_repo::{
     CitizenAccount, CompleteGovBrRegistrationInput, EligibilityResult, EmailOtpChallengeCreated,
@@ -28,10 +28,13 @@ use crate::auth_repo::{
     RegisterCitizenInput, TemporaryStayOut, TerritorialEligibilityPass, UpdateCitizenProfileInput,
 };
 use crate::capital_repo::{
-    ContractAuditOut, EquivocationCertificateOut, FieldAuditQuorumOut, LoaExecutionOut,
+    ContractAuditOut, EquivocationCertificateOut, FieldAuditQuorumOut, FiscalEdgeKind,
+    FiscalFlowEdgeInput, FiscalFlowEdgeOut, FiscalFlowSummaryOut, LoaExecutionOut,
     ParliamentaryAmendmentOut, QsaRiskAlertOut, RecordFieldAuditInput,
 };
-use crate::comparison_repo::{MunicipalityComparisonItem, StateOverviewOut};
+use crate::comparison_repo::{
+    DidThreeLevelResult, MunicipalityComparisonItem, StateOverviewOut,
+};
 use crate::error::StoreResult;
 use crate::federation_sync_repo::{
     ApplyFederatedEventOutcome, FederationOutboxEvent, FederationPeerRow,
@@ -48,9 +51,9 @@ use crate::reputation_repo::{
 };
 use crate::routing_repo::ResolvedTarget;
 use crate::territory_repo::{
-    AuthorityUnitOut, CatalogMunicipalityOut, CommunityOrgOut, MunicipalitySummaryOut,
-    OscRehabStateOut, PolicyDomainOut, PublicFacilityOut, TerritoryDossierOut, TerritoryOut,
-    TerritoryProvenanceReportOut, TopMandateOut,
+    AuthorityUnitOut, CatalogMunicipalityOut, CommunityOrgOut, ContractedSubjectsForTerritoryOut,
+    MunicipalitySummaryOut, OscRehabStateOut, PolicyDomainOut, PublicFacilityOut,
+    TerritoryDossierOut, TerritoryOut, TerritoryProvenanceReportOut, TopMandateOut,
 };
 use crate::vault_repo::{SealVaultInput, VaultSealReceiptOut, VaultVerificationOut};
 
@@ -345,6 +348,21 @@ pub trait TerritoryStorePort: Send + Sync {
         &'a self,
         territory_id: Option<&'a str>,
     ) -> BoxFuture<'a, StoreResult<usize>>;
+
+    fn list_contracted_subjects_for_territory<'a>(
+        &'a self,
+        territory_id: &'a str,
+        policy_domain_code: Option<&'a str>,
+    ) -> BoxFuture<'a, StoreResult<ContractedSubjectsForTerritoryOut>>;
+
+    fn evaluate_did_3_level_for_municipality<'a>(
+        &'a self,
+        territory_id: &'a str,
+        metric_key: &'a str,
+        pre_year: i64,
+        post_year: i64,
+        treated_territory_ids: &'a [String],
+    ) -> BoxFuture<'a, StoreResult<DidThreeLevelResult>>;
 }
 
 pub trait SignalStorePort: Send + Sync {
@@ -365,6 +383,12 @@ pub trait SignalStorePort: Send + Sync {
     fn submit_signal<'a>(
         &'a self,
         input: &'a SubmitSignalInput,
+        outbox_ctx: Option<&'a OutboxSignerContext>,
+    ) -> BoxFuture<'a, StoreResult<SignalReceiptOut>>;
+
+    fn submit_signal_with_target<'a>(
+        &'a self,
+        input: &'a SubmitSignalWithTargetInput,
         outbox_ctx: Option<&'a OutboxSignerContext>,
     ) -> BoxFuture<'a, StoreResult<SignalReceiptOut>>;
 
@@ -638,6 +662,24 @@ pub trait CapitalStorePort: Send + Sync {
         &'a self,
         territory_id: &'a str,
     ) -> BoxFuture<'a, StoreResult<TerritoryFiscalSummaryOut>>;
+
+    fn upsert_fiscal_flow_edge<'a>(
+        &'a self,
+        input: &'a FiscalFlowEdgeInput,
+    ) -> BoxFuture<'a, StoreResult<FiscalFlowEdgeOut>>;
+
+    fn list_fiscal_flow_edges<'a>(
+        &'a self,
+        territory_id: &'a str,
+        fiscal_year: Option<i64>,
+        edge_kind: Option<FiscalEdgeKind>,
+    ) -> BoxFuture<'a, StoreResult<Vec<FiscalFlowEdgeOut>>>;
+
+    fn summarize_fiscal_flow_edges<'a>(
+        &'a self,
+        territory_id: &'a str,
+        fiscal_year: Option<i64>,
+    ) -> BoxFuture<'a, StoreResult<FiscalFlowSummaryOut>>;
 }
 
 pub trait RehabGovernancePort: Send + Sync {

@@ -23,12 +23,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::algedonia_repo::{
-    COMMUNITY_QUORUM_THRESHOLD, CommunityAttestationInput,
-    CommunityAttestationReceipt,
-    MediatedSignalInput, OverdueReviewSweepOut, ReopenSignalInput,
-    ReopenSignalReceipt, RetractSignalInput, RetractSignalReceipt,
-    SignalReceiptOut, SignalTransitionAction, SubmitSignalInput,
-    assess_signal_vital_halt, community_attestation_message, ensure_valid_transition, generate_protocol_code, select_primary_authority, witness_issuer_bytes,
+    COMMUNITY_QUORUM_THRESHOLD, CommunityAttestationInput, CommunityAttestationReceipt,
+    ContractSubjectTargetInput, MediatedSignalInput, OverdueReviewSweepOut, ReopenSignalInput,
+    ReopenSignalReceipt, RetractSignalInput, RetractSignalReceipt, SignalReceiptOut,
+    SignalTransitionAction, SubmitSignalInput, SubmitSignalWithTargetInput,
+    assess_signal_vital_halt, community_attestation_message, ensure_valid_transition,
+    extract_cnpj_root_8, generate_protocol_code, normalize_target_subject_fields,
+    select_primary_authority, witness_issuer_bytes,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::{LedgerEntryOut, utc_now_iso};
@@ -474,10 +475,26 @@ pub(super) async fn pg_escalate_overdue_signal_tx<C: GenericClient + Sync>(
 
 
 
-pub(super) async fn pg_submit_signal(store: &PostgresCivicStore, input: &SubmitSignalInput,
-        outbox_ctx: Option<&OutboxSignerContext>,) -> StoreResult<SignalReceiptOut> {
+pub(super) async fn pg_submit_signal(
+    store: &PostgresCivicStore,
+    input: &SubmitSignalInput,
+    outbox_ctx: Option<&OutboxSignerContext>,
+) -> StoreResult<SignalReceiptOut> {
+    let wrapped = SubmitSignalWithTargetInput {
+        base: input.clone(),
+        subject: ContractSubjectTargetInput::default(),
+    };
+    pg_submit_signal_with_target(store, &wrapped, outbox_ctx).await
+}
+
+pub(super) async fn pg_submit_signal_with_target(
+    store: &PostgresCivicStore,
+    full_input: &SubmitSignalWithTargetInput,
+    outbox_ctx: Option<&OutboxSignerContext>,
+) -> StoreResult<SignalReceiptOut> {
     store.ensure_writable()?;
     let cfg = AlgedoniaConfig::default();
+    let input = &full_input.base;
     let clean_summary = sanitize_signal_text(&input.summary)?;
     if !(1..=5).contains(&input.severity) {
         return Err(StoreError::BadRequest(String::from(
@@ -493,17 +510,92 @@ pub(super) async fn pg_submit_signal(store: &PostgresCivicStore, input: &SubmitS
         )));
     }
 
+    let mut subj =
+        normalize_target_subject_fields(&full_input.subject, input.facility_id.as_deref())?;
+
     let mut client = store.client().await?;
     let tx = client
         .transaction()
         .await
         .map_err(|e| pg_err("submit_signal_tx", e))?;
 
+    let mut inferred_dom = input.policy_domain_code.clone();
+    let mut inferred_sph = input.federative_sphere.clone();
+    if let Some(ref cid) = subj.contract_id
+        && let Some(row) = tx
+            .query_opt(
+                "SELECT pc.contractor_id, c.cnpj, c.cnpj_root_8, pc.policy_domain_code, au.scope_level
+                 FROM public_contracts pc
+                 JOIN contractors c ON c.id = pc.contractor_id
+                 JOIN authority_units au ON au.id = pc.authority_unit_id
+                 WHERE pc.id = $1",
+                &[cid],
+            )
+            .await
+            .map_err(|e| pg_err("submit_signal_contract_enrich", e))?
+    {
+        let ctr_id: String = row.get(0);
+        let cnpj: String = row.get(1);
+        let root8: Option<String> = row.get(2);
+        let dom: String = row.get(3);
+        let scope_lvl: String = row.get(4);
+        if subj.contractor_id.is_none() {
+            subj.contractor_id = Some(ctr_id);
+        }
+        if subj.contractor_cnpj.is_none() {
+            subj.contractor_cnpj = Some(cnpj.clone());
+        }
+        if subj.cnpj_root_8.is_none() {
+            subj.cnpj_root_8 = root8.or_else(|| extract_cnpj_root_8(Some(&cnpj), None));
+        }
+        if inferred_dom.is_none() {
+            inferred_dom = Some(dom);
+        }
+        if inferred_sph.is_none() {
+            inferred_sph = Some(match scope_lvl.as_str() {
+                "sub_municipal" | "municipal" | "federal" | "state" => scope_lvl,
+                "macro_regional" => String::from("federal"),
+                _ => String::from("state"),
+            });
+        }
+    }
+    if let Some(ref conc_id) = subj.concession_id
+        && let Some(row) = tx
+            .query_opt(
+                "SELECT contractor_id, operator_cnpj, cnpj_root_8, policy_domain_code, federative_sphere
+                 FROM regulated_concessions WHERE id = $1",
+                &[conc_id],
+            )
+            .await
+            .map_err(|e| pg_err("submit_signal_concession_enrich", e))?
+    {
+        let ctr_id: Option<String> = row.get(0);
+        let cnpj: Option<String> = row.get(1);
+        let root8: Option<String> = row.get(2);
+        let dom: String = row.get(3);
+        let fed_sph: String = row.get(4);
+        if subj.contractor_id.is_none() {
+            subj.contractor_id = ctr_id;
+        }
+        if subj.contractor_cnpj.is_none() {
+            subj.contractor_cnpj = cnpj.clone();
+        }
+        if subj.cnpj_root_8.is_none() {
+            subj.cnpj_root_8 = root8.or_else(|| extract_cnpj_root_8(cnpj.as_deref(), None));
+        }
+        if inferred_dom.is_none() {
+            inferred_dom = Some(dom);
+        }
+        if inferred_sph.is_none() {
+            inferred_sph = Some(fed_sph);
+        }
+    }
+
     let (domain_code, sphere, managing_auth_id) = pg_infer_dimensions_from_facility(
         &tx,
         input.facility_id.as_deref(),
-        input.policy_domain_code.as_deref(),
-        input.federative_sphere.as_deref(),
+        inferred_dom.as_deref(),
+        inferred_sph.as_deref(),
     )
     .await?;
 
@@ -615,8 +707,10 @@ pub(super) async fn pg_submit_signal(store: &PostgresCivicStore, input: &SubmitS
             location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
             author_corroborate_nullifier, author_attest_nullifier, trust_tier,
             algedonic_score_x100, embargo_status, protective_embargo_until,
+            target_subject_kind, contract_id, contractor_id, contractor_cnpj,
+            cnpj_root_8, concession_id,
             created_at, updated_at, sla_due_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)",
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)",
         &[
             &signal_id,
             &protocol_code,
@@ -639,6 +733,12 @@ pub(super) async fn pg_submit_signal(store: &PostgresCivicStore, input: &SubmitS
             &score_x100,
             &embargo_status,
             &protective_embargo_until,
+            &subj.target_subject_kind,
+            &subj.contract_id,
+            &subj.contractor_id,
+            &subj.contractor_cnpj,
+            &subj.cnpj_root_8,
+            &subj.concession_id,
             &now_str,
             &now_str,
             &sla_due,
@@ -713,6 +813,12 @@ pub(super) async fn pg_submit_signal(store: &PostgresCivicStore, input: &SubmitS
             "reporter_pep_declared": input.reporter_pep_declared,
             "trust_tier": trust_tier,
             "burst_review_kind": burst_review_kind,
+            "target_subject_kind": subj.target_subject_kind,
+            "contract_id": subj.contract_id,
+            "contractor_id": subj.contractor_id,
+            "contractor_cnpj": subj.contractor_cnpj,
+            "cnpj_root_8": subj.cnpj_root_8,
+            "concession_id": subj.concession_id,
             "algedonic_score": score,
             "algedonic_score_x100": score_x100,
         }),
@@ -1784,6 +1890,47 @@ pub(super) async fn pg_submit_community_attestation(store: &PostgresCivicStore, 
 
     let quorum_count = valid_for_action.len();
     let pep_quorum_count = pep_issuers.len();
+    let mut quorum_required = COMMUNITY_QUORUM_THRESHOLD;
+    let mut quorum_kind = "citizen_witness_quorum";
+    if input.action_kind == "contest" {
+        let has_sector_council: bool = tx
+            .query_one(
+                "SELECT EXISTS(
+                    SELECT 1 FROM signal_authority_targets sat
+                    JOIN authority_units au ON au.id = sat.authority_unit_id
+                    WHERE sat.signal_id = $1 AND au.unit_kind = 'rights_or_policy_council'
+                )",
+                &[&input.signal_id],
+            )
+            .await
+            .map_err(|e| pg_err("attest_has_council", e))?
+            .get(0);
+        let has_s3_div: bool = tx
+            .query_one(
+                "SELECT EXISTS(
+                    SELECT 1 FROM algedonic_signals s
+                    JOIN field_audits_s3star fa ON (
+                        (s.contract_id IS NOT NULL AND fa.contract_id = s.contract_id)
+                        OR (s.facility_id IS NOT NULL AND fa.facility_id = s.facility_id)
+                    )
+                    WHERE s.id = $1
+                      AND fa.finding_status IN ('irregularity_found', 'access_denied')
+                )",
+                &[&input.signal_id],
+            )
+            .await
+            .map_err(|e| pg_err("attest_has_s3", e))?
+            .get(0);
+        let bypass = crate::routing_repo::evaluate_cooptation_bypass_rule(
+            has_sector_council,
+            has_s3_div,
+            quorum_count,
+        );
+        if bypass.elevate_to_state_mp_immediately {
+            quorum_required = 1;
+            quorum_kind = "cooptation_bypass_s3_divergence";
+        }
+    }
     let mut transitioned = false;
     let mut new_tier = current_tier;
     let mut ledger_entry = None;
@@ -1791,7 +1938,7 @@ pub(super) async fn pg_submit_community_attestation(store: &PostgresCivicStore, 
     let current_issuer_bytes =
         witness_issuer_bytes(norm_nullifier, &norm_pk).unwrap_or(pk_arr);
     if !equivocating_issuers.contains(&current_issuer_bytes)
-        && quorum_count >= COMMUNITY_QUORUM_THRESHOLD
+        && quorum_count >= quorum_required
     {
         transitioned = true;
         if input.action_kind == "contest" {
@@ -1808,7 +1955,7 @@ pub(super) async fn pg_submit_community_attestation(store: &PostgresCivicStore, 
                 contested_auth,
                 sum_ref,
                 input.evidence_hash.as_deref(),
-                "citizen_witness_quorum",
+                quorum_kind,
                 quorum_count,
                 input.actor_pep_declared,
                 pep_quorum_count,
@@ -1858,7 +2005,7 @@ pub(super) async fn pg_submit_community_attestation(store: &PostgresCivicStore, 
         signal_id: input.signal_id.clone(),
         action_kind: input.action_kind.clone(),
         quorum_count,
-        quorum_required: COMMUNITY_QUORUM_THRESHOLD,
+        quorum_required,
         transitioned,
         new_trust_tier: new_tier,
         equivocation_detected,
@@ -2058,6 +2205,10 @@ pub(super) async fn pg_submit_mediated_signal(store: &PostgresCivicStore, input:
     let sev_i32 = i32::try_from(input.submit.severity).unwrap_or(3);
     let summary_ref = clean_summary.as_str();
     let null_opt: Option<&str> = None;
+    let subj = normalize_target_subject_fields(
+        &ContractSubjectTargetInput::default(),
+        input.submit.facility_id.as_deref(),
+    )?;
     tx.execute(
         "INSERT INTO algedonic_signals (
             id, protocol_code, territory_id, facility_id,
@@ -2067,8 +2218,10 @@ pub(super) async fn pg_submit_mediated_signal(store: &PostgresCivicStore, input:
             location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
             author_corroborate_nullifier, author_attest_nullifier, trust_tier,
             algedonic_score_x100, embargo_status, protective_embargo_until,
+            target_subject_kind, contract_id, contractor_id, contractor_cnpj,
+            cnpj_root_8, concession_id,
             created_at, updated_at, sla_due_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, 0, $15, $16, $17, $18, $19, $20, $21, $22, $23)",
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, 0, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)",
         &[
             &signal_id,
             &protocol_code,
@@ -2090,6 +2243,12 @@ pub(super) async fn pg_submit_mediated_signal(store: &PostgresCivicStore, input:
             &score_x100,
             &embargo_status,
             &protective_embargo_until,
+            &subj.target_subject_kind,
+            &subj.contract_id,
+            &subj.contractor_id,
+            &subj.contractor_cnpj,
+            &subj.cnpj_root_8,
+            &subj.concession_id,
             &now_str,
             &now_str,
             &sla_due,

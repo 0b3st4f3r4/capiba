@@ -19,14 +19,16 @@ use uuid::Uuid;
 
 use crate::capital_repo::{
     CONTRACT_TAIL_QUANTILE_KEYS, CORROBORATED_TIERS, ContractAuditOut, ContractFacilityRef,
-    ContractTailQuantilesOut, EquivocationCertificateOut, FieldAuditQuorumOut, LoaExecutionOut,
+    ContractTailQuantilesOut, EquivocationCertificateOut, FieldAuditQuorumOut, FiscalEdgeKind,
+    FiscalFlowEdgeInput, FiscalFlowEdgeOut, FiscalFlowSummaryOut, LoaExecutionOut,
     OversightUnitRef, ParliamentaryAmendmentOut, QsaRiskAlertOut, RawContractRow,
     RecordFieldAuditInput, S3STAR_CITIZEN_QUORUM, SignalCapitalContext, TailQuantileIndicatorRow,
     assemble_contract_audit_out, build_contract_tail_quantiles_from_rows, build_qsa_risk_alerts,
     cents_to_brl, collect_and_verify_s3star_witnesses, detect_s3star_reopen_reasons,
-    extract_audit_baseline_and_consumed_from_ledger, extract_contract_year, normalize_opt_str,
-    ppm_to_pct, reconcile_batch_s3star_witnesses, s3star_subject_key,
-    select_primary_tail_quantiles, validate_s3star_input,
+    extract_audit_baseline_and_consumed_from_ledger, extract_contract_year,
+    normalize_fiscal_edge_input, normalize_opt_str, ppm_to_pct, reconcile_batch_s3star_witnesses,
+    s3star_subject_key, select_primary_tail_quantiles, summarize_fiscal_flow_edges_from_rows,
+    validate_s3star_input,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::{LedgerEntryOut, canonical_json, utc_now_iso};
@@ -1725,4 +1727,198 @@ impl CapitalStorePort for PostgresCivicStore {
             })
         })
     }
+
+    fn upsert_fiscal_flow_edge<'a>(
+        &'a self,
+        input: &'a FiscalFlowEdgeInput,
+    ) -> BoxFuture<'a, StoreResult<FiscalFlowEdgeOut>> {
+        Box::pin(async move {
+            self.ensure_writable()?;
+            let client = self.client().await?;
+            pg_upsert_fiscal_flow_edge(&client, input).await
+        })
+    }
+
+    fn list_fiscal_flow_edges<'a>(
+        &'a self,
+        territory_id: &'a str,
+        fiscal_year: Option<i64>,
+        edge_kind: Option<FiscalEdgeKind>,
+    ) -> BoxFuture<'a, StoreResult<Vec<FiscalFlowEdgeOut>>> {
+        Box::pin(async move {
+            let client = self.client().await?;
+            pg_list_fiscal_flow_edges(&client, territory_id, fiscal_year, edge_kind).await
+        })
+    }
+
+    fn summarize_fiscal_flow_edges<'a>(
+        &'a self,
+        territory_id: &'a str,
+        fiscal_year: Option<i64>,
+    ) -> BoxFuture<'a, StoreResult<FiscalFlowSummaryOut>> {
+        Box::pin(async move {
+            let client = self.client().await?;
+            let edges = pg_list_fiscal_flow_edges(&client, territory_id, fiscal_year, None).await?;
+            Ok(summarize_fiscal_flow_edges_from_rows(
+                territory_id,
+                fiscal_year,
+                &edges,
+            ))
+        })
+    }
+}
+
+async fn pg_upsert_fiscal_flow_edge<C: GenericClient + Sync>(
+    client: &C,
+    input: &FiscalFlowEdgeInput,
+) -> StoreResult<FiscalFlowEdgeOut> {
+    let (weight_cents, meta_str, root8) = normalize_fiscal_edge_input(input)?;
+    let fy_i32 = i32::try_from(input.fiscal_year).map_err(|_| {
+        StoreError::BadRequest(format!("fiscal_year fora de faixa: {}", input.fiscal_year))
+    })?;
+    let now = utc_now_iso();
+    let eid = input.id.trim();
+    let snt = input.source_node_type.trim();
+    let sni = input.source_node_id.trim();
+    let tnt = input.target_node_type.trim();
+    let tni = input.target_node_id.trim();
+    let ek = input.edge_kind.as_str();
+    let src = input.source_name.trim();
+    client
+        .execute(
+            "INSERT INTO fiscal_flow_edges (
+                id, source_node_type, source_node_id, target_node_type, target_node_id,
+                edge_kind, weight_cents, fiscal_year, territory_id, policy_domain_code,
+                contract_id, cnpj_root_8, source_name, evidence_ref, metadata_json, created_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+             ON CONFLICT(id) DO UPDATE SET
+                source_node_type = EXCLUDED.source_node_type,
+                source_node_id = EXCLUDED.source_node_id,
+                target_node_type = EXCLUDED.target_node_type,
+                target_node_id = EXCLUDED.target_node_id,
+                edge_kind = EXCLUDED.edge_kind,
+                weight_cents = EXCLUDED.weight_cents,
+                fiscal_year = EXCLUDED.fiscal_year,
+                territory_id = EXCLUDED.territory_id,
+                policy_domain_code = EXCLUDED.policy_domain_code,
+                contract_id = EXCLUDED.contract_id,
+                cnpj_root_8 = EXCLUDED.cnpj_root_8,
+                source_name = EXCLUDED.source_name,
+                evidence_ref = EXCLUDED.evidence_ref,
+                metadata_json = EXCLUDED.metadata_json",
+            &[
+                &eid,
+                &snt,
+                &sni,
+                &tnt,
+                &tni,
+                &ek,
+                &weight_cents,
+                &fy_i32,
+                &input.territory_id,
+                &input.policy_domain_code,
+                &input.contract_id,
+                &root8,
+                &src,
+                &input.evidence_ref,
+                &meta_str,
+                &now,
+            ],
+        )
+        .await
+        .map_err(|e| pg_err("upsert_fiscal_flow_edge", e))?;
+    let metadata = input.metadata_json.clone().unwrap_or_else(|| json!({}));
+    Ok(FiscalFlowEdgeOut {
+        id: eid.to_owned(),
+        source_node_type: snt.to_owned(),
+        source_node_id: sni.to_owned(),
+        target_node_type: tnt.to_owned(),
+        target_node_id: tni.to_owned(),
+        edge_kind: input.edge_kind,
+        weight_cents,
+        summable_for_totals: input.edge_kind.can_sum_weight_cents(),
+        can_trigger_divergence: input.edge_kind.can_trigger_capital_divergence(),
+        fiscal_year: input.fiscal_year,
+        territory_id: input.territory_id.clone(),
+        policy_domain_code: input.policy_domain_code.clone(),
+        contract_id: input.contract_id.clone(),
+        cnpj_root_8: root8,
+        source_name: src.to_owned(),
+        evidence_ref: input.evidence_ref.clone(),
+        metadata,
+        created_at: now,
+    })
+}
+
+async fn pg_list_fiscal_flow_edges<C: GenericClient + Sync>(
+    client: &C,
+    territory_id: &str,
+    fiscal_year: Option<i64>,
+    edge_kind: Option<FiscalEdgeKind>,
+) -> StoreResult<Vec<FiscalFlowEdgeOut>> {
+    let mut sql = format!(
+        "SELECT id, source_node_type, source_node_id, target_node_type, target_node_id,
+                edge_kind, weight_cents, fiscal_year::BIGINT, territory_id, policy_domain_code,
+                contract_id, cnpj_root_8, source_name, evidence_ref, metadata_json, created_at
+         FROM fiscal_flow_edges
+         WHERE (territory_id = $1 OR territory_id IN ({PG_TERRITORY_SUBTREE_SQL}))"
+    );
+    let tid_owned = String::from(territory_id);
+    let mut owned_i32: Option<i32> = None;
+    let mut owned_kind: Option<String> = None;
+    let mut idx = 2;
+    if let Some(fy) = fiscal_year {
+        owned_i32 = Some(i32::try_from(fy).map_err(|_| {
+            StoreError::BadRequest(format!("fiscal_year fora de faixa: {fy}"))
+        })?);
+        sql.push_str(&format!(" AND fiscal_year = ${idx}"));
+        idx += 1;
+    }
+    if let Some(k) = edge_kind {
+        owned_kind = Some(String::from(k.as_str()));
+        sql.push_str(&format!(" AND edge_kind = ${idx}"));
+    }
+    sql.push_str(" ORDER BY fiscal_year DESC, weight_cents DESC, id ASC");
+
+    let mut params: Vec<&(dyn ToSql + Sync)> = vec![&tid_owned];
+    if let Some(ref fy_v) = owned_i32 {
+        params.push(fy_v);
+    }
+    if let Some(ref k_v) = owned_kind {
+        params.push(k_v);
+    }
+
+    let rows = client
+        .query(&sql, &params)
+        .await
+        .map_err(|e| pg_err("list_fiscal_flow_edges", e))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let kind_raw: String = r.get(5);
+        let kind = FiscalEdgeKind::parse_str(&kind_raw)?;
+        let meta_raw: String = r.get(14);
+        let metadata = serde_json::from_str::<Value>(&meta_raw).unwrap_or_else(|_| json!({}));
+        out.push(FiscalFlowEdgeOut {
+            id: r.get(0),
+            source_node_type: r.get(1),
+            source_node_id: r.get(2),
+            target_node_type: r.get(3),
+            target_node_id: r.get(4),
+            edge_kind: kind,
+            weight_cents: r.get(6),
+            summable_for_totals: kind.can_sum_weight_cents(),
+            can_trigger_divergence: kind.can_trigger_capital_divergence(),
+            fiscal_year: r.get(7),
+            territory_id: r.get(8),
+            policy_domain_code: r.get(9),
+            contract_id: r.get(10),
+            cnpj_root_8: r.get(11),
+            source_name: r.get(12),
+            evidence_ref: r.get(13),
+            metadata,
+            created_at: r.get(15),
+        });
+    }
+    Ok(out)
 }

@@ -1476,3 +1476,406 @@ pub fn evaluate_qsa_risk_alerts(
     Ok(build_qsa_risk_alerts(&rows, &mandates))
 }
 
+/// Epistemic edge taxonomy for `fiscal_flow_edges`.
+/// Only [`FiscalEdgeKind::DeterministicKey`] carries summable, legally traceable `weight_cents`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FiscalEdgeKind {
+    DeterministicKey,
+    StructuralAffiliation,
+    FungiblePool,
+    OpaqueGap,
+}
+
+impl FiscalEdgeKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeterministicKey => "DeterministicKey",
+            Self::StructuralAffiliation => "StructuralAffiliation",
+            Self::FungiblePool => "FungiblePool",
+            Self::OpaqueGap => "OpaqueGap",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> StoreResult<Self> {
+        match raw.trim() {
+            "DeterministicKey" => Ok(Self::DeterministicKey),
+            "StructuralAffiliation" => Ok(Self::StructuralAffiliation),
+            "FungiblePool" => Ok(Self::FungiblePool),
+            "OpaqueGap" => Ok(Self::OpaqueGap),
+            other => Err(StoreError::BadRequest(format!(
+                "edge_kind inválido para fiscal_flow_edges: {other}"
+            ))),
+        }
+    }
+
+    /// Returns `true` strictly for [`Self::DeterministicKey`]; fungible pools, QSA affiliations,
+    /// and opaque gaps must never be summed into money totals.
+    #[must_use]
+    pub const fn can_sum_weight_cents(self) -> bool {
+        matches!(self, Self::DeterministicKey)
+    }
+
+    /// Returns `true` strictly for [`Self::DeterministicKey`] when triggering capital-divergence alerts.
+    #[must_use]
+    pub const fn can_trigger_capital_divergence(self) -> bool {
+        matches!(self, Self::DeterministicKey)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FiscalFlowEdgeInput {
+    pub id: String,
+    pub source_node_type: String,
+    pub source_node_id: String,
+    pub target_node_type: String,
+    pub target_node_id: String,
+    pub edge_kind: FiscalEdgeKind,
+    pub weight_cents: i64,
+    pub fiscal_year: i64,
+    pub territory_id: Option<String>,
+    pub policy_domain_code: Option<String>,
+    pub contract_id: Option<String>,
+    pub cnpj_root_8: Option<String>,
+    pub source_name: String,
+    pub evidence_ref: Option<String>,
+    pub metadata_json: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FiscalFlowEdgeOut {
+    pub id: String,
+    pub source_node_type: String,
+    pub source_node_id: String,
+    pub target_node_type: String,
+    pub target_node_id: String,
+    pub edge_kind: FiscalEdgeKind,
+    pub weight_cents: i64,
+    pub summable_for_totals: bool,
+    pub can_trigger_divergence: bool,
+    pub fiscal_year: i64,
+    pub territory_id: Option<String>,
+    pub policy_domain_code: Option<String>,
+    pub contract_id: Option<String>,
+    pub cnpj_root_8: Option<String>,
+    pub source_name: String,
+    pub evidence_ref: Option<String>,
+    pub metadata: Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FiscalFlowSummaryOut {
+    pub territory_id: String,
+    pub fiscal_year: Option<i64>,
+    pub deterministic_weight_cents: i128,
+    pub hub_weight_cents: i128,
+    /// Pure integer `i128` ratio scaled by `1_000_000` (parts per million), computed strictly
+    /// from [`FiscalEdgeKind::DeterministicKey`] edges (never summing `FungiblePool` or `OpaqueGap`).
+    pub hub_capture_ratio_ppm: i64,
+    pub deterministic_edges: usize,
+    pub structural_affiliation_edges: usize,
+    pub fungible_pool_edges: usize,
+    pub opaque_gap_edges: usize,
+    pub total_edges: usize,
+    pub top_hub_node_key: Option<String>,
+}
+
+fn is_explicit_hub_edge(edge: &FiscalFlowEdgeOut) -> bool {
+    if edge
+        .metadata
+        .get("is_hub")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    matches!(
+        edge.target_node_type.trim(),
+        "consortium_hub" | "hub_municipality" | "regional_hub" | "intermediary_hub"
+    )
+}
+
+/// Pure `i128` aggregation of `fiscal_flow_edges` computing `hub_capture_ratio_ppm` strictly over
+/// [`FiscalEdgeKind::DeterministicKey`] edges without summing `FungiblePool`/`OpaqueGap`/`StructuralAffiliation`.
+#[must_use]
+pub fn summarize_fiscal_flow_edges_from_rows(
+    territory_id: &str,
+    fiscal_year: Option<i64>,
+    edges: &[FiscalFlowEdgeOut],
+) -> FiscalFlowSummaryOut {
+    let mut deterministic_weight_cents: i128 = 0;
+    let mut explicit_hub_weight_cents: i128 = 0;
+    let mut deterministic_edges = 0usize;
+    let mut structural_affiliation_edges = 0usize;
+    let mut fungible_pool_edges = 0usize;
+    let mut opaque_gap_edges = 0usize;
+    let mut by_recipient: BTreeMap<String, i128> = BTreeMap::new();
+
+    for edge in edges {
+        match edge.edge_kind {
+            FiscalEdgeKind::DeterministicKey => {
+                deterministic_edges += 1;
+                let w = i128::from(edge.weight_cents.max(0));
+                deterministic_weight_cents += w;
+                if is_explicit_hub_edge(edge) {
+                    explicit_hub_weight_cents += w;
+                }
+                let hub_key = edge
+                    .cnpj_root_8
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("{}:{}", edge.target_node_type, edge.target_node_id));
+                *by_recipient.entry(hub_key).or_insert(0) += w;
+            }
+            FiscalEdgeKind::StructuralAffiliation => structural_affiliation_edges += 1,
+            FiscalEdgeKind::FungiblePool => fungible_pool_edges += 1,
+            FiscalEdgeKind::OpaqueGap => opaque_gap_edges += 1,
+        }
+    }
+
+    let top_recipient = by_recipient
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+    let top_hub_node_key = top_recipient.as_ref().map(|(k, _)| k.clone());
+    let top_recipient_weight = top_recipient.map_or(0_i128, |(_, w)| w);
+    let hub_weight_cents = if explicit_hub_weight_cents > 0 {
+        explicit_hub_weight_cents
+    } else {
+        top_recipient_weight
+    };
+
+    let hub_capture_ratio_ppm = if deterministic_weight_cents > 0 {
+        let ratio = (hub_weight_cents * 1_000_000_i128 + deterministic_weight_cents / 2)
+            / deterministic_weight_cents;
+        i64::try_from(ratio.clamp(0, 1_000_000)).unwrap_or(1_000_000)
+    } else {
+        0
+    };
+
+    FiscalFlowSummaryOut {
+        territory_id: String::from(territory_id),
+        fiscal_year,
+        deterministic_weight_cents,
+        hub_weight_cents,
+        hub_capture_ratio_ppm,
+        deterministic_edges,
+        structural_affiliation_edges,
+        fungible_pool_edges,
+        opaque_gap_edges,
+        total_edges: edges.len(),
+        top_hub_node_key,
+    }
+}
+
+pub(crate) fn normalize_fiscal_edge_input(
+    input: &FiscalFlowEdgeInput,
+) -> StoreResult<(i64, String, Option<String>)> {
+    if input.id.trim().is_empty() {
+        return Err(StoreError::BadRequest(String::from(
+            "id da aresta fiscal não pode ser vazio.",
+        )));
+    }
+    if input.weight_cents < 0 {
+        return Err(StoreError::BadRequest(String::from(
+            "weight_cents não pode ser negativo em fiscal_flow_edges.",
+        )));
+    }
+    let meta_str = input
+        .metadata_json
+        .as_ref()
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| String::from("{}"));
+    let root8 = crate::algedonia_repo::extract_cnpj_root_8(None, input.cnpj_root_8.as_deref());
+    Ok((input.weight_cents, meta_str, root8))
+}
+
+/// Persists or updates a `fiscal_flow_edges` edge in SQLite.
+pub fn upsert_fiscal_flow_edge(
+    conn: &Connection,
+    input: &FiscalFlowEdgeInput,
+) -> StoreResult<FiscalFlowEdgeOut> {
+    let (weight_cents, meta_str, root8) = normalize_fiscal_edge_input(input)?;
+    let now = crate::ledger_repo::utc_now_iso();
+    conn.execute(
+        "INSERT INTO fiscal_flow_edges (
+            id, source_node_type, source_node_id, target_node_type, target_node_id,
+            edge_kind, weight_cents, fiscal_year, territory_id, policy_domain_code,
+            contract_id, cnpj_root_8, source_name, evidence_ref, metadata_json, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         ON CONFLICT(id) DO UPDATE SET
+            source_node_type = excluded.source_node_type,
+            source_node_id = excluded.source_node_id,
+            target_node_type = excluded.target_node_type,
+            target_node_id = excluded.target_node_id,
+            edge_kind = excluded.edge_kind,
+            weight_cents = excluded.weight_cents,
+            fiscal_year = excluded.fiscal_year,
+            territory_id = excluded.territory_id,
+            policy_domain_code = excluded.policy_domain_code,
+            contract_id = excluded.contract_id,
+            cnpj_root_8 = excluded.cnpj_root_8,
+            source_name = excluded.source_name,
+            evidence_ref = excluded.evidence_ref,
+            metadata_json = excluded.metadata_json",
+        rusqlite::params![
+            input.id.trim(),
+            input.source_node_type.trim(),
+            input.source_node_id.trim(),
+            input.target_node_type.trim(),
+            input.target_node_id.trim(),
+            input.edge_kind.as_str(),
+            weight_cents,
+            input.fiscal_year,
+            input.territory_id.as_deref(),
+            input.policy_domain_code.as_deref(),
+            input.contract_id.as_deref(),
+            root8.as_deref(),
+            input.source_name.trim(),
+            input.evidence_ref.as_deref(),
+            meta_str,
+            now,
+        ],
+    )?;
+    let meta: Value = input
+        .metadata_json
+        .clone()
+        .unwrap_or_else(|| serde_json::json!({}));
+    Ok(FiscalFlowEdgeOut {
+        id: input.id.trim().to_owned(),
+        source_node_type: input.source_node_type.trim().to_owned(),
+        source_node_id: input.source_node_id.trim().to_owned(),
+        target_node_type: input.target_node_type.trim().to_owned(),
+        target_node_id: input.target_node_id.trim().to_owned(),
+        edge_kind: input.edge_kind,
+        weight_cents,
+        summable_for_totals: input.edge_kind.can_sum_weight_cents(),
+        can_trigger_divergence: input.edge_kind.can_trigger_capital_divergence(),
+        fiscal_year: input.fiscal_year,
+        territory_id: input.territory_id.clone(),
+        policy_domain_code: input.policy_domain_code.clone(),
+        contract_id: input.contract_id.clone(),
+        cnpj_root_8: root8,
+        source_name: input.source_name.trim().to_owned(),
+        evidence_ref: input.evidence_ref.clone(),
+        metadata: meta,
+        created_at: now,
+    })
+}
+
+/// Lists `fiscal_flow_edges` covering `territory_id` (via subtree or direct match), optionally filtered
+/// by `fiscal_year` and `edge_kind`.
+pub fn list_fiscal_flow_edges(
+    conn: &Connection,
+    territory_id: &str,
+    fiscal_year: Option<i64>,
+    edge_kind: Option<FiscalEdgeKind>,
+) -> StoreResult<Vec<FiscalFlowEdgeOut>> {
+    let mut sql = format!(
+        "SELECT id, source_node_type, source_node_id, target_node_type, target_node_id,
+                edge_kind, weight_cents, fiscal_year, territory_id, policy_domain_code,
+                contract_id, cnpj_root_8, source_name, evidence_ref, metadata_json, created_at
+         FROM fiscal_flow_edges
+         WHERE (territory_id = ? OR territory_id IN ({TERRITORY_SUBTREE_SQL}))"
+    );
+    let mut bind: Vec<rusqlite::types::Value> = vec![
+        rusqlite::types::Value::Text(String::from(territory_id)),
+        rusqlite::types::Value::Text(String::from(territory_id)),
+    ];
+    if let Some(fy) = fiscal_year {
+        sql.push_str(" AND fiscal_year = ?");
+        bind.push(rusqlite::types::Value::Integer(fy));
+    }
+    if let Some(kind) = edge_kind {
+        sql.push_str(" AND edge_kind = ?");
+        bind.push(rusqlite::types::Value::Text(String::from(kind.as_str())));
+    }
+    sql.push_str(" ORDER BY fiscal_year DESC, weight_cents DESC, id ASC");
+
+    let mut stmt = conn.prepare(&sql)?;
+    let raw_rows = stmt
+        .query_map(params_from_iter(bind.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, String>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, String>(14)?,
+                r.get::<_, String>(15)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut out = Vec::with_capacity(raw_rows.len());
+    for (
+        id,
+        source_node_type,
+        source_node_id,
+        target_node_type,
+        target_node_id,
+        kind_raw,
+        weight_cents,
+        fy,
+        tid,
+        dom,
+        cid,
+        root8,
+        source_name,
+        evidence_ref,
+        meta_raw,
+        created_at,
+    ) in raw_rows
+    {
+        let kind = FiscalEdgeKind::parse_str(&kind_raw)?;
+        let metadata = serde_json::from_str::<Value>(&meta_raw)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        out.push(FiscalFlowEdgeOut {
+            id,
+            source_node_type,
+            source_node_id,
+            target_node_type,
+            target_node_id,
+            edge_kind: kind,
+            weight_cents,
+            summable_for_totals: kind.can_sum_weight_cents(),
+            can_trigger_divergence: kind.can_trigger_capital_divergence(),
+            fiscal_year: fy,
+            territory_id: tid,
+            policy_domain_code: dom,
+            contract_id: cid,
+            cnpj_root_8: root8,
+            source_name,
+            evidence_ref,
+            metadata,
+            created_at,
+        });
+    }
+    Ok(out)
+}
+
+/// Computes the deterministic fiscal-flow summary and `hub_capture_ratio_ppm` for a territory.
+pub fn summarize_fiscal_flow_edges(
+    conn: &Connection,
+    territory_id: &str,
+    fiscal_year: Option<i64>,
+) -> StoreResult<FiscalFlowSummaryOut> {
+    let edges = list_fiscal_flow_edges(conn, territory_id, fiscal_year, None)?;
+    Ok(summarize_fiscal_flow_edges_from_rows(
+        territory_id,
+        fiscal_year,
+        &edges,
+    ))
+}
+

@@ -88,6 +88,14 @@ pub(crate) async fn init_pg_civic_schema(client: &impl GenericClient) -> StoreRe
         POSTGRES_SCHEMA_SQL,
     )
     .await?;
+    crate::migrations::run_pg_serialized_migration(
+        client,
+        crate::migrations::PG_CIVIC_MIGRATION_LOCK_KEY,
+        crate::migrations::MIGRATION_0004_VERSION,
+        crate::migrations::MIGRATION_0004_DESCRIPTION,
+        POSTGRES_SCHEMA_SQL,
+    )
+    .await?;
     for &(code, label, loa, sub, prio, desc) in DEFAULT_POLICY_DOMAINS {
         client
             .execute(

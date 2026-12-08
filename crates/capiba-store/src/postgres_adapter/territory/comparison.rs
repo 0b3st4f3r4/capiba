@@ -12,9 +12,10 @@ use serde_json::Value;
 use tokio_postgres::types::ToSql;
 
 use crate::comparison_repo::{
-    MunicipalityComparisonItem, StateOverviewOut, assemble_municipality_comparison_item,
+    DidThreeLevelResult, MunicipalityComparisonItem, StateOverviewOut,
+    assemble_did_observations_from_rows, assemble_municipality_comparison_item,
     attach_peer_groups_and_warnings, build_extended_state_metric_summaries_with_totals,
-    parse_uf_from_meta, state_data_status_label,
+    compute_did_3_level_stratified_i128, parse_uf_from_meta, state_data_status_label,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::utc_now_iso;
@@ -245,7 +246,7 @@ pub(super) async fn pg_compare_municipalities_port(store: &PostgresCivicStore, t
                         territory_id, metric_key, metric_value_x10000
                  FROM territory_indicators
                  WHERE metric_key IN (
-                     'populacao_total', 'ideb_anos_iniciais', 'saneamento_adequado_pct',
+                     'populacao_total', 'capag_rcl_brl', 'ideb_anos_iniciais', 'saneamento_adequado_pct',
                      'taxa_mortalidade_infantil', 'renda_domiciliar_per_capita_brl'
                  )
                  ORDER BY territory_id, metric_key, reference_year DESC, updated_at DESC, id DESC
@@ -974,4 +975,44 @@ pub(super) async fn pg_list_reputation_rankings_port(store: &PostgresCivicStore,
     items.sort_by_cached_key(diagnostic_priority_key);
     items.truncate(limit);
     Ok(items)
+}
+
+pub(super) async fn pg_evaluate_did_3_level_for_municipality_port(
+    store: &PostgresCivicStore,
+    territory_id: &str,
+    metric_key: &str,
+    pre_year: i64,
+    post_year: i64,
+    treated_territory_ids: &[String],
+) -> StoreResult<DidThreeLevelResult> {
+    let client = store.client().await?;
+    let post_i32 = i32::try_from(post_year)
+        .map_err(|_| StoreError::BadRequest(format!("post_year fora de faixa: {post_year}")))?;
+    let rows = client
+        .query(
+            "SELECT m.id, COALESCE(m.metadata_json, ''), COALESCE(m.parent_id, ''),
+                    ti.metric_key, ti.reference_year::BIGINT, ti.metric_value_x10000
+             FROM territories m
+             JOIN territory_indicators ti ON ti.territory_id = m.id
+             WHERE m.level = 'municipality'
+               AND ti.metric_key IN ('populacao_total', 'capag_rcl_brl', $1)
+               AND ti.reference_year <= $2
+             ORDER BY m.id ASC, ti.metric_key ASC, ti.reference_year DESC, ti.updated_at DESC, ti.id DESC",
+            &[&metric_key, &post_i32],
+        )
+        .await
+        .map_err(|e| pg_err("did_3_level_rows", e))?;
+    let raw_rows: Vec<(String, String, String, String, i64, i64)> = rows
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
+        .collect();
+    let observations = assemble_did_observations_from_rows(
+        territory_id,
+        metric_key,
+        pre_year,
+        post_year,
+        treated_territory_ids,
+        &raw_rows,
+    );
+    compute_did_3_level_stratified_i128(territory_id, metric_key, &observations)
 }
