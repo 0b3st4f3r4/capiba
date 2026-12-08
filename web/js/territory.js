@@ -351,8 +351,6 @@ export async function selectActiveMunicipality(municipalityId, preferredTerritor
       dockToggle.setAttribute("aria-label", `Abrir serviços de ${mun.name}/${mun.uf}`);
       dockToggle.setAttribute("title", label);
     }
-    const headerCityTxt = $("#header-city-text");
-    if (headerCityTxt) headerCityTxt.textContent = `${mun.name}/${mun.uf} ▾`;
     const topbarCityLabel = $("#topbar-city-label");
     if (topbarCityLabel) topbarCityLabel.textContent = `${mun.name}/${mun.uf}`;
     const recifeOpt = $("#opt-conecta-recife-156");
@@ -698,14 +696,6 @@ export function detectDeviceLocation(targetSelectSelector, statusElSelector = nu
 }
 
 export function bindTerritoryEvents() {
-  $("#header-city-btn")?.addEventListener("click", () => {
-    closeModalDialog($("#auth-drawer"));
-    const drawer = $("#city-drawer");
-    if (drawer) {
-      openModalDialog(drawer, "#city-search-input");
-      searchNationalCities();
-    }
-  });
   $("#hero-btn-city")?.addEventListener("click", () => {
     closeModalDialog($("#auth-drawer"));
     const drawer = $("#city-drawer");

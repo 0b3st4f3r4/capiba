@@ -59,23 +59,37 @@ test.describe("Capiba PWA E2E & Accessibility Gate", () => {
       await expect(page.locator(`#panel-${tab}`)).toBeVisible();
     }
 
-    // 3.5 Verify civic journey selector (EVO-C04) via keyboard navigation
+    // 3.5 Verify civic journey selector inside home service dock menu (EVO-C04) via keyboard navigation
+    const dockToggle = page.locator("#service-dock-toggle");
+    await dockToggle.click();
+    await expect(page.locator("#service-dock-menu")).toBeVisible();
+    const headerJourneyBtn = page.locator("#header-journey-btn");
+    await expect(headerJourneyBtn).toBeVisible();
+    await headerJourneyBtn.click();
+    await expect(page.locator("#civic-journey-bar")).toBeVisible();
+
     const btnOsc = page.locator("#journey-btn-osc");
     const btnFork = page.locator("#journey-btn-fork");
     const btnCidadao = page.locator("#journey-btn-cidadao");
     const journeyHint = page.locator("#civic-journey-hint");
+    const journeyVal = page.locator("#header-journey-text");
     await expect(btnCidadao).toHaveAttribute("aria-pressed", "true");
     await btnOsc.focus();
     await page.keyboard.press("Enter");
     await expect(btnOsc).toHaveAttribute("aria-pressed", "true");
+    await expect(journeyVal).toHaveText("OSC / Conselho");
     await expect(journeyHint).toContainText(/RACI/i);
     await btnFork.focus();
     await page.keyboard.press("Space");
     await expect(btnFork).toHaveAttribute("aria-pressed", "true");
+    await expect(journeyVal).toHaveText("Auditor / Fork Pacífico");
     await expect(journeyHint).toContainText(/PQC|Fork Pacífico/i);
     await btnCidadao.focus();
     await page.keyboard.press("Enter");
     await expect(btnCidadao).toHaveAttribute("aria-pressed", "true");
+    await expect(journeyVal).toHaveText("Morador / Território");
+    await page.locator("#btn-close-service-dock").click();
+    await expect(page.locator("#service-dock-menu")).toBeHidden();
 
     // 4. Open glossary popover including inverse-reporting / methodological guides
     const guideBtn = page.locator("#fab-screen-guide");

@@ -247,14 +247,57 @@ export function restoreSavedColorMode() {
   return applyColorMode(mode);
 }
 
+export const UF_FLAG_MARKUP = Object.freeze({
+  BR: '<rect width="28" height="20" fill="#009c3b"/><polygon points="14,2.4 25.2,10 14,17.6 2.8,10" fill="#ffdf00"/><circle cx="14" cy="10" r="4.1" fill="#002776"/><path d="M10.1 9.4 Q14 8.2 17.9 10.6" fill="none" stroke="#ffffff" stroke-width="1.1"/>',
+  AC: '<rect width="28" height="20" fill="#007a33"/><polygon points="0,0 28,0 0,20" fill="#ffdf00"/><polygon points="5.2,2.4 5.9,4.5 8.1,4.5 6.3,5.8 7.0,7.9 5.2,6.6 3.4,7.9 4.1,5.8 2.3,4.5 4.5,4.5" fill="#d62828"/>',
+  AL: '<rect width="9.4" height="20" fill="#c8102e"/><rect x="9.4" width="9.2" height="20" fill="#ffffff"/><rect x="18.6" width="9.4" height="20" fill="#0038a8"/><path d="M11.6 6.2 H16.4 V10.8 C16.4 12.8 14 14.2 14 14.2 C14 14.2 11.6 12.8 11.6 10.8 Z" fill="#ffd100" stroke="#007a33" stroke-width="0.9"/>',
+  AM: '<rect width="28" height="20" fill="#ffffff"/><rect y="6.8" width="28" height="6.4" fill="#c8102e"/><rect width="12.5" height="10" fill="#002776"/><circle cx="6.2" cy="5" r="1.4" fill="#ffffff"/><circle cx="3" cy="2.6" r="0.65" fill="#ffffff"/><circle cx="9.4" cy="2.6" r="0.65" fill="#ffffff"/><circle cx="3" cy="7.4" r="0.65" fill="#ffffff"/><circle cx="9.4" cy="7.4" r="0.65" fill="#ffffff"/>',
+  AP: '<rect width="28" height="6.6" fill="#004ea2"/><rect y="6.6" width="28" height="6.8" fill="#008b47"/><rect y="13.4" width="28" height="6.6" fill="#ffd100"/><rect y="6.1" width="28" height="0.9" fill="#ffffff"/><rect y="13.0" width="28" height="0.9" fill="#ffffff"/><polygon points="0,0 10.5,10 0,20" fill="#1c1c1c"/><polygon points="0,1.6 8.8,10 0,18.4" fill="#004ea2"/><polygon points="0,5.2 5.4,10 0,14.8" fill="#ffd100"/>',
+  BA: '<rect width="28" height="5" fill="#ffffff"/><rect y="5" width="28" height="5" fill="#d62828"/><rect y="10" width="28" height="5" fill="#ffffff"/><rect y="15" width="28" height="5" fill="#d62828"/><rect width="11.5" height="10" fill="#0038a8"/><polygon points="5.75,2.2 9.4,8.2 2.1,8.2" fill="#ffffff"/>',
+  CE: '<rect width="28" height="20" fill="#008c45"/><polygon points="14,2.4 25.2,10 14,17.6 2.8,10" fill="#ffdf00"/><circle cx="14" cy="10" r="3.9" fill="#ffffff"/><path d="M12.3 8.2 H15.7 V10.6 C15.7 11.7 14 12.5 14 12.5 C14 12.5 12.3 11.7 12.3 10.6 Z" fill="#1d5fa7"/>',
+  DF: '<rect width="28" height="20" fill="#ffffff"/><rect x="8.5" y="4.5" width="11" height="11" fill="#007a3d"/><polygon points="14,5.6 15.6,8.4 14.6,8.4 14.6,9.4 15.6,9.4 15.6,8.4 18.4,10 15.6,11.6 15.6,10.6 14.6,10.6 14.6,11.6 15.6,11.6 14,14.4 12.4,11.6 13.4,11.6 13.4,10.6 12.4,10.6 12.4,11.6 9.6,10 12.4,8.4 12.4,9.4 13.4,9.4 13.4,8.4 12.4,8.4" fill="#ffd100"/>',
+  ES: '<rect width="28" height="6.7" fill="#4ea5db"/><rect y="6.7" width="28" height="6.6" fill="#ffffff"/><rect y="13.3" width="28" height="6.7" fill="#f29fc5"/><line x1="7" y1="10" x2="21" y2="10" stroke="#1d5fa7" stroke-width="1.3" stroke-dasharray="2.5 1.2"/>',
+  GO: '<rect width="28" height="20" fill="#ffdf00"/><rect y="0" width="28" height="2.5" fill="#007f3d"/><rect y="5" width="28" height="2.5" fill="#007f3d"/><rect y="10" width="28" height="2.5" fill="#007f3d"/><rect y="15" width="28" height="2.5" fill="#007f3d"/><rect width="12" height="10" fill="#003399"/><circle cx="6" cy="5" r="1.0" fill="#ffffff"/><circle cx="6" cy="2.4" r="0.7" fill="#ffffff"/><circle cx="6" cy="7.8" r="0.7" fill="#ffffff"/><circle cx="3.6" cy="4.6" r="0.7" fill="#ffffff"/><circle cx="8.4" cy="4.6" r="0.7" fill="#ffffff"/>',
+  MA: '<rect width="28" height="20" fill="#ffffff"/><rect y="0" width="28" height="2.25" fill="#c8102e"/><rect y="4.5" width="28" height="2.25" fill="#111827"/><rect y="8.9" width="28" height="2.25" fill="#c8102e"/><rect y="13.3" width="28" height="2.25" fill="#111827"/><rect y="17.75" width="28" height="2.25" fill="#c8102e"/><rect width="11.2" height="11.15" fill="#0038a8"/><polygon points="5.6,2.4 6.4,4.8 9.0,4.8 6.9,6.3 7.7,8.7 5.6,7.2 3.5,8.7 4.3,6.3 2.2,4.8 4.8,4.8" fill="#ffffff"/>',
+  MG: '<rect width="28" height="20" fill="#ffffff"/><polygon points="14,4.2 21.2,15.8 6.8,15.8" fill="#d61f2c"/>',
+  MS: '<rect width="28" height="20" fill="#0080c8"/><polygon points="0,0 19.5,0 0,15.5" fill="#00923f"/><polygon points="19.5,0 24.5,0 0,19.5 0,15.5" fill="#ffffff"/><polygon points="21.5,11.2 22.3,13.4 24.6,13.4 22.7,14.8 23.4,17.0 21.5,15.6 19.6,17.0 20.3,14.8 18.4,13.4 20.7,13.4" fill="#ffd100"/>',
+  MT: '<rect width="28" height="20" fill="#002776"/><polygon points="14,2.4 25.2,10 14,17.6 2.8,10" fill="#ffffff"/><circle cx="14" cy="10" r="4.1" fill="#007a3d"/><polygon points="14,6.6 14.9,9.2 17.6,9.2 15.4,10.8 16.2,13.3 14,11.8 11.8,13.3 12.6,10.8 10.4,9.2 13.1,9.2" fill="#ffdf00"/>',
+  PA: '<rect width="28" height="20" fill="#d61c24"/><polygon points="0,0 5.2,0 28,16.5 28,20 22.8,20 0,3.5" fill="#ffffff"/><polygon points="14,6.6 14.9,9.2 17.6,9.2 15.4,10.8 16.2,13.3 14,11.8 11.8,13.3 12.6,10.8 10.4,9.2 13.1,9.2" fill="#0047a0"/>',
+  PB: '<rect width="9.3" height="20" fill="#16181d"/><rect x="9.3" width="18.7" height="20" fill="#d61c24"/><line x1="12.2" y1="10" x2="25.2" y2="10" stroke="#ffffff" stroke-width="2.2" stroke-dasharray="2.6 0.9"/>',
+  PE: '<rect width="28" height="14.2" fill="#003893"/><rect y="14.2" width="28" height="5.8" fill="#ffffff"/><path d="M5.5 14.2 A8.5 8.5 0 0 1 22.5 14.2" fill="none" stroke="#d62828" stroke-width="2.1"/><path d="M7.6 14.2 A6.4 6.4 0 0 1 20.4 14.2" fill="none" stroke="#ffd100" stroke-width="2.1"/><path d="M9.7 14.2 A4.3 4.3 0 0 1 18.3 14.2" fill="none" stroke="#008c45" stroke-width="2.0"/><circle cx="14" cy="12.3" r="1.7" fill="#ffd100"/><circle cx="14" cy="3.1" r="1.1" fill="#ffffff"/><rect x="13.2" y="15.0" width="1.6" height="4.2" fill="#d62828"/><rect x="12.1" y="16.1" width="3.8" height="1.4" fill="#d62828"/>',
+  PI: '<rect width="28" height="20" fill="#ffdf00"/><rect y="0" width="28" height="2.2" fill="#007a3d"/><rect y="4.4" width="28" height="2.2" fill="#007a3d"/><rect y="8.8" width="28" height="2.2" fill="#007a3d"/><rect y="13.2" width="28" height="2.2" fill="#007a3d"/><rect y="17.8" width="28" height="2.2" fill="#007a3d"/><rect width="11.2" height="11" fill="#002776"/><polygon points="5.6,2.2 6.4,4.7 9.0,4.7 6.9,6.2 7.7,8.7 5.6,7.2 3.5,8.7 4.3,6.2 2.2,4.7 4.8,4.7" fill="#ffffff"/>',
+  PR: '<rect width="28" height="20" fill="#007a3d"/><polygon points="0,0 7.2,0 28,14.8 28,20 20.8,20 0,5.2" fill="#ffffff"/><circle cx="14" cy="10" r="4.1" fill="#003893"/><path d="M10.2 9.4 Q14 8.3 17.8 10.6" fill="none" stroke="#ffffff" stroke-width="1.1"/>',
+  RJ: '<rect width="14" height="10" fill="#ffffff"/><rect x="14" width="14" height="10" fill="#4b9cd3"/><rect y="10" width="14" height="10" fill="#4b9cd3"/><rect x="14" y="10" width="14" height="10" fill="#ffffff"/><ellipse cx="14" cy="10" rx="2.3" ry="3.0" fill="#d4af37" stroke="#1e3a5f" stroke-width="0.8"/>',
+  RN: '<rect width="28" height="10" fill="#008c45"/><rect y="10" width="28" height="10" fill="#ffffff"/><path d="M11.3 6.5 H16.7 V10.8 C16.7 12.8 14 14.1 14 14.1 C14 14.1 11.3 12.8 11.3 10.8 Z" fill="#f2c300" stroke="#1d5fa7" stroke-width="0.9"/>',
+  RO: '<rect width="28" height="10" fill="#00469b"/><rect y="10" width="28" height="10" fill="#ffdf00"/><polygon points="0,20 14,10 28,20" fill="#008c45"/><polygon points="14,5.4 15.2,8.8 18.8,8.8 15.9,10.9 17.0,14.3 14,12.2 11.0,14.3 12.1,10.9 9.2,8.8 12.8,8.8" fill="#ffffff"/>',
+  RR: '<rect width="28" height="20" fill="#ffffff"/><polygon points="0,0 18.5,0 0,13.5" fill="#0091c8"/><polygon points="28,20 28,6.5 9.5,20" fill="#008c45"/><rect y="14.4" width="28" height="1.5" fill="#d62828"/><polygon points="14,5.8 14.9,8.5 17.8,8.5 15.4,10.2 16.3,12.9 14,11.2 11.7,12.9 12.6,10.2 10.2,8.5 13.1,8.5" fill="#ffdf00"/>',
+  RS: '<rect width="28" height="20" fill="#c8102e"/><polygon points="0,0 18,0 0,13.5" fill="#007a3d"/><polygon points="28,20 28,6.5 10,20" fill="#ffdf00"/><ellipse cx="14" cy="10" rx="2.5" ry="3.2" fill="#ffffff" stroke="#007a3d" stroke-width="0.8"/>',
+  SC: '<rect width="28" height="6.7" fill="#d61c24"/><rect y="6.7" width="28" height="6.6" fill="#ffffff"/><rect y="13.3" width="28" height="6.7" fill="#d61c24"/><polygon points="14,3.4 20.4,10 14,16.6 7.6,10" fill="#007a3d"/><circle cx="14" cy="10" r="1.9" fill="#ffd100"/>',
+  SE: '<rect width="28" height="5" fill="#007a3d"/><rect y="5" width="28" height="5" fill="#ffdf00"/><rect y="10" width="28" height="5" fill="#007a3d"/><rect y="15" width="28" height="5" fill="#ffdf00"/><rect width="12" height="10" fill="#003893"/><circle cx="6" cy="5" r="1.4" fill="#ffffff"/><circle cx="2.8" cy="2.6" r="0.8" fill="#ffffff"/><circle cx="9.2" cy="2.6" r="0.8" fill="#ffffff"/><circle cx="2.8" cy="7.4" r="0.8" fill="#ffffff"/><circle cx="9.2" cy="7.4" r="0.8" fill="#ffffff"/>',
+  SP: '<rect width="28" height="20" fill="#ffffff"/><rect y="0" width="28" height="2.2" fill="#111317"/><rect y="4.4" width="28" height="2.2" fill="#111317"/><rect y="8.8" width="28" height="2.2" fill="#111317"/><rect y="13.2" width="28" height="2.2" fill="#111317"/><rect y="17.8" width="28" height="2.2" fill="#111317"/><rect width="12" height="11" fill="#d61c24"/><circle cx="6" cy="5.5" r="3.3" fill="#ffffff"/><polygon points="5.2,3.4 7.4,4.6 7.0,6.8 5.6,7.8 4.4,6.2 4.1,4.6" fill="#003893"/><circle cx="1.8" cy="1.8" r="0.65" fill="#f5b700"/><circle cx="10.2" cy="1.8" r="0.65" fill="#f5b700"/><circle cx="1.8" cy="9.2" r="0.65" fill="#f5b700"/><circle cx="10.2" cy="9.2" r="0.65" fill="#f5b700"/>',
+  TO: '<rect width="28" height="20" fill="#ffffff"/><polygon points="0,0 18.5,0 0,13.5" fill="#0056a3"/><polygon points="28,20 28,6.5 9.5,20" fill="#ffcf00"/><circle cx="14" cy="10" r="2.7" fill="#ffcf00"/><path d="M14 5.5 V14.5 M9.5 10 H18.5 M10.8 6.8 L17.2 13.2 M17.2 6.8 L10.8 13.2" stroke="#ffcf00" stroke-width="1.1"/>'
+});
+
+export function renderUfFlagSwatches(ufCode) {
+  if (typeof document === "undefined") return;
+  const key = ufCode && UF_FLAG_MARKUP[ufCode] ? ufCode : "BR";
+  const inner = UF_FLAG_MARKUP[key];
+  const html = `<svg class="uf-flag-svg" viewBox="0 0 28 20" aria-hidden="true">${inner}</svg>`;
+  document.querySelectorAll(".uf-flag-swatch").forEach((el) => {
+    el.innerHTML = html;
+    el.dataset.ufFlag = key;
+  });
+}
+
 export function applyUfTheme(uf) {
   const code = String(uf || "").trim().toUpperCase();
   const meta = UF_THEMES[code];
   const root = document.documentElement;
-  const swatch = document.getElementById("header-uf-swatch");
+  const swatch = document.getElementById("topbar-uf-swatch");
 
   if (!meta) {
     delete root.dataset.uf;
+    renderUfFlagSwatches("BR");
     if (swatch) swatch.removeAttribute("title");
     refreshThemeMeta();
     updateDynamicFavicon();
@@ -264,6 +307,7 @@ export function applyUfTheme(uf) {
   }
 
   root.dataset.uf = code;
+  renderUfFlagSwatches(code);
   if (swatch) {
     swatch.setAttribute("title", `Bandeira de ${meta.name} (${code}): ${meta.paletteDesc} · ${meta.signalTerm.singular}`);
   }
@@ -286,6 +330,7 @@ export function restoreSavedUfTheme() {
   } catch {
     // Ignore storage read failure
   }
+  renderUfFlagSwatches("BR");
   updateDynamicFavicon();
   applyUfSignalLabels(null);
   return null;

@@ -35,21 +35,6 @@
   color: var(--gold);
 }
 
-.city-hero[data-solar-phase="dawn"],
-.city-hero[data-solar-phase="dusk"] {
-  border-top: 3px solid var(--accent-ui);
-}
-
-.city-hero[data-solar-phase="morning"],
-.city-hero[data-solar-phase="noon"],
-.city-hero[data-solar-phase="afternoon"] {
-  border-top: 3px solid var(--gold);
-}
-
-.city-hero[data-solar-phase="night"] {
-  border-top: 3px solid var(--judicial);
-}
-
 .city-hero[data-solar-phase="dawn"] .hero-atmo-pill--solar,
 .city-hero[data-solar-phase="dusk"] .hero-atmo-pill--solar {
   background: var(--accent-soft);

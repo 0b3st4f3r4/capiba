@@ -20,13 +20,23 @@
 }
 
 .uf-flag-swatch {
-  display: inline-block;
-  width: 16px;
-  height: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 15px;
   border-radius: 3px;
-  background: var(--flag-stripe);
-  border: 1px solid var(--border-control);
+  overflow: hidden;
+  border: 1px solid rgba(15, 23, 42, 0.22);
+  box-shadow: 0 1px 1px rgba(15, 23, 42, 0.08);
   flex-shrink: 0;
+  background: var(--surface);
+}
+
+.uf-flag-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .status-dot {
@@ -61,87 +71,6 @@
   background: var(--surface);
   border: 1px solid var(--border);
   box-shadow: var(--shadow);
-}
-
-.city-hero::before {
-  content: "";
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 5px;
-  background: var(--flag-stripe);
-  z-index: 3;
-}
-
-/* Pure-CSS Cobogó / Biome patterns (zero GPU raster filters) */
-.city-hero::after {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto 0;
-  height: 5px;
-  z-index: 2;
-  pointer-events: none;
-  opacity: 0.72;
-  background: repeating-linear-gradient(
-    90deg,
-    var(--primary) 0 18px,
-    transparent 18px 24px,
-    var(--accent) 24px 34px,
-    transparent 34px 40px
-  );
-}
-
-.city-hero[data-hero-biome="amazonia"]::after {
-  background: repeating-linear-gradient(
-    115deg,
-    var(--primary) 0 14px,
-    color-mix(in srgb, var(--primary) 35%, transparent) 14px 22px,
-    var(--gold) 22px 28px
-  );
-}
-
-.city-hero[data-hero-biome="caatinga"]::after {
-  background: repeating-linear-gradient(
-    90deg,
-    var(--accent) 0 12px,
-    var(--gold) 12px 20px,
-    transparent 20px 26px
-  );
-}
-
-.city-hero[data-hero-biome="cerrado"]::after {
-  background: repeating-linear-gradient(
-    135deg,
-    var(--gold) 0 10px,
-    var(--primary) 10px 22px,
-    transparent 22px 28px
-  );
-}
-
-.city-hero[data-hero-biome="mata-atlantica"]::after {
-  background: repeating-linear-gradient(
-    90deg,
-    var(--primary) 0 20px,
-    var(--primary-soft) 20px 26px,
-    var(--accent) 26px 34px
-  );
-}
-
-.city-hero[data-hero-biome="pampa"]::after {
-  background: repeating-linear-gradient(
-    90deg,
-    var(--primary) 0 28px,
-    var(--gold) 28px 34px,
-    var(--accent) 34px 42px
-  );
-}
-
-.city-hero[data-hero-biome="pantanal"]::after {
-  background: repeating-linear-gradient(
-    65deg,
-    var(--primary) 0 16px,
-    var(--map-hover) 16px 24px,
-    var(--gold) 24px 30px
-  );
 }
 
 .city-hero-media {

@@ -453,6 +453,7 @@ function describeCivicJourney(profileId) {
 
   if (profileId === "osc") {
     return {
+      label: "OSC / Conselho",
       tab: "reputation",
       subtab: "overview",
       glossaryTerm: "raci",
@@ -463,6 +464,7 @@ function describeCivicJourney(profileId) {
   }
   if (profileId === "fork") {
     return {
+      label: "Auditor / Fork Pacífico",
       tab: "curation",
       subtab: "federation",
       glossaryTerm: "fork-pacifico",
@@ -470,6 +472,7 @@ function describeCivicJourney(profileId) {
     };
   }
   return {
+    label: "Morador / Território",
     tab: "territory",
     subtab: null,
     glossaryTerm: "piso-leontief",
@@ -479,9 +482,11 @@ function describeCivicJourney(profileId) {
   };
 }
 
-export function initCivicJourneySelector(switchTabFn) {
+export function initCivicJourneySelector(switchTabFn, { onSelect } = {}) {
   if (typeof document === "undefined") return;
   const bar = document.getElementById("civic-journey-bar");
+  const toggleBtn = document.getElementById("header-journey-btn");
+  const valueEl = document.getElementById("header-journey-text");
   if (!bar) return;
 
   const buttons = [
@@ -492,12 +497,27 @@ export function initCivicJourneySelector(switchTabFn) {
   const hintEl = document.getElementById("civic-journey-hint");
   const glossaryBtn = document.getElementById("journey-glossary-link");
 
+  const setExpanded = (open) => {
+    bar.hidden = !open;
+    if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(Boolean(open)));
+  };
+
+  toggleBtn?.addEventListener("click", () => {
+    const nextOpen = bar.hidden;
+    setExpanded(nextOpen);
+    if (nextOpen) {
+      const activePill = buttons.find((b) => b.getAttribute("aria-pressed") === "true") || buttons[0];
+      activePill?.focus();
+    }
+  });
+
   const applyJourney = (profileId, { navigate = false } = {}) => {
     const valid = profileId === "osc" || profileId === "fork" ? profileId : "cidadao";
     const meta = describeCivicJourney(valid);
     for (const btn of buttons) {
       btn.setAttribute("aria-pressed", btn.dataset.journey === valid ? "true" : "false");
     }
+    if (valueEl) valueEl.textContent = meta.label;
     if (hintEl) hintEl.textContent = meta.hint;
     if (glossaryBtn) glossaryBtn.setAttribute("data-glossary-term", meta.glossaryTerm);
     try {
@@ -507,6 +527,7 @@ export function initCivicJourneySelector(switchTabFn) {
     }
     if (navigate && typeof switchTabFn === "function") {
       switchTabFn(meta.tab, meta.subtab ? { subtab: meta.subtab } : undefined);
+      if (typeof onSelect === "function") onSelect(valid);
     }
   };
 

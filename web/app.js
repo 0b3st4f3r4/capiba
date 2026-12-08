@@ -392,8 +392,6 @@ function updateConnectionBanner() {
     textEl.textContent =
       "Cofre Temporal (SHA-256 local), Fila Offline DTN, Acessibilidade AAA e Temas das 27 UFs continuam operacionais.";
     if (connectBtn) connectBtn.hidden = false;
-    const headerCity = $("#header-city-text");
-    if (headerCity) headerCity.textContent = "Modo estático (sem API)";
     const topCity = $("#topbar-city-label");
     if (topCity) topCity.textContent = "Modo estático";
     const heroCity = $("#hero-city-name");
@@ -464,7 +462,6 @@ function bindGlobalNavigation() {
     $("#service-dock-toggle")?.focus();
   });
   $("#header-theme-btn")?.addEventListener("click", () => toggleColorMode());
-  $("#header-city-btn")?.addEventListener("click", () => setServiceDockOpen(false));
   $("#header-auth-btn")?.addEventListener("click", () => setServiceDockOpen(false));
   $("#header-ledger-btn")?.addEventListener("click", () => {
     setServiceDockOpen(false);
