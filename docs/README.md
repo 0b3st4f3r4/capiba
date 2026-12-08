@@ -25,6 +25,3 @@ Use o roteiro abaixo de acordo com o que você busca entender ou operar:
 
 ### 5. Para implantar e operar em produção
 - **[Operação, Hardening e Deploy](operacao-e-deploy.md)** — Deploy 100% nacional em VPS brasileira (`Docker Compose + Caddy + Litestream S3`), automação **OpenTofu (Magalu Cloud)**, Kubernetes (**Umbrella Helm Chart + k3s**), Canary/Blue-Green, **Federação mTLS**, otimizações de RAM/disco e backend **PostgreSQL 16+**.
-
-### 6. Para consultar o catálogo de serviços e o planejamento de evolução
-- **[Catálogo de Serviços Atuais, Auditorias Técnicas e Propostas de Evolução](catalogo-servicos-e-propostas-evolucao.md)** — Inventário completo de serviços nos 11 domínios do Capiba, divergências código × documentação, 8 auditorias transversais verificadas (`file:line`/`wc -l`: variáveis globais, Big O, design/monólitos, DRY/"reuso sempre", segurança/LGPD, SRE k3s zero-downtime, qualidade E2E e ciência política/metodologia), 30 propostas `EVO-*` em 3 frentes e roadmap em 7 trilhas de time.
