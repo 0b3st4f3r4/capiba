@@ -298,6 +298,17 @@ pub fn is_pre_emancipation_for_ibge(ibge_code: &str, valid_year: i64) -> bool {
     emancipation_year_for_ibge(ibge_code).is_some_and(|year| valid_year < year)
 }
 
+/// Returns `CoddStatusTag::NotAskable` whenever `valid_year` precedes the official emancipation
+/// year of `ibge_code`, and `CoddStatusTag::Known` otherwise.
+#[must_use]
+pub fn historical_ibge_codd_status(ibge_code: &str, valid_year: i64) -> CoddStatusTag {
+    if is_pre_emancipation_for_ibge(ibge_code, valid_year) {
+        CoddStatusTag::NotAskable
+    } else {
+        CoddStatusTag::Known
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionalScopeKind {
     Municipality,
@@ -1802,12 +1813,32 @@ mod tests {
         assert_eq!(emancipation_year_for_ibge("5101837"), Some(2025));
         assert!(is_pre_emancipation_for_ibge("5101837", 2024));
         assert!(!is_pre_emancipation_for_ibge("5101837", 2025));
+        assert_eq!(
+            historical_ibge_codd_status("5101837", 2024),
+            CoddStatusTag::NotAskable
+        );
+        assert_eq!(
+            historical_ibge_codd_status("5101837", 2025),
+            CoddStatusTag::Known
+        );
         for code_2013 in ["1504752", "5006275", "4212650", "4314548", "4220000"] {
             assert_eq!(emancipation_year_for_ibge(code_2013), Some(2013));
             assert!(is_pre_emancipation_for_ibge(code_2013, 2012));
             assert!(!is_pre_emancipation_for_ibge(code_2013, 2013));
+            assert_eq!(
+                historical_ibge_codd_status(code_2013, 2012),
+                CoddStatusTag::NotAskable
+            );
+            assert_eq!(
+                historical_ibge_codd_status(code_2013, 2013),
+                CoddStatusTag::Known
+            );
         }
         assert_eq!(emancipation_year_for_ibge("2611606"), None);
+        assert_eq!(
+            historical_ibge_codd_status("2611606", 2010),
+            CoddStatusTag::Known
+        );
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub mod civic_stoch;
 pub mod cpf;
 pub mod geo;
 pub mod ledger;
+pub mod participatory;
 pub mod privacy;
 pub mod regional;
 pub mod reputation;
@@ -57,13 +58,22 @@ pub use capital::{
     evaluate_contract_audit_with_connector, hub_capture_ratio_ppm, resolve_disbursement_state,
     should_trigger_regulator_parallel_gate,
 };
+pub use participatory::{
+    FieldProtocolSafetyAudit, FieldSafetyViolationKind, LOCALIZED_VOICE_MIN_COMPREHENSION_PPM,
+    LocalizedVoiceFallbackDirective, MIN_LOW_EDUCATION_SAMPLE_SIZE,
+    MIN_PARTICIPATORY_SAMPLE_SIZE, MIN_UNLINKED_RESIDENTS_RATIO_PPM, MacroRegionCode,
+    ParticipatoryEvaluationReport, ParticipatorySessionRecord, ParticipatoryWave,
+    StopTheLineReason, TASK1_MIN_COMPLETION_PPM, TASKS_2_TO_4_MIN_COMPLETION_PPM,
+    evaluate_participatory_validation,
+};
 pub use regional::{
     DidComparisonLevel, DidLevelResult, DidStratumKey, DidUnitObservation,
     INTERSECTIONAL_MIN_EVENTS, INTERSECTIONAL_MIN_POPULATION, IntersectionalEquitySummary,
     IntersectionalGroupPool, IntersectionalScaleLevel, IntersectionalStratumInput,
     PopulationSizeTier, RCL_TIER_3K_CENTS, RCL_TIER_5K_CENTS, RCL_TIER_8K_CENTS, RclPerCapitaTier,
     ThreeLevelDidResult, compute_intersectional_equity_summary, compute_level_stratified_did,
-    compute_sanitation_gap_ppm, compute_three_level_stratified_did, resolve_intersectional_pool,
+    compute_sanitation_gap_ppm, compute_three_level_stratified_did, historical_ibge_codd_status,
+    resolve_intersectional_pool,
 };
 
 /// Thin compatibility shim re-exporting [`civic_stoch`] / [`capiba_stoch::core`] /
