@@ -45,6 +45,11 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | `POST /api/municipalities/activate` | Ativa e enriquece sob demanda qualquer município do catálogo nacional via APIs oficiais. |
 | `GET /api/municipalities/compare` | Comparador lado a lado entre 2 e 4 municípios ativos (`?ids=...`). |
 | `GET /api/territories` | Lista territórios/subdivisões (municípios, RPAs, distritos, bairros, setores). |
+| `GET /api/regions` | Lista regiões analíticas/federativas multiescala (macrorregiões, RGIs, RGInts, RMs, regiões de saúde, bacias, biomas, consórcios) e contagem de municípios-folha. |
+| `GET /api/regions/{id}/rollup` | Consolida rollup zero-float direto das folhas municipais (`territory_closure`), com piso de Leontief, Gini intra-regional, Codd 4 estados e selo `is_provisional`. |
+| `GET /api/regions/{id}/drilldown` | Retorna os municípios-folha de uma região com sinalização automática `suppressed_small_cell` (`< 5 mil hab`). |
+| `GET /api/safe-channel/feed` | Lê mensagens cifradas do Canal Seguro nativo em `super_bucket=0..7` com cabeçalho obrigatório `Cache-Control: no-store`. |
+| `POST /api/safe-channel/messages` | Persiste envelope cifrado (`ECDH P-256 + AES-GCM`, padding `>= 128 B`) no dead-drop sem registrar IP ou identificadores do remetente. |
 | `GET /api/territories/{territory_id}/dossier` | Dossiê completo do território (indicadores IBGE/INEP/SIM, rede física, mandatos TSE e sinais). |
 | `GET /api/territories/{territory_id}/provenance` | Proveniência oficial dos 6 Eixos (`ingested`, `entity_omission_verified`, `connector_pending`, `source_unavailable`) + `payload_sha256`. |
 | `GET /api/territories/{territory_id}/geojson` | Malha GeoJSON oficial do território (RPAs, bairros Censo 2022, distritos, setores urbano/rural). |

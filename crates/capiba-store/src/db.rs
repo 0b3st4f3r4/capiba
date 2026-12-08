@@ -357,6 +357,12 @@ pub fn init_schema(conn: &Connection) -> StoreResult<()> {
         "Civic SQLite baseline schema + custody_ledger_kv + schema_migrations",
         SCHEMA_SQL,
     )?;
+    crate::migrations::record_sqlite_migration(
+        conn,
+        "0002_phase1_micro_macro_and_safe_channel",
+        "DAG regional meshes, rollup snapshots, RACI federative locks & safe-channel dead drops",
+        SCHEMA_SQL,
+    )?;
     Ok(())
 }
 
@@ -370,6 +376,17 @@ fn table_column_names(conn: &Connection, table: &str) -> StoreResult<Vec<String>
 }
 
 fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
+    let terr_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'territories'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let needs_territories_rebuild = terr_sql
+        .as_deref()
+        .is_some_and(|s| !s.contains("immediate_region"));
+
     let prov_sql: Option<String> = conn
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'territory_data_provenance'",
@@ -412,7 +429,8 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
     let needs_votes_rebuild = vote_cols.iter().any(|c| c == "vote_share")
         && !vote_cols.iter().any(|c| c == "vote_share_ppm");
 
-    if !needs_prov_rebuild
+    if !needs_territories_rebuild
+        && !needs_prov_rebuild
         && !needs_s3star_rebuild
         && !needs_signals_rebuild
         && !needs_indicators_rebuild
@@ -430,6 +448,57 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
 
     let res = (|| -> StoreResult<()> {
         let tx = conn.unchecked_transaction()?;
+
+        if needs_territories_rebuild {
+            tx.execute_batch(
+                "CREATE TABLE territories_new (
+                    id TEXT PRIMARY KEY,
+                    parent_id TEXT REFERENCES territories_new(id) ON DELETE RESTRICT,
+                    level TEXT NOT NULL CHECK (
+                        level IN (
+                            'country',
+                            'macroregion',
+                            'state',
+                            'intermediate_region',
+                            'immediate_region',
+                            'metropolitan_region',
+                            'health_region',
+                            'intermunicipal_consortium',
+                            'watershed_basin',
+                            'biome',
+                            'municipality',
+                            'judicial_district',
+                            'rpa_or_district',
+                            'neighborhood',
+                            'census_tract',
+                            'electoral_zone',
+                            'custom_zone'
+                        )
+                    ),
+                    name TEXT NOT NULL,
+                    ibge_code TEXT,
+                    geometry_ref TEXT,
+                    centroid_lat REAL,
+                    centroid_lon REAL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO territories_new (
+                    id, parent_id, level, name, ibge_code, geometry_ref,
+                    centroid_lat, centroid_lon, metadata_json, created_at
+                )
+                SELECT
+                    id, parent_id, level, name, ibge_code, geometry_ref,
+                    centroid_lat, centroid_lon, metadata_json, created_at
+                FROM territories;
+                DROP TABLE territories;
+                ALTER TABLE territories_new RENAME TO territories;
+                CREATE INDEX IF NOT EXISTS idx_territories_parent ON territories(parent_id);
+                CREATE INDEX IF NOT EXISTS idx_territories_level ON territories(level);
+                CREATE INDEX IF NOT EXISTS idx_territories_ibge ON territories(ibge_code);
+                CREATE INDEX IF NOT EXISTS idx_territories_level_coords ON territories(level, centroid_lat, centroid_lon);",
+            )?;
+        }
 
         if needs_prov_rebuild {
             tx.execute_batch(

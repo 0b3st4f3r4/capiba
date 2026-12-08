@@ -154,6 +154,23 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         // Territorial Intelligence & Institutional Catalog
         .route("/api/domains", get(health::list_domains_handler))
         .route("/api/territories", get(territories::list_territories_handler))
+        .route("/api/regions", get(routes::regions::list_regions_handler))
+        .route(
+            "/api/regions/{id}/rollup",
+            get(routes::regions::region_rollup_handler),
+        )
+        .route(
+            "/api/regions/{id}/drilldown",
+            get(routes::regions::region_drilldown_handler),
+        )
+        .route(
+            "/api/safe-channel/feed",
+            get(routes::safe_channel::safe_channel_feed_handler),
+        )
+        .route(
+            "/api/safe-channel/messages",
+            post(routes::safe_channel::safe_channel_post_handler),
+        )
         .route(
             "/api/territories/{territory_id}/dossier",
             get(territories::territory_dossier_handler),

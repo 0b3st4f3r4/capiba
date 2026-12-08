@@ -1,8 +1,8 @@
 /* Capiba PWA — Interactive Brazil Map (27 UFs SVG) & Municipality Comparator */
 
-import { $, nav, openModalDialog, renderErrorState, showToast, state } from "./state.js";
+import { $, TERRITORY_LEVEL_LABELS, nav, openModalDialog, renderErrorState, showToast, state } from "./state.js";
 import { escapeHtml, formatBrl, formatMathHtml, formatNumber } from "./format.js";
-import { apiRequest } from "./api.js";
+import { apiRequest, fetchRegionDrilldown, fetchRegionRollup, fetchRegions } from "./api.js";
 import { formatSignalCount } from "./uf-theme.js";
 import { renderMethodologyBadgeHtml } from "./methodology.js";
 
@@ -293,6 +293,7 @@ export function renderSelectedUfDetail(uf, info) {
         <strong>${escapeHtml(info?.name || uf)} (${escapeHtml(uf)})</strong>
         <span class="badge badge-primary">${escapeHtml(info?.active_municipalities ?? activeInUf.length)} / ${escapeHtml(info?.total_municipalities ?? "—")} municípios ativos</span>
       </div>
+      ${renderRegionalScaleBreadcrumbHtml()}
       ${idebSummaryHtml}
       ${idebLateYearsSummaryHtml}
       ${incomeSummaryHtml}
@@ -600,6 +601,52 @@ export async function handleCompareMunicipalities() {
       kind: err?.kind || "",
       onRetry: handleCompareMunicipalities
     });
+  }
+}
+
+export function renderRegionalScaleBreadcrumbHtml(rollup = state.activeRegionRollup, breadcrumb = state.regionalBreadcrumb) {
+  const chain = Array.isArray(breadcrumb) && breadcrumb.length
+    ? breadcrumb
+    : [
+        { id: "ter_br", level: "country", name: "Brasil" },
+        ...(state.selectedOverviewUf
+          ? [{ id: `ter_uf_${String(state.selectedOverviewUf).toLowerCase()}`, level: "state", name: state.selectedOverviewUf }]
+          : []),
+        ...(state.activeMunicipality
+          ? [{ id: state.activeMunicipality.id, level: "municipality", name: state.activeMunicipality.name }]
+          : [])
+      ];
+  const crumbsHtml = chain
+    .map((node) => {
+      const lvl = TERRITORY_LEVEL_LABELS[node.level] || node.level || "Escala";
+      return `<span class="badge badge-muted">${escapeHtml(lvl)}: ${escapeHtml(node.name || node.id)}</span>`;
+    })
+    .join(" <span aria-hidden=\"true\">›</span> ");
+  const provBadge = rollup?.is_provisional
+    ? `<span class="badge badge-accent" title="Agregação direta das folhas sem quórum FROST t-de-n">Provisório · sem consenso FROST</span>`
+    : rollup
+      ? `<span class="badge badge-success">Consolidado FROST</span>`
+      : "";
+  return `
+    <div class="regional-scale-breadcrumb u-mt-xs" aria-label="Escala micro-ao-macro">
+      ${crumbsHtml} ${provBadge}
+    </div>
+  `;
+}
+
+export async function loadRegionalScaleOverview(regionId, { meshId = state.regionalMeshId || "ibge_macro_5" } = {}) {
+  try {
+    const regions = await fetchRegions({ meshId });
+    const rollup = regionId ? await fetchRegionRollup(regionId, { meshId }) : null;
+    const drill = regionId ? await fetchRegionDrilldown(regionId, { meshId }) : null;
+    state.activeRegionRollup = rollup;
+    state.regionalBreadcrumb = [
+      { id: "ter_br", level: "country", name: "Brasil" },
+      ...(rollup ? [{ id: rollup.territory_id, level: rollup.territory_level, name: rollup.territory_name }] : [])
+    ];
+    return { regions, rollup, drill };
+  } catch {
+    return null;
   }
 }
 

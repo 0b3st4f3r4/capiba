@@ -120,7 +120,9 @@ pub fn get_mediated_entity_profile(
         let kind = classify_institutional_kind(Some(&unit_kind), &id, &name);
         if !matches!(
             kind,
-            MediatedEntityKind::Suas | MediatedEntityKind::ConselhoTutelar
+            MediatedEntityKind::Suas
+                | MediatedEntityKind::ConselhoTutelar
+                | MediatedEntityKind::ExternalGuarantor
         ) {
             return Ok(None);
         }
@@ -247,7 +249,7 @@ pub fn submit_mediated_signal(
     }
     let Some(entity_kind) = MediatedEntityKind::parse(&input.mediated_entity_kind) else {
         return Err(StoreError::BadRequest(String::from(
-            "mediated_entity_kind inválido: esperado 'osc', 'suas' ou 'conselho_tutelar'.",
+            "mediated_entity_kind inválido: esperado 'osc', 'suas', 'conselho_tutelar' ou 'external_guarantor'.",
         )));
     };
 

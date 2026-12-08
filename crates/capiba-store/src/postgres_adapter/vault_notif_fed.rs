@@ -727,6 +727,7 @@ impl VaultStorePort for PostgresCivicStore {
                 .await
                 .map_err(|e| pg_err("seal_vault_tx", e))?;
 
+            let mut territory_pop_opt: Option<i64> = None;
             if let Some(ref tid) = clean_terr {
                 let exists = tx
                     .query_opt("SELECT id FROM territories WHERE id = $1", &[&tid])
@@ -737,7 +738,34 @@ impl VaultStorePort for PostgresCivicStore {
                         "Território inexistente: {tid}"
                     )));
                 }
+                let pop_row = tx
+                    .query_opt(
+                        "SELECT metric_value_x10000
+                         FROM territory_indicators
+                         WHERE territory_id = $1 AND metric_key = 'populacao_total'
+                         ORDER BY reference_year DESC
+                         LIMIT 1",
+                        &[&tid],
+                    )
+                    .await
+                    .map_err(|e| pg_err("seal_vault_pop", e))?;
+                territory_pop_opt = pop_row
+                    .map(|r| (r.get::<_, i64>(0) / 10_000).max(0));
             }
+
+            let should_blind = input.protective_mode
+                || capiba_core::privacy::requires_small_cell_suppression(
+                    territory_pop_opt,
+                    capiba_core::privacy::MIN_SIGNAL_DISCLOSURE_K,
+                );
+            let territory_commitment = if should_blind {
+                clean_terr.as_ref().map(|tid| {
+                    sha256_hex(format!("capiba:vault-terr:v1|{tid}|{clean_nonce}").as_bytes())
+                })
+            } else {
+                None
+            };
+            let persisted_terr: Option<String> = if should_blind { None } else { clean_terr };
 
             let cap_id_hex =
                 sha256_hex(format!("capiba:vault:v1|{norm_pk}|{clean_nonce}").as_bytes());
@@ -759,7 +787,9 @@ impl VaultStorePort for PostgresCivicStore {
                 &json!({
                     "seal_id": seal_id,
                     "evidence_sha256": norm_sha,
-                    "territory_id": clean_terr,
+                    "territory_id": persisted_terr,
+                    "territory_commitment": territory_commitment,
+                    "blinded": should_blind,
                     "category": clean_cat,
                     "sealing_pubkey_hex": norm_pk,
                 }),
@@ -771,7 +801,9 @@ impl VaultStorePort for PostgresCivicStore {
                 "version": "capiba:vault-receipt:v1",
                 "seal_id": seal_id,
                 "evidence_sha256": norm_sha,
-                "territory_id": clean_terr,
+                "territory_id": persisted_terr,
+                "territory_commitment": territory_commitment,
+                "blinded": should_blind,
                 "category": clean_cat,
                 "sealing_pubkey_hex": norm_pk,
                 "sealing_signature_hex": norm_sig,
@@ -803,7 +835,7 @@ impl VaultStorePort for PostgresCivicStore {
                 &[
                     &seal_id,
                     &norm_sha,
-                    &clean_terr,
+                    &persisted_terr,
                     &clean_cat,
                     &norm_pk,
                     &norm_sig,
@@ -823,7 +855,9 @@ impl VaultStorePort for PostgresCivicStore {
             Ok(VaultSealReceiptOut {
                 seal_id,
                 evidence_sha256: norm_sha,
-                territory_id: clean_terr,
+                territory_id: persisted_terr,
+                territory_commitment,
+                blinded: should_blind,
                 category: clean_cat,
                 sealing_pubkey_hex: norm_pk,
                 sealing_signature_hex: norm_sig,

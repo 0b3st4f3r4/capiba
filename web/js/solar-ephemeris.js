@@ -526,3 +526,112 @@ export function renderSolarArcSvg(solar) {
     </svg>
   `;
 }
+
+/* Native Safe Channel facade (zero-log ECDH P-256 + AES-GCM dead-drop over rotating super_bucket 0..7) */
+const SAFE_CHANNEL_BORROWED_TTL_MS = 5 * 60 * 1000;
+const safeChannelVolatileState = {
+  lastEnvelope: null,
+  purgeTimerId: null
+};
+
+export function wipeSafeChannelMemory() {
+  if (safeChannelVolatileState.purgeTimerId !== null && typeof clearTimeout === "function") {
+    clearTimeout(safeChannelVolatileState.purgeTimerId);
+  }
+  safeChannelVolatileState.purgeTimerId = null;
+  safeChannelVolatileState.lastEnvelope = null;
+}
+
+export function scheduleBorrowedDeviceAutoPurge(ttlMs = SAFE_CHANNEL_BORROWED_TTL_MS, onPurged = null) {
+  wipeSafeChannelMemory();
+  const clamped = Math.min(Math.max(1000, Number(ttlMs) || SAFE_CHANNEL_BORROWED_TTL_MS), SAFE_CHANNEL_BORROWED_TTL_MS);
+  if (typeof setTimeout === "function") {
+    safeChannelVolatileState.purgeTimerId = setTimeout(() => {
+      wipeSafeChannelMemory();
+      if (typeof onPurged === "function") onPurged();
+    }, clamped);
+  }
+  return clamped;
+}
+
+export async function computeSafeChannelSuperBucket(recipientSeed, dayEpoch = Math.floor(Date.now() / 86_400_000)) {
+  const raw = new TextEncoder().encode(`${String(recipientSeed || "").trim()}:${Math.trunc(dayEpoch)}`);
+  if (typeof crypto !== "undefined" && crypto.subtle) {
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", raw));
+    return Number(digest[0] % 8);
+  }
+  let acc = 0;
+  for (let i = 0; i < raw.length; i += 1) acc = (acc + raw[i]) & 0x7fffffff;
+  return acc % 8;
+}
+
+export async function encryptSafeChannelEnvelope(plaintext, recipientEcdhPublicKeyJwk, { minPadBytes = 128 } = {}) {
+  if (typeof crypto === "undefined" || !crypto.subtle) {
+    throw new Error("WebCrypto indisponível neste navegador para cifragem do Canal Seguro.");
+  }
+  const peerPub = await crypto.subtle.importKey(
+    "jwk",
+    recipientEcdhPublicKeyJwk,
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    []
+  );
+  const ephemeral = await crypto.subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" },
+    true,
+    ["deriveKey"]
+  );
+  const aesKey = await crypto.subtle.deriveKey(
+    { name: "ECDH", public: peerPub },
+    ephemeral.privateKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt"]
+  );
+  const msgBytes = new TextEncoder().encode(String(plaintext || ""));
+  const targetLen = Math.max(128, Math.min(4096, Number(minPadBytes) || 128), msgBytes.length + 2);
+  const padded = new Uint8Array(targetLen);
+  padded[0] = (msgBytes.length >> 8) & 0xff;
+  padded[1] = msgBytes.length & 0xff;
+  padded.set(msgBytes, 2);
+  if (targetLen > msgBytes.length + 2) {
+    crypto.getRandomValues(padded.subarray(msgBytes.length + 2));
+  }
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, padded));
+  const ephemPub = await crypto.subtle.exportKey("jwk", ephemeral.publicKey);
+  const wireObj = { epk: ephemPub, iv: Array.from(iv), ct: Array.from(cipher) };
+  const payloadB64 = btoa(unescape(encodeURIComponent(JSON.stringify(wireObj))));
+  safeChannelVolatileState.lastEnvelope = { payloadB64, paddedLen: targetLen };
+  return { payload_b64: payloadB64, padded_len: targetLen };
+}
+
+export async function sendSafeChannelMessage(packet, { borrowedDevice = true, baseUrl = "" } = {}) {
+  const resp = await fetch(`${baseUrl}/api/safe-channel/messages`, {
+    method: "POST",
+    cache: "no-store",
+    credentials: "omit",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(packet)
+  });
+  if (borrowedDevice) {
+    scheduleBorrowedDeviceAutoPurge(SAFE_CHANNEL_BORROWED_TTL_MS);
+  }
+  if (!resp.ok) throw new Error(`Falha ao enviar pacote no Canal Seguro (HTTP ${resp.status}).`);
+  return resp.json();
+}
+
+export async function pollSafeChannelFeed(bucket, { afterSeq = 0, limit = 16, baseUrl = "" } = {}) {
+  const qs = new URLSearchParams({
+    bucket: String(bucket),
+    after_seq: String(Math.max(0, Number(afterSeq) || 0)),
+    limit: String(Math.min(64, Math.max(1, Number(limit) || 16)))
+  });
+  const resp = await fetch(`${baseUrl}/api/safe-channel/feed?${qs.toString()}`, {
+    method: "GET",
+    cache: "no-store",
+    credentials: "omit"
+  });
+  if (!resp.ok) throw new Error(`Falha ao ler Canal Seguro (HTTP ${resp.status}).`);
+  return resp.json();
+}

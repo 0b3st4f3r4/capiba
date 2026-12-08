@@ -1426,6 +1426,7 @@ fn temporal_vault_seal_verify_tamper_detection_and_nonce_replay() {
             sealing_pubkey_hex: pk_hex.clone(),
             sealing_signature_hex: sig_hex.clone(),
             nonce: String::from(nonce),
+            protective_mode: false,
         },
     )
     .unwrap_err();
@@ -1442,6 +1443,7 @@ fn temporal_vault_seal_verify_tamper_detection_and_nonce_replay() {
             sealing_pubkey_hex: pk_hex.clone(),
             sealing_signature_hex: hex::encode([0x11u8; 64]),
             nonce: String::from(nonce),
+            protective_mode: false,
         },
     )
     .unwrap_err();
@@ -1458,6 +1460,7 @@ fn temporal_vault_seal_verify_tamper_detection_and_nonce_replay() {
             sealing_pubkey_hex: pk_hex.clone(),
             sealing_signature_hex: sig_hex.clone(),
             nonce: String::from(nonce),
+            protective_mode: false,
         },
     )
     .expect("seal vault");
@@ -1483,6 +1486,7 @@ fn temporal_vault_seal_verify_tamper_detection_and_nonce_replay() {
             sealing_pubkey_hex: pk_hex.clone(),
             sealing_signature_hex: sig_hex.clone(),
             nonce: String::from(nonce),
+            protective_mode: false,
         },
     )
     .unwrap_err();

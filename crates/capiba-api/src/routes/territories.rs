@@ -442,11 +442,60 @@ pub async fn territory_dossier_handler(
         .oltp
         .list_equivocation_certificates(None, None, Some(&territory_id))
         .await?;
+
+    let pop_from_ind = dossier
+        .indicators
+        .iter()
+        .find(|i| i.metric_key == "populacao_total" && !i.municipal_fallback)
+        .or_else(|| dossier.indicators.iter().find(|i| i.metric_key == "populacao_total"))
+        .map(|i| (i.metric_value.round() as i64).max(0));
+    let pop_opt = if pop_from_ind.is_some() {
+        pop_from_ind
+    } else if let Ok(db) = state.civic_sql_db() {
+        db.query_opt(
+            "SELECT metric_value_x10000 FROM territory_indicators
+             WHERE territory_id = ?1 AND metric_key = 'populacao_total'
+             ORDER BY reference_year DESC LIMIT 1",
+            &[capiba_store::sql_db::SqlParam::from(territory_id.as_str())],
+        )
+        .ok()
+        .flatten()
+        .and_then(|r| r.get_i64(0).ok())
+        .map(|v| (v / 10_000).max(0))
+    } else {
+        None
+    };
+
+    let sig_count = i64::try_from(dossier.signals.len()).unwrap_or(i64::MAX);
+    let small_pop = pop_opt.is_some_and(|p| p < capiba_core::privacy::MIN_SMALL_CELL_POP);
+    let small_cell_suppressed = !dossier.signals.is_empty()
+        && capiba_core::privacy::requires_small_cell_suppression(pop_opt, sig_count);
+    let digital_coercion_shadow_flag = small_pop || dossier.signals.is_empty();
+
     let mut val = serde_json::to_value(&dossier).map_err(StoreError::from)?;
     if let Some(obj) = val.as_object_mut() {
+        if small_cell_suppressed
+            && (small_pop || sig_count < capiba_core::privacy::MIN_SIGNAL_DISCLOSURE_K)
+            && let Some(arr) = obj.get_mut("signals").and_then(Value::as_array_mut)
+        {
+            for item in arr {
+                if let Some(sig_obj) = item.as_object_mut() {
+                    sig_obj.insert(
+                        String::from("summary"),
+                        Value::String(String::from(
+                            "[Proteção pequeno-N (<5 mil hab ou k<5): síntese suprimida da vitrine pública; encaminhada à fila protegida S1/S2+S3*]",
+                        )),
+                    );
+                    sig_obj.insert(String::from("facility_id"), Value::Null);
+                    sig_obj.insert(String::from("facility_name"), Value::Null);
+                    sig_obj.insert(String::from("small_cell_suppressed"), Value::Bool(true));
+                }
+            }
+        }
         let blind_spot = official_outcome_index
             .as_ref()
             .and_then(|oi| oi.epistemic_blind_spot.clone());
+        let outcome_available = official_outcome_index.is_some();
         obj.insert(
             String::from("official_outcome_index"),
             serde_json::to_value(official_outcome_index).map_err(StoreError::from)?,
@@ -458,6 +507,25 @@ pub async fn territory_dossier_handler(
         obj.insert(
             String::from("equivocation_certificates"),
             serde_json::to_value(equivocation_certificates).map_err(StoreError::from)?,
+        );
+        obj.insert(
+            String::from("small_cell_suppressed"),
+            Value::Bool(small_cell_suppressed),
+        );
+        obj.insert(
+            String::from("digital_coercion_shadow_flag"),
+            Value::Bool(digital_coercion_shadow_flag),
+        );
+        obj.insert(
+            String::from("contextual_evidence_pack"),
+            json!({
+                "territory_id": territory_id,
+                "population_estimate": pop_opt,
+                "official_outcome_available": outcome_available,
+                "small_cell_protection_active": small_cell_suppressed,
+                "excluded_attribution": ["emenda_pix", "fungible_pool"],
+                "note": "Contexto fiscal/estrutural local sem atribuição direta de Emenda Pix ou fonte fungível.",
+            }),
         );
     }
     Ok(Json(val))

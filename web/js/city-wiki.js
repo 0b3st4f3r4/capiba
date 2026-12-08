@@ -877,6 +877,10 @@ function renderCityWikiMarkup(wiki) {
           </div>
           <h2 class="city-wiki-title">${escapeHtml(wiki.city_name)} (${escapeHtml(wiki.uf)}) — Atlas &amp; Wiki das 3 Superfícies</h2>
           <p class="city-wiki-lead">${escapeHtml(wiki.lead_summary)}</p>
+          <div class="alert alert-info u-mt-xs" role="note">
+            <strong>Enciclopédia contextual:</strong> textos da Wikipédia/Wikidata não entram no cálculo de notas, alertas nem no encaminhamento RACI.
+            <span class="item-meta">Subnotificação oficial esperada em territórios sem ouvidoria ativa ou com bloqueio de acesso.</span>
+          </div>
         </div>
         <div class="city-wiki-ext-links">
           ${safeExternalLink(wiki.wikipedia_url, "Wikipédia PT")}

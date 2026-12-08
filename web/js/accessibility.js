@@ -15,7 +15,7 @@ const DEFAULT_PREFS = Object.freeze({
   reduceMotion: false,
   readableSpacing: false,
   highlightLinks: false,
-  plainGuide: false,
+  plainGuide: true,
   regionalVoice: true,
   ecoMode: false
 });
@@ -44,7 +44,7 @@ function sanitizePrefs(raw) {
     reduceMotion: Boolean(raw.reduceMotion),
     readableSpacing: Boolean(raw.readableSpacing),
     highlightLinks: Boolean(raw.highlightLinks),
-    plainGuide: Boolean(raw.plainGuide),
+    plainGuide: raw.plainGuide === undefined ? true : Boolean(raw.plainGuide),
     regionalVoice: raw.regionalVoice === undefined ? true : Boolean(raw.regionalVoice),
     ecoMode: Boolean(raw.ecoMode)
   };
@@ -104,6 +104,10 @@ function syncTtsUi(message = "") {
   if (btn) {
     btn.disabled = !supported;
     btn.setAttribute("aria-pressed", isSpeaking ? "true" : "false");
+    btn.setAttribute(
+      "aria-label",
+      isSpeaking ? "Parar leitura em voz alta" : "Ler conteúdo em voz alta em português"
+    );
   }
   if (label) {
     label.textContent = isSpeaking ? "Parar leitura em voz alta" : "Ler página ou seleção (pt-BR)";

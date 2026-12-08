@@ -27,6 +27,8 @@ pub struct SealVaultInput {
     pub sealing_pubkey_hex: String,
     pub sealing_signature_hex: String,
     pub nonce: String,
+    #[serde(default)]
+    pub protective_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +36,8 @@ pub struct VaultSealReceiptOut {
     pub seal_id: String,
     pub evidence_sha256: String,
     pub territory_id: Option<String>,
+    pub territory_commitment: Option<String>,
+    pub blinded: bool,
     pub category: String,
     pub sealing_pubkey_hex: String,
     pub sealing_signature_hex: String,
@@ -146,6 +150,7 @@ pub fn seal_temporal_vault_evidence(
 
     let tx = conn.transaction()?;
 
+    let mut territory_pop_opt: Option<i64> = None;
     if let Some(ref tid) = clean_terr {
         let exists: Option<String> = tx
             .query_row("SELECT id FROM territories WHERE id = ?1", [tid], |r| r.get(0))
@@ -155,7 +160,33 @@ pub fn seal_temporal_vault_evidence(
                 "Território inexistente: {tid}"
             )));
         }
+        let pop_x10k: Option<i64> = tx
+            .query_row(
+                "SELECT ti.metric_value_x10000
+                 FROM territory_indicators ti
+                 WHERE ti.territory_id = ?1 AND ti.metric_key = 'populacao_total'
+                 ORDER BY ti.reference_year DESC
+                 LIMIT 1",
+                [tid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        territory_pop_opt = pop_x10k.map(|v| (v / 10_000).max(0));
     }
+
+    let should_blind = input.protective_mode
+        || capiba_core::privacy::requires_small_cell_suppression(
+            territory_pop_opt,
+            capiba_core::privacy::MIN_SIGNAL_DISCLOSURE_K,
+        );
+    let territory_commitment = if should_blind {
+        clean_terr.as_ref().map(|tid| {
+            sha256_hex(format!("capiba:vault-terr:v1|{tid}|{clean_nonce}").as_bytes())
+        })
+    } else {
+        None
+    };
+    let persisted_terr: Option<String> = if should_blind { None } else { clean_terr };
 
     let cap_id_hex = sha256_hex(format!("capiba:vault:v1|{norm_pk}|{clean_nonce}").as_bytes());
     let expires_at = (Utc::now() + Duration::hours(24)).to_rfc3339();
@@ -176,7 +207,9 @@ pub fn seal_temporal_vault_evidence(
         &json!({
             "seal_id": seal_id,
             "evidence_sha256": norm_sha,
-            "territory_id": clean_terr,
+            "territory_id": persisted_terr,
+            "territory_commitment": territory_commitment,
+            "blinded": should_blind,
             "category": clean_cat,
             "sealing_pubkey_hex": norm_pk,
         }),
@@ -187,7 +220,9 @@ pub fn seal_temporal_vault_evidence(
         "version": "capiba:vault-receipt:v1",
         "seal_id": seal_id,
         "evidence_sha256": norm_sha,
-        "territory_id": clean_terr,
+        "territory_id": persisted_terr,
+        "territory_commitment": territory_commitment,
+        "blinded": should_blind,
         "category": clean_cat,
         "sealing_pubkey_hex": norm_pk,
         "sealing_signature_hex": norm_sig,
@@ -219,7 +254,7 @@ pub fn seal_temporal_vault_evidence(
         params![
             seal_id,
             norm_sha,
-            clean_terr,
+            persisted_terr,
             clean_cat,
             norm_pk,
             norm_sig,
@@ -235,7 +270,9 @@ pub fn seal_temporal_vault_evidence(
     Ok(VaultSealReceiptOut {
         seal_id,
         evidence_sha256: norm_sha,
-        territory_id: clean_terr,
+        territory_id: persisted_terr,
+        territory_commitment,
+        blinded: should_blind,
         category: clean_cat,
         sealing_pubkey_hex: norm_pk,
         sealing_signature_hex: norm_sig,
@@ -464,6 +501,7 @@ mod tests {
                     sealing_pubkey_hex: author_pk_hex.clone(),
                     sealing_signature_hex: author_sig_hex,
                     nonce: String::from(tag),
+                    protective_mode: false,
                 },
             )
             .expect("seal vault")
@@ -493,5 +531,60 @@ mod tests {
         let ver_valid =
             verify_temporal_vault_seal(&conn, &kp, &r3.seal_id).expect("verify valid");
         assert!(ver_valid.externally_anchored);
+    }
+
+    #[test]
+    fn small_cell_under_5k_pop_auto_blinds_vault_seal_and_preserves_verification() {
+        let mut conn = crate::db::open_connection(std::path::Path::new(":memory:")).expect("mem");
+        crate::db::init_schema(&conn).expect("schema");
+        let now = "2026-01-01T00:00:00Z";
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
+             VALUES ('ter_mun_small', NULL, 'municipality', 'Ingazeira', '2607109', '{}', ?1)",
+            params![now],
+        )
+        .expect("insert territory");
+        conn.execute(
+            "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+             VALUES ('ter_mun_small', 'populacao_total', 45000000, 'hab', 2025, 'ibge', ?1)",
+            params![now],
+        )
+        .expect("insert small pop");
+
+        let kp = HybridKeypair::from_seed_material("test-small-cell-vault").expect("kp");
+        let author_sk = SigningKey::from_bytes(&[77_u8; 32]);
+        let author_pk_hex = hex::encode(author_sk.verifying_key().to_bytes());
+        let ev_sha = "d".repeat(64);
+        let msg = temporal_vault_sealing_message(
+            &ev_sha,
+            Some("ter_mun_small"),
+            "retaliacao_ameaca",
+            "nonce-small-1",
+        );
+        let sig_hex = hex::encode(author_sk.sign(msg.as_bytes()).to_bytes());
+
+        let receipt = seal_temporal_vault_evidence(
+            &mut conn,
+            &kp,
+            &SealVaultInput {
+                evidence_sha256: ev_sha,
+                territory_id: Some(String::from("ter_mun_small")),
+                category: String::from("retaliacao_ameaca"),
+                sealing_pubkey_hex: author_pk_hex,
+                sealing_signature_hex: sig_hex,
+                nonce: String::from("nonce-small-1"),
+                protective_mode: false,
+            },
+        )
+        .expect("seal blinded small cell");
+
+        assert!(receipt.blinded);
+        assert!(receipt.territory_id.is_none());
+        assert!(receipt.territory_commitment.is_some());
+
+        let ver = verify_temporal_vault_seal(&conn, &kp, &receipt.seal_id).expect("verify blinded");
+        assert!(ver.valid);
+        assert!(ver.fields_consistent);
+        assert!(ver.ledger_present);
     }
 }

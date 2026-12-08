@@ -413,6 +413,7 @@ pub async fn run_oltp_conformance_suite(
                 sealing_pubkey_hex: hex::encode(signer.verifying_key().to_bytes()),
                 sealing_signature_hex: v_sig,
                 nonce: String::from("conf-vault-nonce-1"),
+                protective_mode: false,
             },
         )
         .await

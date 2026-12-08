@@ -168,6 +168,60 @@ export const GLOSSARY_ENTRIES = [
       "Qualquer comunidade ou conselho pode subir um nó Capiba próprio usando o ForkManifest e o corpus_bundle assinado por PQC, levando apenas dados públicos e verificáveis — sem jamais ter acesso ao banco privado de CPF (IdentityVaultStore) do nó de origem.",
     example: "Um conselho estadual ou coletivo local opera seu próprio servidor independente mantendo trilha Merkle auditável.",
     keywords: "fork pacifico clausula petrea iv autonomia corpus bundle pqc manifest"
+  },
+  {
+    id: "camada-cidada-provisorio",
+    term: "Painel Regional Provisório (Offline)",
+    shortTitle: "Consolidado local antes do quórum entre servidores",
+    summary:
+      "Quando o aplicativo agrega municípios em macrorregião, região imediata ou bacia sem confirmação FROST t-de-n da federação, o número é exibido com selo Provisório e fica fora da auditoria definitiva até sincronizar.",
+    example: "Você consegue enxergar o mapa regional no celular mesmo offline, sabendo que ainda falta o carimbo da rede.",
+    keywords: "provisorio offline rollup regional macrorregiao frost quorum"
+  },
+  {
+    id: "protecao-pequeno-n",
+    term: "Proteção de Cidades Pequenas (< 5 mil hab / k < 5)",
+    shortTitle: "Evita que moradores ou denunciantes sejam identificados",
+    summary:
+      "Em municípios com menos de 5 mil moradores ou menos de 5 relatos comparáveis, o Capiba cega o território na vitrine pública e encaminha a apuração diretamente para a fila protegida de garantidores (S1/S2+S3*).",
+    example: "Numa cidade pequena ou área rural, ninguém descobre quem enviou o alerta pela tela pública.",
+    keywords: "pequeno-n pequeno n 5000 k<5 cegamento protecao retaliação"
+  },
+  {
+    id: "algedonia-adaptativa",
+    term: "Alarme Regional Adaptativo (Micro ao Macro)",
+    shortTitle: "Capitais grandes não escondem colapso no interior",
+    summary:
+      "O cálculo regional lê diretamente cada município (sem média de média) e mede o pior gargalo (piso de Leontief), disparando alerta tanto por quantidade de cidades quanto pela parcela da população afetada.",
+    example: "Mesmo se a capital estiver bem, um colapso de água no sertão acende o alerta regional.",
+    keywords: "algedonia adaptativa micro macro leontief interior capital"
+  },
+  {
+    id: "capacidade-vs-opacidade",
+    term: "Falta de Equipe vs. Falta de Transparência",
+    shortTitle: "Separa cidade sem equipe de órgão que esconde dado",
+    summary:
+      "O Capiba diferencia lacuna por falta de capacidade técnica (ex.: conector pendente em município pequeno) de opacidade deliberada (quando o portal existe mas nega ou omite dados obrigatórios).",
+    example: "Cidades sem equipe recebem sinalização de apoio técnico; órgãos omissos seguem em cobrança.",
+    keywords: "capacidade burocratica opacidade suporte tecnico omissao"
+  },
+  {
+    id: "codd-desconhecido",
+    term: "Dado Não Informado ≠ Zero (Codd 4 Estados)",
+    shortTitle: "Ausência de medição nunca vira nota zero sintética",
+    summary:
+      "Na Camada Cidadã, distinguimos o que foi medido como zero real do que não foi publicado, não se aplica ao território ou está fora de recorte pré-emancipação.",
+    example: "Município emancipado depois do Censo fica fora do denominador até ter série própria.",
+    keywords: "codd 4 estados inapplicable unknown not_askable emancipacao"
+  },
+  {
+    id: "canal-seguro-nativo",
+    term: "Canal Seguro de Proteção (Sem Rastro)",
+    shortTitle: "Envio cifrado ponta a ponta para aparelho próprio ou emprestado",
+    summary:
+      "Empacota relatos sensíveis no próprio aparelho com criptografia ECDH P-256 + AES-GCM, divide em baldes rotativos sem registro de IP ou dispositivo e limpa o rascunho em até 5 minutos em celulares emprestados.",
+    example: "Você pode enviar prova sem deixar histórico nem cache no celular de outra pessoa.",
+    keywords: "canal seguro dead-drop super_bucket no-store aparelho emprestado"
   }
 ];
 

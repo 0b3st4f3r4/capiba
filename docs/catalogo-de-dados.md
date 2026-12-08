@@ -27,7 +27,7 @@
 
 ## 1. Auditoria Completa do Schema SQL (`sql/schema.sql` e `data/capiba_brasil.db`)
 
-O banco público cívico `data/capiba_brasil.db` implementa **40 tabelas** em `sql/schema.sql` (com paridade estrita em `sql/schema_postgres.sql`, incluindo os 37 núcleos originais + `territory_stoch_snapshots`, `schema_migrations` e `custody_ledger_kv` + `10` triggers), organizadas abaixo por domínio funcional, com contagem no baseline de referência, granularidade, chave primária e chaves de junção.
+O banco público cívico `data/capiba_brasil.db` implementa **45 tabelas** em `sql/schema.sql` (com paridade estrita em `sql/schema_postgres.sql`, incluindo os 37 núcleos originais + `territory_stoch_snapshots`, `schema_migrations`, `custody_ledger_kv`, `territory_meshes`, `territory_memberships`, `territory_closure`, `territory_rollup_snapshots` e `protected_signal_dead_drops` + `14` triggers), organizadas abaixo por domínio funcional, com contagem no baseline de referência, granularidade, chave primária e chaves de junção.
 
 ### 1.1 Núcleo Territorial, Autoridades e Matriz 3D/RACI
 
@@ -105,7 +105,7 @@ O banco público cívico `data/capiba_brasil.db` implementa **40 tabelas** em `s
 | 36 | `federation_peer_cursors` | **0** | Último `seq` aplicado por par | `peer_node_id` (`TEXT`) | — |
 | 37 | `federation_applied_events` | **0** | Log idempotente de eventos S2 já aplicados | `event_id` (`TEXT`) | — |
 
-> **Bancos Isolados Complementares (fora do Lakehouse e fora das 40 tabelas públicas):**
+> **Bancos Isolados Complementares (fora do Lakehouse e fora das 45 tabelas públicas):**
 > - **Cofre de Identidade LGPD (`data/capiba_identity.db`, `sql/identity_schema.sql`)**: **9 tabelas** (`citizen_accounts`, `citizen_sessions`, `citizen_temporary_stays`, `citizen_profile_updates`, `territorial_pass_daily_counters`, `citizen_email_challenges`, `govbr_oauth_states`, `govbr_pending_signups`, `schema_migrations`), todas com **0** registros no baseline.
 > - **Custódia Bitemporal (`data/capiba_custody.redb`)**: `33 KB` (banco key-value `redb` para FROST `t-of-n` e recibos bitemporais).
 
@@ -300,7 +300,7 @@ Além das correções críticas nos conectores existentes (`ibge.rs` lote `N6[al
 | **ANATEL Conectividade (`anatel.rs`)** | **C** | `anatel_conectividade` | `anatel.gov.br/dadosabertos/paineis_de_dados/acessos/acessos_{banda_larga_fixa,telefonia_movel}.zip` | `territory_indicators` (banda larga fixa, móvel, 4G/5G e densidades `/100hab`, viés digital $\rho_{R,Y}$) | `--sync-anatel` | `5.571` municípios `ingested`, `27.851` indicadores (`ref 2026-10`, `is_provisional=1`). |
 | **Point-in-Polygon Equipamentos (`facility_geo.rs`)** | **E/B** | — | `data/static/municipalities/*.geojson` (`1.024`) + `data/raw/ibge/*.gpkg` (`44` GPKGs / `37.036` polígonos) | Reatribuição sub-municipal de `public_facilities.territory_id` via ray-casting puro-Rust | `--sync-facility-geo` | `366.761` equipamentos checados; `84.193` reatribuídos em `986` municípios (`52.239` bairros, `18.835` distritos/RPAs, `13.119` setores). |
 
-*(Schema estendido em `sql/schema.sql` e `sql/schema_postgres.sql` totalizando **40 tabelas** públicas: além das colunas estocológicas adicionadas em `contractors.metadata_json`, `public_contracts.metadata_json`, `contractor_partners_qsa.cpf_cnpj_socio`, `territory_indicators.{is_provisional,reference_period}`, `budget_execution_loa.{reference_period,is_provisional,budget_basis}` e `territory_data_provenance.{source_total_records,is_truncated,reference_period,is_provisional,budget_basis}`, inclui `territory_stoch_snapshots`, `schema_migrations` e `custody_ledger_kv`.)*
+*(Schema estendido em `sql/schema.sql` e `sql/schema_postgres.sql` totalizando **45 tabelas** públicas: além das colunas estocológicas adicionadas em `contractors.metadata_json`, `public_contracts.metadata_json`, `contractor_partners_qsa.cpf_cnpj_socio`, `territory_indicators.{is_provisional,reference_period}`, `budget_execution_loa.{reference_period,is_provisional,budget_basis}` e `territory_data_provenance.{source_total_records,is_truncated,reference_period,is_provisional,budget_basis}`, inclui `territory_stoch_snapshots`, `schema_migrations`, `custody_ledger_kv`, `territory_meshes`, `territory_memberships`, `territory_closure`, `territory_rollup_snapshots` e `protected_signal_dead_drops`.)*
 
 ---
 

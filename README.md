@@ -43,7 +43,7 @@ Para responder a isso, o projeto combina **fontes oficiais primárias verificáv
 flowchart LR
     PUB["Fontes Oficiais Primárias<br/>IBGE · SICONFI · PNCP · QSA · TransfereGov<br/>CNES · INEP · SUAS · SIPIA · IPEA · MinC · TSE"]
     ETL["capiba-etl<br/>54/54 Conectores + Zero Dado Sintético"]
-    OLTP["capiba-store (SQLite WAL / Postgres 16+)<br/>40 tabelas cívicas + 10 triggers + Ed25519+ML-DSA-65 multi-época"]
+    OLTP["capiba-store (SQLite WAL / Postgres 16+)<br/>45 tabelas cívicas + 14 triggers + Ed25519+ML-DSA-65 multi-época"]
     VAULT["Cofre LGPD Isolado<br/>capiba_identity.db (9 tabelas · Argon2id · HMAC-SHA256)"]
     LAKE["capiba-lakehouse<br/>Bronze CAS Local/S3 · Iceberg/Parquet · PMTiles · CSR SHA-256 · Vetorial"]
     FED["capiba-federation<br/>FROST t-of-n · HyParView · redb L24 · Watchdog Solar"]
@@ -71,7 +71,7 @@ Todo o workspace utiliza **Rust edition 2024** com `#![forbid(unsafe_code)]` (ex
 | **`crates/capiba-stoch`** | Núcleo matemático e estocológico puro | `#![no_std]` + `alloc`, **zero deps externas**, `#![deny(clippy::float_arithmetic)]`, ponto fixo `SCALE = 1_000_000`, `CoddValue`, `Bitemporal`, `LPA2v`, lógica paraconsistente (`FdeState`), CRDTs (`RehabLattice`, `StoreCarryQueue`) e `Level1Cue` (`<= 10 bits/s`). | `MIT OR Apache-2.0` |
 | **`crates/capiba-core`** | Base de Confiança Cívica (Pure-TCB) | `#![no_std]` + `alloc`, compilável para `wasm32-unknown-unknown`. Tipos opacos `RawCpf` e `RawDeviceCoords` (doctests `compile_fail`), geometria inteira `0°..36°`, `SanitizedSummary` (ECA/LGPD), motor 4D Anti-Sombra, Divergência Financeira × Campo (`i64` centavos), Sistema 3\*, SHA-256 e Merkle. | `MIT OR Apache-2.0` |
 | **`crates/capiba-wasm`** | Verificador Zero-Trust no navegador | Porta `#![no_std]` com 7 exports WASM (`step`, `accept`, `diagnose`, `vectors_hash`, `abi_version`, `capiba_sha256`, `capiba_verify_merkle_root`) consumidos por `web/js/wasm-verifier.js` sob CSP estrita (`'wasm-unsafe-eval'`). | `MIT OR Apache-2.0` |
-| **`crates/capiba-store`** | Persistência OLTP, Cofre LGPD e PQC | Suporta **SQLite WAL** (padrão, zero deps externas) e **PostgreSQL 16+** (`--features postgres`) via traits `CivicOltpStore` e `IdentityVaultStore`. **40 tabelas** cívicas + **9 tabelas** isoladas de identidade + **10 triggers** imutáveis, pooling Bayesiano empírico, Argon2id, 2FA por e-mail, Gov.br OIDC PKCE, passes cegos e rotação multi-época `ed25519+ml-dsa-65` (`fips204`). | `AGPL-3.0-only` |
+| **`crates/capiba-store`** | Persistência OLTP, Cofre LGPD e PQC | Suporta **SQLite WAL** (padrão, zero deps externas) e **PostgreSQL 16+** (`--features postgres`) via traits `CivicOltpStore` e `IdentityVaultStore`. **45 tabelas** cívicas + **9 tabelas** isoladas de identidade + **14 triggers** imutáveis, malhas DAG multiescala, canal seguro dead-drop, pooling Bayesiano empírico, Argon2id, 2FA por e-mail, Gov.br OIDC PKCE, passes cegos e rotação multi-época `ed25519+ml-dsa-65` (`fips204`). | `AGPL-3.0-only` |
 | **`crates/capiba-lakehouse`** | Lakehouse Público Estocológico (Zero-PII) | 5 camadas portáteis para *Fork Pacífico*: Bronze CAS (`LocalFs` / `--features s3-object-store`), Prata/Ouro Arrow/Parquet zero-float (`Codd` 4 estados), GeoParquet + `PMTiles v3` (`HTTP 206`), grafo societário `CSR` binário com SHA-256 em RAM e busca híbrida BM25 + vetorial com perfis locais opcionais e detecção de reindexação. | `AGPL-3.0-only` |
 | **`crates/capiba-etl`** | Pipeline Nacional (`--brasil`) & Conectores | Conectores modulares por fonte oficial (`common/`, `connectors/`, `national/`, `lakehouse_sync.rs`, `corpus_bundle.rs`, `maintenance.rs`) com `54/54` módulos testados + `offline_fixture/` isolada exclusivamente para testes sem internet. | `AGPL-3.0-only` |
 | **`crates/capiba-federation`** | Federação, Custódia `L24` e Quórum FROST | `HyParView` 2PC, DKG e assinaturas de limiar `FROST t-of-n` + co-assinatura `ML-DSA-65`, custódia bitemporal em `redb`, `AllostaticCareLedger`, `EmergencyLease`, watchdog solar e manifesto `ForkLocalLineage`. | `AGPL-3.0-only` |
@@ -116,7 +116,7 @@ capiba/
 │   ├── capiba-federation/               # FROST t-of-n, HyParView 2PC, redb bitemporal, solar watchdog, ForkLocalLineage
 │   └── capiba-api/                      # Servidor Axum 0.8 (routes/*, security, mtls, scheduler, federation_client, sync, harness/, llm) + 21 suítes de testes (`20` em integration/main.rs + postgres_infra_e2e)
 ├── sql/
-│   ├── schema.sql                       # Schema cívico SQLite (40 tabelas + 10 triggers imutáveis/anti-captura)
+│   ├── schema.sql                       # Schema cívico SQLite (45 tabelas + 14 triggers imutáveis/anti-captura)
 │   ├── identity_schema.sql              # Cofre LGPD SQLite isolado (9 tabelas)
 │   ├── schema_postgres.sql              # Paridade PostgreSQL 16+ (schema cívico)
 │   └── identity_schema_postgres.sql     # Paridade PostgreSQL 16+ (cofre LGPD)

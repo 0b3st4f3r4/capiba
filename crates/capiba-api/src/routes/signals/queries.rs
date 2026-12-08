@@ -92,9 +92,45 @@ pub async fn similar_signals_handler(
 pub async fn get_signal_detail_handler(
     State(state): State<AppState>,
     AxumPath(signal_id): AxumPath<String>,
-) -> ApiResult<Json<SignalDetailOut>> {
-    let detail = state.oltp.get_signal_detail(&signal_id).await?;
-    Ok(Json(detail))
+) -> ApiResult<(HeaderMap, Json<SignalDetailOut>)> {
+    let mut detail = state.oltp.get_signal_detail(&signal_id).await?;
+    let mut protected = false;
+    if let Ok(db) = state.civic_sql_db() {
+        let tid = detail.signal.territory_id.as_str();
+        let pop_opt = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = ?1 AND metric_key = 'populacao_total'
+                 ORDER BY reference_year DESC LIMIT 1",
+                &[capiba_store::sql_db::SqlParam::from(tid)],
+            )
+            .ok()
+            .flatten()
+            .and_then(|r| r.get_i64(0).ok())
+            .map(|v| (v / 10_000).max(0));
+        let sig_cnt = db
+            .query_opt(
+                "SELECT COUNT(*) FROM algedonic_signals WHERE territory_id = ?1",
+                &[capiba_store::sql_db::SqlParam::from(tid)],
+            )
+            .ok()
+            .flatten()
+            .and_then(|r| r.get_i64(0).ok())
+            .unwrap_or(1);
+        protected = capiba_core::privacy::requires_small_cell_suppression(pop_opt, sig_cnt);
+        if protected && pop_opt.is_some_and(|p| p < capiba_core::privacy::MIN_SMALL_CELL_POP) {
+            detail.signal.summary = String::from(
+                "[Proteção pequeno-N (<5 mil hab): narrativa protegida na fila S1/S2+S3*]",
+            );
+            detail.signal.facility_id = None;
+        }
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-capiba-small-cell-protected",
+        axum::http::HeaderValue::from_static(if protected { "1" } else { "0" }),
+    );
+    Ok((headers, Json(detail)))
 }
 
 pub async fn issue_dossier_handler(

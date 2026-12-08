@@ -99,11 +99,16 @@ pub(crate) fn summarize_state_metric_with_years_and_total(
     } else {
         (None, None)
     };
-    let sum: f64 = valid.iter().map(|r| r.2).sum();
-    let unweighted_mean = round_2dp(sum / (n as f64));
+    let sum_x10k: i128 = valid
+        .iter()
+        .map(|r| (r.2 * 10_000.0).round() as i128)
+        .sum();
+    let n_i128 = n as i128;
+    let unweighted_x100 = (sum_x10k + (n_i128 * 50) * sum_x10k.signum()) / (n_i128 * 100);
+    let unweighted_mean = (unweighted_x100 as f64) / 100.0;
 
-    let mut w_sum = 0.0_f64;
-    let mut p_sum = 0.0_f64;
+    let mut w_sum_x10k: i128 = 0;
+    let mut p_sum: i128 = 0;
     let mut w_n = 0_i64;
     let mut pop_weights: Vec<i64> = Vec::new();
     for &(_, _, v, pop_opt) in &valid {
@@ -111,13 +116,19 @@ pub(crate) fn summarize_state_metric_with_years_and_total(
             && p.is_finite()
             && p > 0.0
         {
-            w_sum += v * p;
-            p_sum += p;
+            let v_x10k = (v * 10_000.0).round() as i128;
+            let pop_i = (p.round() as i128).max(1);
+            w_sum_x10k = w_sum_x10k.saturating_add(v_x10k.saturating_mul(pop_i));
+            p_sum = p_sum.saturating_add(pop_i);
             w_n += 1;
-            pop_weights.push((p.round() as i64).max(1));
+            pop_weights.push(i64::try_from(pop_i).unwrap_or(i64::MAX).max(1));
         }
     }
-    let population_weighted_mean = (p_sum > 0.0).then(|| round_2dp(w_sum / p_sum));
+    let population_weighted_mean = (p_sum > 0).then(|| {
+        let weighted_x100 =
+            (w_sum_x10k + (p_sum * 50) * w_sum_x10k.signum()) / (p_sum * 100);
+        (weighted_x100 as f64) / 100.0
+    });
     // DEFF_Kish and n_eff are additive Hajek population-weighting diagnostics (`DEC-079`, `DEC-138`):
     // they do not replace the unweighted mean nor synthesize uncertainty where `total_municipalities` is missing.
     let (kish_deff_ppm, kish_effective_n) = if !pop_weights.is_empty() {

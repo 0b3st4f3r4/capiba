@@ -72,6 +72,14 @@ pub(crate) async fn init_pg_civic_schema(client: &impl GenericClient) -> StoreRe
         POSTGRES_SCHEMA_SQL,
     )
     .await?;
+    crate::migrations::run_pg_serialized_migration(
+        client,
+        crate::migrations::PG_CIVIC_MIGRATION_LOCK_KEY,
+        "0002_phase1_micro_macro_and_safe_channel",
+        "DAG regional meshes, rollup snapshots, RACI federative locks & safe-channel dead drops",
+        POSTGRES_SCHEMA_SQL,
+    )
+    .await?;
     for &(code, label, loa, sub, prio, desc) in DEFAULT_POLICY_DOMAINS {
         client
             .execute(

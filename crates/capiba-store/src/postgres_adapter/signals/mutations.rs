@@ -1042,19 +1042,20 @@ pub(super) async fn pg_add_co_responsible_authority(store: &PostgresCivicStore, 
         )));
     }
 
-    let current_stage: Option<i64> = tx
+    let sig_row = tx
         .query_opt(
-            "SELECT current_escalation_stage::BIGINT FROM algedonic_signals WHERE id = $1",
+            "SELECT current_escalation_stage::BIGINT, territory_id FROM algedonic_signals WHERE id = $1",
             &[&signal_id],
         )
         .await
-        .map_err(|e| pg_err("add_co_resp_sig", e))?
-        .map(|r| r.get(0));
-    let Some(current_stage) = current_stage else {
+        .map_err(|e| pg_err("add_co_resp_sig", e))?;
+    let Some(sig_row) = sig_row else {
         return Err(StoreError::NotFound(format!(
             "Sinal inexistente: {signal_id}"
         )));
     };
+    let current_stage: i64 = sig_row.get(0);
+    let signal_territory_id: String = sig_row.get(1);
 
     let can_disp: Option<i32> = tx
         .query_opt(
@@ -1069,6 +1070,24 @@ pub(super) async fn pg_add_co_responsible_authority(store: &PostgresCivicStore, 
             "Autoridade inexistente ou inativa: {authority_unit_id}"
         )));
     };
+
+    let ancestry = super::territory::pg_get_territory_ancestry(&tx, &signal_territory_id).await?;
+    let covers = tx
+        .query_opt(
+            "SELECT 1 FROM authority_territories WHERE authority_unit_id = $1 AND territory_id = ANY($2) LIMIT 1",
+            &[&authority_unit_id, &ancestry],
+        )
+        .await
+        .map_err(|e| pg_err("add_co_resp_cov", e))?
+        .is_some();
+    if !covers {
+        return Err(StoreError::Auth {
+            status: 403,
+            message: format!(
+                "Autoridade {authority_unit_id} não cobre a jurisdição territorial de {signal_territory_id}."
+            ),
+        });
+    }
 
     let status =
         initial_target_status(raci_role, can_disp != 0, activation_stage, current_stage);
@@ -1818,7 +1837,7 @@ pub(super) async fn pg_submit_mediated_signal(store: &PostgresCivicStore, input:
     }
     let Some(entity_kind) = MediatedEntityKind::parse(&input.mediated_entity_kind) else {
         return Err(StoreError::BadRequest(String::from(
-            "mediated_entity_kind inválido: esperado 'osc', 'suas' ou 'conselho_tutelar'.",
+            "mediated_entity_kind inválido: esperado 'osc', 'suas', 'conselho_tutelar' ou 'external_guarantor'.",
         )));
     };
 

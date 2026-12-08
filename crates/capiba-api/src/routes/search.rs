@@ -22,7 +22,7 @@ use crate::harness::{
     HarnessReport, build_algedonic_redirect_report, build_deterministic_fallback_report,
     build_stochological_system_prompt, build_territory_evidence_bundle,
     enrich_bundle_with_gold_diagnostics, enrich_bundle_with_perimeter_theta,
-    enrich_bundle_with_vector_lakehouse, verify_llm_output,
+    enrich_bundle_with_vector_lakehouse, stamp_provisional_rollup_provenance, verify_llm_output,
 };
 use crate::llm::{
     LlmCallRequest, LlmProvider, ProviderDescriptor, extract_host, invoke_llm, is_loopback_url,
@@ -455,6 +455,21 @@ pub async fn assistant_ask_handler(
         body.uf.as_deref(),
     )
     .await?;
+
+    if let Some(ref tid) = bundle.territory_id
+        && let Ok(db) = state.civic_sql_db()
+        && let Ok(Some(row)) = db.query_opt(
+            "SELECT local_membership_manifest_sha256, synced_frost_manifest_sha256
+             FROM territory_rollup_snapshots
+             WHERE territory_id = ?1 AND is_provisional = 1
+             ORDER BY valid_year DESC LIMIT 1",
+            &[capiba_store::sql_db::SqlParam::from(tid.as_str())],
+        )
+    {
+        let local_m: String = row.get(0).unwrap_or_default();
+        let frost_m: Option<String> = row.get(1).ok().flatten();
+        stamp_provisional_rollup_provenance(&mut bundle, &local_m, frost_m.as_deref());
+    }
 
     enrich_bundle_with_vector_lakehouse(
         &mut bundle,

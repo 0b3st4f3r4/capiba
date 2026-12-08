@@ -399,25 +399,31 @@ pub fn empirical_bayes_infant_mortality_x100(
     if window.len() < 3 {
         return None;
     }
-    let total_births: i64 = window.iter().map(|(_, b)| *b).sum();
+    let total_births: i128 = window.iter().map(|(_, b)| i128::from(*b)).sum();
     if total_births <= 0 {
         return None;
     }
-    let obs_weighted: f64 = window
+    let obs_weighted: i128 = window
         .iter()
-        .map(|&(rate, births)| (rate as f64) * (births as f64))
+        .map(|&(rate, births)| i128::from(rate) * i128::from(births))
         .sum();
+    let div_round_nonneg = |num: i128, den: i128| -> i64 {
+        if num <= 0 || den <= 0 {
+            return 0;
+        }
+        i64::try_from((num + den / 2) / den).unwrap_or(i64::MAX).max(0)
+    };
     if let Some(prior) = peer_prior_x100
         && prior >= 0
         && prior_births_weight > 0
     {
-        let w = prior_births_weight as f64;
-        let posterior = ((prior as f64) * w + obs_weighted) / (w + (total_births as f64));
-        return Some(posterior.round().max(0.0) as i64);
+        let w = i128::from(prior_births_weight);
+        let num = i128::from(prior) * w + obs_weighted;
+        let den = w + total_births;
+        return Some(div_round_nonneg(num, den));
     }
     if total_births >= 100 {
-        let pooled = obs_weighted / (total_births as f64);
-        return Some(pooled.round().max(0.0) as i64);
+        return Some(div_round_nonneg(obs_weighted, total_births));
     }
     None
 }
@@ -1338,6 +1344,7 @@ pub(crate) fn assemble_official_outcome_bundle(
         cultural_sports_per_100k_x100,
         ingested_sources: inputs.prov.ingested_sources,
         entity_omissions_verified: inputs.prov.entity_omissions_verified,
+        capacity_constrained_gaps: inputs.prov.pending_connectors,
         pending_connectors: inputs.prov.pending_connectors,
         unavailable_sources: inputs.prov.unavailable_sources,
         measured_zero_sources: inputs.prov.measured_zero_sources,
@@ -2018,6 +2025,7 @@ mod tests {
             epistemic_shortfall_ppm: idx.epistemic_shortfall_ppm,
             governance_shortfall_ppm: idx.governance_shortfall_ppm,
             critical_vital_alert: true,
+            capacity_support_needed: false,
         };
         let bs = build_epistemic_blind_spot_from_counts(
             25,

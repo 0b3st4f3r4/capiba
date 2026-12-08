@@ -244,3 +244,34 @@ export async function probeApiHealth(timeoutMs = 6000) {
     return { ok: false, mode: "offline", error: err };
   }
 }
+
+export async function fetchRegions({ level = "", meshId = "" } = {}) {
+  const qs = new URLSearchParams();
+  if (level) qs.set("level", String(level));
+  if (meshId) qs.set("mesh_id", String(meshId));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiRequest(`/api/regions${suffix}`);
+}
+
+export async function fetchRegionRollup(
+  regionId,
+  { meshId = "ibge_macro_5", year = 2025, metric = "cobertura_esgotamento", recompute = false } = {}
+) {
+  const qs = new URLSearchParams();
+  qs.set("mesh_id", String(meshId));
+  qs.set("year", String(year));
+  qs.set("metric", String(metric));
+  if (recompute) qs.set("recompute", "true");
+  return apiRequest(`/api/regions/${encodeURIComponent(regionId)}/rollup?${qs.toString()}`);
+}
+
+export async function fetchRegionDrilldown(
+  regionId,
+  { meshId = "ibge_macro_5", year = 2025, metric = "cobertura_esgotamento" } = {}
+) {
+  const qs = new URLSearchParams();
+  qs.set("mesh_id", String(meshId));
+  qs.set("year", String(year));
+  qs.set("metric", String(metric));
+  return apiRequest(`/api/regions/${encodeURIComponent(regionId)}/drilldown?${qs.toString()}`);
+}

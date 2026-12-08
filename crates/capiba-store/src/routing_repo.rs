@@ -41,16 +41,16 @@ pub fn initial_target_status(
     }
 }
 
-pub const TERRITORY_SUBTREE_SQL: &str = "WITH RECURSIVE territory_subtree(id) AS (
-    SELECT id FROM territories WHERE id = ?
+pub const TERRITORY_SUBTREE_SQL: &str = "WITH RECURSIVE territory_subtree(id, depth) AS (
+    SELECT id, 0 FROM territories WHERE id = ?
     UNION ALL
-    SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+    SELECT t.id, s.depth + 1 FROM territories t JOIN territory_subtree s ON t.parent_id = s.id WHERE s.depth < 16
 ) SELECT id FROM territory_subtree";
 
-pub const TERRITORY_ANCESTRY_SQL: &str = "WITH RECURSIVE territory_ancestry(id, parent_id) AS (
-    SELECT id, parent_id FROM territories WHERE id = ?
+pub const TERRITORY_ANCESTRY_SQL: &str = "WITH RECURSIVE territory_ancestry(id, parent_id, depth) AS (
+    SELECT id, parent_id, 0 FROM territories WHERE id = ?
     UNION ALL
-    SELECT t.id, t.parent_id FROM territories t JOIN territory_ancestry a ON t.id = a.parent_id
+    SELECT t.id, t.parent_id, a.depth + 1 FROM territories t JOIN territory_ancestry a ON t.id = a.parent_id WHERE a.depth < 16
 ) SELECT id FROM territory_ancestry";
 
 pub const JSON_ARRAY_SUBQUERY_SQL: &str = "SELECT value FROM json_each(?)";
@@ -68,6 +68,7 @@ pub fn get_territory_ancestry(conn: &Connection, territory_id: &str) -> StoreRes
             UNION ALL
             SELECT t.id, t.parent_id, a.depth + 1
             FROM territories t JOIN ancestry a ON t.id = a.parent_id
+            WHERE a.depth < 16
          )
          SELECT id FROM ancestry ORDER BY depth ASC",
     )?;
@@ -84,10 +85,10 @@ pub fn get_territory_ancestry(conn: &Connection, territory_id: &str) -> StoreRes
 
 pub fn get_territory_descendants(conn: &Connection, territory_id: &str) -> StoreResult<Vec<String>> {
     let mut stmt = conn.prepare(
-        "WITH RECURSIVE subtree(id) AS (
-            SELECT id FROM territories WHERE id = ?1
+        "WITH RECURSIVE subtree(id, depth) AS (
+            SELECT id, 0 FROM territories WHERE id = ?1
             UNION ALL
-            SELECT t.id FROM territories t JOIN subtree s ON t.parent_id = s.id
+            SELECT t.id, s.depth + 1 FROM territories t JOIN subtree s ON t.parent_id = s.id WHERE s.depth < 16
          )
          SELECT id FROM subtree",
     )?;
@@ -520,14 +521,14 @@ pub fn add_co_responsible_authority(
         )));
     }
 
-    let current_stage: Option<i64> = conn
+    let sig_row: Option<(i64, String)> = conn
         .query_row(
-            "SELECT current_escalation_stage FROM algedonic_signals WHERE id = ?1",
+            "SELECT current_escalation_stage, territory_id FROM algedonic_signals WHERE id = ?1",
             [signal_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(current_stage) = current_stage else {
+    let Some((current_stage, signal_territory_id)) = sig_row else {
         return Err(StoreError::NotFound(format!(
             "Sinal inexistente: {signal_id}"
         )));
@@ -545,6 +546,16 @@ pub fn add_co_responsible_authority(
             "Autoridade inexistente ou inativa: {authority_unit_id}"
         )));
     };
+
+    let ancestry = get_territory_ancestry(conn, &signal_territory_id)?;
+    if !authority_covers_ancestry(conn, authority_unit_id, &ancestry)? {
+        return Err(StoreError::Auth {
+            status: 403,
+            message: format!(
+                "Autoridade {authority_unit_id} não cobre a jurisdição territorial de {signal_territory_id}."
+            ),
+        });
+    }
 
     let status = initial_target_status(raci_role, can_disp != 0, activation_stage, current_stage);
     let now_str = utc_now_iso();
@@ -595,4 +606,112 @@ pub fn add_co_responsible_authority(
         }),
         Some(&now_str),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase1_anti_cycle_and_federative_only_raci_triggers_and_scope_guard() {
+        let mut conn = crate::db::open_connection(std::path::Path::new(":memory:")).expect("mem");
+        crate::db::init_schema(&conn).expect("schema");
+        let now = "2026-01-01T00:00:00Z";
+
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
+             VALUES ('ter_uf_pe', NULL, 'state', 'Pernambuco', '26', '{}', ?1)",
+            params![now],
+        )
+        .expect("insert uf");
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
+             VALUES ('ter_mun_recife', 'ter_uf_pe', 'municipality', 'Recife', '2611606', '{}', ?1)",
+            params![now],
+        )
+        .expect("insert mun");
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
+             VALUES ('ter_uf_ba', NULL, 'state', 'Bahia', '29', '{}', ?1)",
+            params![now],
+        )
+        .expect("insert ba");
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
+             VALUES ('ter_reg_macro_ne', NULL, 'macroregion', 'Nordeste', '2', '{}', ?1)",
+            params![now],
+        )
+        .expect("insert macroregion");
+
+        // 1. Self-parent cycle trigger blocked
+        let self_parent_err = conn
+            .execute(
+                "UPDATE territories SET parent_id = 'ter_mun_recife' WHERE id = 'ter_mun_recife'",
+                [],
+            )
+            .expect_err("self-parent must fail");
+        assert!(self_parent_err.to_string().contains("cannot reference itself"));
+
+        // 2. authority_territories analytical level blocked by trigger
+        conn.execute(
+            "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, official_channels_json, created_at)
+             VALUES ('au_ba', 'TCE-BA', 'audit_and_control', 'audit_court', 'state', '{}', ?1)",
+            params![now],
+        )
+        .expect("insert authority");
+        let analytical_raci_err = conn
+            .execute(
+                "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+                 VALUES ('au_ba', 'ter_reg_macro_ne', 'primary')",
+                [],
+            )
+            .expect_err("analytical RACI binding must fail");
+        assert!(analytical_raci_err
+            .to_string()
+            .contains("analytical/non-federative level"));
+
+        // 3. add_co_responsible_authority rejects authority outside signal ancestry
+        conn.execute(
+            "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
+             VALUES ('au_ba', 'ter_uf_ba', 'primary')",
+            [],
+        )
+        .expect("bind au_ba to BA");
+        conn.execute(
+            "INSERT OR IGNORE INTO policy_domains (code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description)
+             VALUES ('saude', 'Saúde', '10', '301', 1, 'SUS')",
+            [],
+        )
+        .expect("insert domain");
+        conn.execute(
+            "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, official_channels_json, created_at)
+             VALUES ('au_pe', 'SES-PE', 'executive', 'secretariat_or_ministry', 'state', '{}', ?1)",
+            params![now],
+        )
+        .expect("insert pe authority");
+        conn.execute(
+            "INSERT INTO algedonic_signals (id, protocol_code, territory_id, policy_domain_code, demand_nature, federative_sphere, primary_authority_unit_id, current_escalation_stage, severity, summary, reporter_pseudonym_hash, trust_tier, algedonic_score_x100, created_at, updated_at)
+             VALUES ('sig_1', 'CAP-01', 'ter_mun_recife', 'saude', 'service_or_infrastructure_gap', 'state', 'au_pe', 1, 3, 'Falta de insumo na ubs local', 'anon_hash_1', 'logged', 300000, ?1, ?1)",
+            params![now],
+        )
+        .expect("insert signal");
+
+        conn.execute(
+            "INSERT INTO community_orgs (id, name, territory_id, org_type, verification_status, created_at)
+             VALUES ('org_local', 'Fórum Local', 'ter_mun_recife', 'associacao_comunitaria', 'verified', ?1)",
+            params![now],
+        )
+        .expect("insert org");
+        let scope_err = add_co_responsible_authority(
+            &mut conn,
+            "sig_1",
+            "au_ba",
+            "audit_control",
+            1,
+            "org_local",
+            "Tentativa fora de jurisdição",
+        )
+        .expect_err("cross-state co-responsibility without coverage must fail");
+        assert!(matches!(scope_err, StoreError::Auth { status: 403, .. }));
+    }
 }

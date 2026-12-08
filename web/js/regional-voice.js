@@ -206,3 +206,21 @@ export function applyRegionalMicrocopy(municipality, { solarPhase = "", demonym 
     el.textContent = confirmText;
   });
 }
+
+export const LIVED_TERRITORY_LABELS = Object.freeze({
+  comunidade: "Comunidade / Povoado",
+  territorio: "Território Vivido",
+  bacia: "Bacia / Vale / Igarapé",
+  regiao_de_saude: "Região de Saúde / Microrregião",
+  sertao: "Sertão / Semiárido",
+  zona_rural: "Zona Rural / Sítio",
+  distrito: "Distrito / Vila",
+  quilombo: "Território Quilombola",
+  aldeia: "Aldeia / Terra Indígena",
+  assentamento: "Assentamento / Área Agrária"
+});
+
+export function getLivedTerritoryLabel(key) {
+  const norm = normalizeSearchText(key).replace(/\s+/g, "_");
+  return LIVED_TERRITORY_LABELS[norm] || String(key || "Território");
+}

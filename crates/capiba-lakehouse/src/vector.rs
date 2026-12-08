@@ -773,6 +773,21 @@ impl LocalHybridVectorStore {
             .map(|r| (r.chunk.chunk_id.clone(), r))
             .collect();
         for (chunk, vec) in chunks.iter().zip(vectors.iter()) {
+            if collection == VectorCollection::ResponsesAndS3Star {
+                let ref_low = chunk.source_ref_id.trim().to_ascii_lowercase();
+                let unverified = chunk.provenance == EvidenceProvenanceClass::UnverifiedLead;
+                let circular_source = (ref_low.starts_with("wiki:")
+                    || ref_low.starts_with("city_wiki:")
+                    || ref_low.starts_with("authority_response:"))
+                    && !ref_low.contains("s3star")
+                    && chunk.provenance != EvidenceProvenanceClass::OfficialPrimary;
+                if unverified || circular_source {
+                    return Err(LakehouseError::BadRequest(format!(
+                        "Guarda anti-circularidade em ResponsesAndS3Star rejeitou '{}': requer S3*/OfficialPrimary independente.",
+                        chunk.source_ref_id
+                    )));
+                }
+            }
             let mut v_norm = vec.clone();
             if spec.normalized_l2 {
                 l2_normalize(&mut v_norm);
@@ -884,6 +899,21 @@ impl LocalHybridVectorStore {
 
         let mut by_id: BTreeMap<String, StoredVectorRecord> = BTreeMap::new();
         for (chunk, vec) in chunks.iter().zip(vectors.iter()) {
+            if collection == VectorCollection::ResponsesAndS3Star {
+                let ref_low = chunk.source_ref_id.trim().to_ascii_lowercase();
+                let unverified = chunk.provenance == EvidenceProvenanceClass::UnverifiedLead;
+                let circular_source = (ref_low.starts_with("wiki:")
+                    || ref_low.starts_with("city_wiki:")
+                    || ref_low.starts_with("authority_response:"))
+                    && !ref_low.contains("s3star")
+                    && chunk.provenance != EvidenceProvenanceClass::OfficialPrimary;
+                if unverified || circular_source {
+                    return Err(LakehouseError::BadRequest(format!(
+                        "Guarda anti-circularidade em ResponsesAndS3Star rejeitou '{}': requer S3*/OfficialPrimary independente.",
+                        chunk.source_ref_id
+                    )));
+                }
+            }
             let mut v_norm = vec.clone();
             if new_spec.normalized_l2 {
                 l2_normalize(&mut v_norm);
@@ -1991,6 +2021,82 @@ mod tests {
             .detect_reindex_needed(VectorCollection::PublicDocuments, new_emb.spec())
             .unwrap();
         assert!(!status_after.reindex_required);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn responses_and_s3star_rejects_wiki_and_uncorroborated_circularity() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "capiba_vec_anticirc_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = LocalHybridVectorStore::new(dir.clone());
+        let emb = DeterministicHashEmbedder::new(64);
+
+        let unverified = SanitizedVectorChunk::from_official_public_text(
+            String::from("bad1"),
+            String::from("wiki:recife"),
+            sha256_hex(b"bad1"),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("saude")),
+            Some(2026),
+            "Relato de wikipedia local sem vistoria",
+            EvidenceProvenanceClass::UnverifiedLead,
+        )
+        .unwrap();
+        let v_unv = emb.embed_sync(unverified.text());
+        assert!(
+            store
+                .upsert_chunks_sync(VectorCollection::ResponsesAndS3Star, emb.spec(), &[unverified], &[v_unv])
+                .is_err()
+        );
+
+        let circular_auth = SanitizedVectorChunk::from_official_public_text(
+            String::from("bad2"),
+            String::from("authority_response:prefeitura_x"),
+            sha256_hex(b"bad2"),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("saude")),
+            Some(2026),
+            "Resposta declaratoria unilateral sem vistoria de campo",
+            EvidenceProvenanceClass::CorroboratedField,
+        )
+        .unwrap();
+        let v_circ = emb.embed_sync(circular_auth.text());
+        assert!(
+            store
+                .upsert_chunks_sync(VectorCollection::ResponsesAndS3Star, emb.spec(), &[circular_auth], &[v_circ])
+                .is_err()
+        );
+
+        let s3_audit = SanitizedVectorChunk::from_official_public_text(
+            String::from("ok1"),
+            String::from("s3star:audit_01"),
+            sha256_hex(b"ok1"),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("saude")),
+            Some(2026),
+            "Vistoria comunitaria S3* com checklist fotografico verificado",
+            EvidenceProvenanceClass::CorroboratedField,
+        )
+        .unwrap();
+        let v_ok = emb.embed_sync(s3_audit.text());
+        assert_eq!(
+            store
+                .upsert_chunks_sync(VectorCollection::ResponsesAndS3Star, emb.spec(), &[s3_audit], &[v_ok])
+                .unwrap(),
+            1
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

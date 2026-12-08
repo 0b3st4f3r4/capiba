@@ -11,6 +11,7 @@ use capiba_core::harness::{
     LocalConsistency, Regime, Score, SealedState, Thresholds, step,
 };
 use capiba_lakehouse::diagnostics::GoldDiagnosticsReport;
+use capiba_lakehouse::vector::{EvidenceProvenanceClass, VectorCollection};
 use capiba_store::capital_repo::EquivocationCertificateOut;
 use capiba_store::error::StoreResult;
 use capiba_store::official_index::EpistemicBlindSpotOut;
@@ -852,6 +853,60 @@ pub async fn build_territory_evidence_bundle(
     Ok(bundle)
 }
 
+pub fn stamp_provisional_rollup_provenance(
+    bundle: &mut EvidenceBundle,
+    local_manifest_sha256: &str,
+    synced_frost_manifest_sha256: Option<&str>,
+) {
+    let frost_part = synced_frost_manifest_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("none");
+    let tag = format!(
+        "prov:1|local:{}|frost:{}",
+        local_manifest_sha256.trim(),
+        frost_part
+    );
+    if !bundle.evidence_hashes.iter().any(|h| h == &tag) {
+        bundle.evidence_hashes.push(tag);
+    }
+}
+
+pub(super) fn merge_anti_alibi_vector_fde(
+    collection: VectorCollection,
+    base_fde: FdeState,
+    ref_id: &str,
+    provenance: EvidenceProvenanceClass,
+    bundle: &EvidenceBundle,
+) -> FdeState {
+    let canon = canonical_evidence_ref_id(ref_id);
+    let mut fde = base_fde;
+    for existing in &bundle.sources_consulted {
+        if canonical_evidence_ref_id(&existing.ref_id) == canon {
+            match existing.fde.as_str() {
+                "both" => {
+                    return FdeState::Both;
+                }
+                "false" if !matches!(fde, FdeState::Both) => {
+                    fde = FdeState::False;
+                }
+                "neither" if matches!(fde, FdeState::True) => {
+                    fde = FdeState::Neither;
+                }
+                _ => {}
+            }
+        }
+    }
+    if collection == VectorCollection::ResponsesAndS3Star
+        && bundle.fde_summary.both_conflicts > 0
+        && provenance != EvidenceProvenanceClass::OfficialPrimary
+        && matches!(fde, FdeState::True)
+    {
+        return FdeState::Both;
+    }
+    fde
+}
+
 pub(super) fn seal_evidence_bundle(bundle: &mut EvidenceBundle, append_seal_error_note: bool) {
     let present_scores: Vec<i64> = bundle
         .site_scores
@@ -1163,25 +1218,13 @@ pub async fn enrich_bundle_with_vector_lakehouse(
                         | EvidenceProvenanceClass::CorroboratedField => FdeState::True,
                         EvidenceProvenanceClass::UnverifiedLead => FdeState::Neither,
                     };
-                    let canon = canonical_evidence_ref_id(&ref_id);
-                    let mut fde = base_fde;
-                    for existing in &bundle.sources_consulted {
-                        if canonical_evidence_ref_id(&existing.ref_id) == canon {
-                            match existing.fde.as_str() {
-                                "both" => {
-                                    fde = FdeState::Both;
-                                    break;
-                                }
-                                "false" if !matches!(fde, FdeState::Both) => {
-                                    fde = FdeState::False;
-                                }
-                                "neither" if matches!(fde, FdeState::True) => {
-                                    fde = FdeState::Neither;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
+                    let fde = merge_anti_alibi_vector_fde(
+                        col,
+                        base_fde,
+                        &ref_id,
+                        hit.provenance,
+                        bundle,
+                    );
                     bundle.sources_consulted.push(EvidenceSourceRef {
                         ref_id: ref_id.clone(),
                         label: format!("{} (#{}, v{})", col.as_str(), hit.rank_ordinal, dataset_version),

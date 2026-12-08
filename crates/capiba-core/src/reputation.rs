@@ -388,6 +388,8 @@ pub struct LoaMaterialityReport {
     pub worst_loa_function: Option<LoaFunctionSummary>,
     pub material_vital_floor_ppm: Option<i64>,
     pub material_vital_alert: bool,
+    pub fragmented_vital_loa_sum_ppm: i64,
+    pub fragmented_vital_loa_alert: bool,
 }
 
 /// Evaluates LOA execution by function, separating full transparency from the `>= 5%` materiality rule (`DEC-014`).
@@ -404,11 +406,15 @@ pub fn compute_loa_material_floor(functions: &[LoaFunctionExecution]) -> LoaMate
             worst_loa_function: None,
             material_vital_floor_ppm: None,
             material_vital_alert: false,
+            fragmented_vital_loa_sum_ppm: 0,
+            fragmented_vital_loa_alert: false,
         };
     }
 
     let mut worst_loa_function: Option<LoaFunctionSummary> = None;
     let mut material_vital_floor_ppm: Option<i64> = None;
+    let mut fragmented_vital_auth: i128 = 0;
+    let mut fragmented_vital_paid: i128 = 0;
 
     for f in functions {
         if f.authorized_cents <= 0 {
@@ -448,8 +454,25 @@ pub fn compute_loa_material_floor(functions: &[LoaFunctionExecution]) -> LoaMate
                 Some(cur) if cur <= execution_ppm => cur,
                 _ => execution_ppm,
             });
+        } else if f.is_vital && !is_material {
+            fragmented_vital_auth += auth;
+            fragmented_vital_paid += paid;
         }
     }
+
+    let fragmented_vital_loa_sum_ppm = i64::try_from((fragmented_vital_auth * i128::from(SCALE)) / total_authorized_cents)
+        .unwrap_or(SCALE)
+        .clamp(0, SCALE);
+    let fragmented_vital_exec_ppm = if fragmented_vital_auth > 0 {
+        i64::try_from((fragmented_vital_paid * i128::from(SCALE)) / fragmented_vital_auth)
+            .unwrap_or(SCALE)
+            .clamp(0, SCALE)
+    } else {
+        SCALE
+    };
+    let fragmented_vital_loa_alert =
+        fragmented_vital_auth.saturating_mul(20) >= total_authorized_cents
+            && fragmented_vital_exec_ppm < MODERATE_OUTCOMES_THRESHOLD_PPM;
 
     let material_vital_alert =
         material_vital_floor_ppm.is_some_and(|v| v < MODERATE_OUTCOMES_THRESHOLD_PPM);
@@ -458,6 +481,8 @@ pub fn compute_loa_material_floor(functions: &[LoaFunctionExecution]) -> LoaMate
         worst_loa_function,
         material_vital_floor_ppm,
         material_vital_alert,
+        fragmented_vital_loa_sum_ppm,
+        fragmented_vital_loa_alert,
     }
 }
 
@@ -604,6 +629,8 @@ pub struct OfficialOutcomeInput {
     pub ingested_sources: u32,
     /// Verified public-entity omissions (sole source of opacity penalty).
     pub entity_omissions_verified: u32,
+    /// Bureaucratic capacity-constrained gaps (`< 20k`, transition year, 1-cycle delay): NEVER penalized.
+    pub capacity_constrained_gaps: u32,
     /// Connectors still pending in Capiba (never penalize the entity).
     pub pending_connectors: u32,
     /// External sources temporarily unavailable (never penalize the entity).
@@ -638,6 +665,7 @@ pub struct OfficialOutcomeScore {
     pub epistemic_shortfall_ppm: Option<i64>,
     pub governance_shortfall_ppm: Option<i64>,
     pub critical_vital_alert: bool,
+    pub capacity_support_needed: bool,
 }
 
 impl OfficialOutcomeScore {
@@ -862,6 +890,7 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         epistemic_shortfall_ppm: shortfall_ppm(s_epi_ppm),
         governance_shortfall_ppm: shortfall_ppm(s_gov_ppm),
         critical_vital_alert,
+        capacity_support_needed: input.capacity_constrained_gaps > 0,
     }
 }
 
@@ -1709,5 +1738,44 @@ mod tests {
         assert_eq!(y2024_nominal_same_real.loa_real_per_capita_cents, Some(50_000));
         assert!(y2024_eroded.v_struct_ppm.unwrap_or(0) > 200_000);
         assert!(y2024_eroded.loa_real_per_capita_cents.unwrap_or(0) < 40_000);
+    }
+
+    #[test]
+    fn capacity_constrained_gaps_do_not_penalize_and_fragmented_loa_is_flagged() {
+        let out = compute_official_outcome_index(&OfficialOutcomeInput {
+            loa_execution_ppm: Some(800_000),
+            sanitation_pct_x10: Some(800),
+            ideb_anos_iniciais_x10: Some(80),
+            capacity_constrained_gaps: 2,
+            entity_omissions_verified: 0,
+            ..OfficialOutcomeInput::default()
+        });
+        assert!(out.capacity_support_needed);
+        assert_eq!(out.opacity_penalty_ppm, 0);
+        assert!(!out.opacity_alert);
+        assert_eq!(out.final_score_ppm, Some(800_000));
+
+        let frag = compute_loa_material_floor(&[
+            LoaFunctionExecution {
+                code: alloc::string::String::from("04"),
+                authorized_cents: 94_000,
+                paid_cents: 94_000,
+                is_vital: false,
+            },
+            LoaFunctionExecution {
+                code: alloc::string::String::from("10"),
+                authorized_cents: 3_000,
+                paid_cents: 600,
+                is_vital: true,
+            },
+            LoaFunctionExecution {
+                code: alloc::string::String::from("17"),
+                authorized_cents: 3_000,
+                paid_cents: 600,
+                is_vital: true,
+            },
+        ]);
+        assert_eq!(frag.fragmented_vital_loa_sum_ppm, 60_000);
+        assert!(frag.fragmented_vital_loa_alert);
     }
 }

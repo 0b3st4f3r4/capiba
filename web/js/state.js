@@ -7,6 +7,9 @@ export function createInitialState() {
     states: [],
     statesOverview: [],
     selectedOverviewUf: null,
+    regionalMeshId: "ibge_macro_5",
+    regionalBreadcrumb: [],
+    activeRegionRollup: null,
     municipalities: [],
     activeMunicipality: null,
     rpas: [],
@@ -270,11 +273,20 @@ export const BRANCH_LABELS = {
 
 export const TERRITORY_LEVEL_LABELS = {
   country: "País",
+  macroregion: "Macrorregião",
   state: "Estado (UF)",
+  intermediate_region: "Região Intermediária",
+  immediate_region: "Região Imediata",
+  metropolitan_region: "Região Metropolitana",
+  health_region: "Região de Saúde",
+  intermunicipal_consortium: "Consórcio Intermunicipal",
+  watershed_basin: "Bacia Hidrográfica",
+  biome: "Bioma",
   municipality: "Município",
   rpa_or_district: "Região / Distrito",
   neighborhood: "Bairro",
-  census_tract: "Setor Censitário"
+  census_tract: "Setor Censitário",
+  custom_zone: "Recorte Territorial"
 };
 
 export const INDICATOR_LABELS = {

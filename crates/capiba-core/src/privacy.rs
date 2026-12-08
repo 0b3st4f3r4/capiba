@@ -15,6 +15,17 @@ pub const OFFICIAL_REDIRECT_MESSAGE: &str = "O Capiba não armazena denúncias i
 pub const CAPABILITY_RETENTION_HOURS: u64 = 24;
 pub const MEDIATED_RATE_LIMIT_WINDOW_HOURS: u64 = 1;
 pub const AUDIT_RETENTION_POLICY_LABEL: &str = "zero_pii_immutable_custody_v1";
+pub const MIN_SMALL_CELL_POP: i64 = 5_000;
+pub const MIN_SIGNAL_DISCLOSURE_K: i64 = 5;
+
+#[must_use]
+pub const fn requires_small_cell_suppression(population_total: Option<i64>, cell_count: i64) -> bool {
+    let small_pop = match population_total {
+        Some(p) => p < MIN_SMALL_CELL_POP,
+        None => false,
+    };
+    small_pop || cell_count < MIN_SIGNAL_DISCLOSURE_K
+}
 
 const ABSOLUTE_BLOCK_TERMS: &[&str] = &[
     "abuso sexual",
@@ -86,7 +97,7 @@ const INDIVIDUAL_CASE_MARKERS: &[&str] = &[
     "mae bate",
 ];
 
-fn detect_blocked_eca_term(normalized: &str) -> Option<&'static str> {
+fn detect_blocked_eca_term(normalized: &str, single_rural_facility: bool) -> Option<&'static str> {
     if let Some(term) = ABSOLUTE_BLOCK_TERMS
         .iter()
         .copied()
@@ -101,7 +112,7 @@ fn detect_blocked_eca_term(normalized: &str) -> Option<&'static str> {
     CONTEXTUAL_POLICY_TERMS
         .iter()
         .copied()
-        .find(|term| normalized.contains(term) && (has_individual || !has_structural))
+        .find(|term| normalized.contains(term) && (has_individual || single_rural_facility || !has_structural))
 }
 
 /// Collective/structural text verified free of PII and individual child-case indicators.
@@ -368,7 +379,7 @@ pub fn sanitize_prompt_text(raw: &str) -> Result<(), PrivacyViolation> {
         ));
     }
 
-    if let Some(term) = detect_blocked_eca_term(&normalized) {
+    if let Some(term) = detect_blocked_eca_term(&normalized, false) {
         requires_redirect = true;
         reasons.push(format!(
             "Detectado indício de violação individual ('{term}'): acione os canais sigilosos oficiais."
@@ -392,6 +403,14 @@ pub fn sanitize_prompt_text(raw: &str) -> Result<(), PrivacyViolation> {
 
 /// Deterministically validates a collective report before any persistence.
 pub fn sanitize_signal_text(raw: &str) -> Result<SanitizedSummary, PrivacyViolation> {
+    sanitize_signal_text_with_context(raw, false)
+}
+
+/// Validates a collective report with explicit context for single-facility rural / small-cell ECA protection.
+pub fn sanitize_signal_text_with_context(
+    raw: &str,
+    single_rural_facility: bool,
+) -> Result<SanitizedSummary, PrivacyViolation> {
     let cleaned = raw.trim();
     let mut reasons = Vec::new();
     let mut requires_redirect = false;
@@ -435,7 +454,7 @@ pub fn sanitize_signal_text(raw: &str) -> Result<SanitizedSummary, PrivacyViolat
         ));
     }
 
-    if let Some(term) = detect_blocked_eca_term(&normalized) {
+    if let Some(term) = detect_blocked_eca_term(&normalized, single_rural_facility) {
         requires_redirect = true;
         reasons.push(format!(
             "Detectado indício de violação individual ('{term}'): use os canais sigilosos oficiais."
@@ -546,5 +565,17 @@ mod tests {
         )
         .expect_err("absolute term must never be relaxed");
         assert!(abs_err.requires_official_redirect);
+
+        // Single-rural-facility guard blocks contextual ECA terms even with structural markers
+        let rural_err = sanitize_signal_text_with_context(
+            "CRAS sem equipe para enfrentamento ao trabalho infantil na estrada rural.",
+            true,
+        )
+        .expect_err("single rural facility must block contextual ECA terms");
+        assert!(rural_err.requires_official_redirect);
+
+        assert!(requires_small_cell_suppression(Some(4_999), 10));
+        assert!(requires_small_cell_suppression(Some(50_000), 4));
+        assert!(!requires_small_cell_suppression(Some(5_000), 5));
     }
 }

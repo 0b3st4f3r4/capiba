@@ -53,6 +53,7 @@ pub async fn seal_vault_handler(
         sealing_pubkey_hex: body.sealing_pubkey_hex,
         sealing_signature_hex: body.sealing_signature_hex,
         nonce: body.nonce,
+        protective_mode: body.protective_mode,
     };
 
     let receipt = state
@@ -267,6 +268,7 @@ mod tests {
                 sealing_pubkey_hex: author_pk_hex.clone(),
                 sealing_signature_hex: sig_hex,
                 nonce: String::from(nonce),
+                protective_mode: false,
             }
         };
 
@@ -308,6 +310,7 @@ mod tests {
                             .to_bytes(),
                     ),
                     nonce: String::from("n2"),
+                    protective_mode: false,
                 },
                 valid_ts: Some(100),
             }),

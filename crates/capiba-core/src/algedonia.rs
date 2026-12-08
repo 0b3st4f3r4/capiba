@@ -225,6 +225,7 @@ pub enum MediatedEntityKind {
     Osc,
     Suas,
     ConselhoTutelar,
+    ExternalGuarantor,
 }
 
 impl MediatedEntityKind {
@@ -242,6 +243,20 @@ impl MediatedEntityKind {
                 Some(Self::Suas)
             }
             "conselho_tutelar" | "tutelary_council" | "ct" => Some(Self::ConselhoTutelar),
+            "external_guarantor"
+            | "defensoria"
+            | "dpe"
+            | "dpu"
+            | "mp"
+            | "mpe"
+            | "mpf"
+            | "mpt"
+            | "ministerio_publico"
+            | "tce"
+            | "tcu"
+            | "cgu"
+            | "ouvidoria_s3_star"
+            | "agencia_reguladora" => Some(Self::ExternalGuarantor),
             _ => None,
         }
     }
@@ -252,6 +267,7 @@ impl MediatedEntityKind {
             Self::Osc => "osc",
             Self::Suas => "suas",
             Self::ConselhoTutelar => "conselho_tutelar",
+            Self::ExternalGuarantor => "external_guarantor",
         }
     }
 }
@@ -268,6 +284,22 @@ pub fn classify_institutional_kind(
     }
     let id_l = entity_id.to_ascii_lowercase();
     let name_l = entity_name.to_ascii_lowercase();
+    if id_l.contains("defensoria")
+        || id_l.contains("dpu")
+        || id_l.contains("dpe")
+        || id_l.contains("mpf")
+        || id_l.contains("mpe")
+        || id_l.contains("mpt")
+        || id_l.contains("tce")
+        || id_l.contains("tcu")
+        || id_l.contains("cgu")
+        || name_l.contains("defensoria")
+        || name_l.contains("ministério público")
+        || name_l.contains("ministerio publico")
+        || name_l.contains("tribunal de contas")
+    {
+        return MediatedEntityKind::ExternalGuarantor;
+    }
     if id_l.contains("conselho_tutelar")
         || id_l.contains("conselho-tutelar")
         || name_l.contains("conselho tutelar")
@@ -356,6 +388,40 @@ pub fn evaluate_mediated_halt_eligibility(
         has_citizen_or_external_corroboration,
         halt_eligible: has_citizen_or_external_corroboration,
     }
+}
+
+/// Qualified Collective Mediation: enables a community OSC + external guarantor (DPU/MP/TCE)
+/// or `>= 2` external guarantors to open a protected S1/S2+S3* investigation queue even with
+/// `citizen_corroborations == 0`, while suppressing public vitrine until `k >= 5` / S3* audit.
+#[must_use]
+pub fn evaluate_qualified_collective_mediation(
+    claims: &[InstitutionalSourceClaim],
+    citizen_corroborations: i64,
+    score_x100: i64,
+    cfg: AlgedoniaConfig,
+) -> (&'static str, bool) {
+    let elig = evaluate_mediated_halt_eligibility(claims, citizen_corroborations, cfg);
+    let has_external_guarantor = claims
+        .iter()
+        .any(|c| c.kind == MediatedEntityKind::ExternalGuarantor);
+    let has_osc = claims.iter().any(|c| c.kind == MediatedEntityKind::Osc);
+    let external_count = claims
+        .iter()
+        .filter(|c| c.kind == MediatedEntityKind::ExternalGuarantor)
+        .count();
+    let collective_qualified =
+        elig.halt_eligible && ((has_osc && has_external_guarantor) || external_count >= 2);
+    let tier = if collective_qualified || citizen_corroborations >= 1 {
+        if score_x100 >= cfg.alert_score_x100_threshold {
+            "alert_ready"
+        } else {
+            "corroborated"
+        }
+    } else {
+        "mediated_institutional"
+    };
+    let suppress_public_vitrine = citizen_corroborations < 5;
+    (tier, suppress_public_vitrine)
 }
 
 /// Evaluates the next trust tier while defending against bot swarms (`flagged_anomaly`)
@@ -614,5 +680,26 @@ mod tests {
         let cfg = AlgedoniaConfig::default();
         assert_eq!(evaluate_next_trust_tier("reopened", 3, 1, 405_000, cfg), "reopened");
         assert_eq!(evaluate_next_trust_tier("retracted", 3, 1, 405_000, cfg), "retracted");
+    }
+
+    #[test]
+    fn qualified_collective_mediation_opens_protected_queue_without_public_exposure() {
+        let cfg = AlgedoniaConfig::default();
+        let collective = [
+            InstitutionalSourceClaim {
+                entity_id: String::from("org-ibura"),
+                kind: MediatedEntityKind::Osc,
+                municipality_id: String::from("br-pe-recife"),
+            },
+            InstitutionalSourceClaim {
+                entity_id: String::from("dpe-pe"),
+                kind: MediatedEntityKind::ExternalGuarantor,
+                municipality_id: String::from("br-pe-recife"),
+            },
+        ];
+        let (tier, suppressed) =
+            evaluate_qualified_collective_mediation(&collective, 0, 400_500, cfg);
+        assert_eq!(tier, "alert_ready");
+        assert!(suppressed);
     }
 }

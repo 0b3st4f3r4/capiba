@@ -623,4 +623,6 @@ pub struct SealVaultReq {
     pub sealing_pubkey_hex: String,
     pub sealing_signature_hex: String,
     pub nonce: String,
+    #[serde(default)]
+    pub protective_mode: bool,
 }

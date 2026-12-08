@@ -249,6 +249,11 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  if (url.pathname.startsWith("/api/safe-channel/")) {
+    event.respondWith(fetch(request, { cache: "no-store" }));
+    return;
+  }
+
   if (isConfiguredApiOrigin && !isSameOrigin) {
     if (request.method !== "GET") {
       return;

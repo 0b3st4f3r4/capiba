@@ -903,3 +903,78 @@ fn verify_llm_output_keeps_deterministic_falsifier_and_caveats_immutable() {
     assert!(rep.three_question_filter.falsifier.contains("falácia ecológica"));
     assert!(rep.three_question_filter.falsifier.contains("truncada"));
 }
+
+#[test]
+fn provisional_rollup_receipt_stamping_and_anti_alibi_both_preserve() {
+    use super::filter::{merge_anti_alibi_vector_fde, stamp_provisional_rollup_provenance};
+    use capiba_core::civic_stoch::compute_harness_receipt_hash;
+    use capiba_lakehouse::vector::{EvidenceProvenanceClass, VectorCollection};
+
+    let mut bundle = EvidenceBundle {
+        territory_id: Some(String::from("ter_reg_macro_ne")),
+        territory_label: String::from("Nordeste"),
+        context_lines: vec![String::from("[CONTRACT:CT-1] Conflito aberto")],
+        valid_ref_ids: ["CONTRACT:CT-1"].into_iter().map(String::from).collect(),
+        sources_consulted: vec![EvidenceSourceRef {
+            ref_id: String::from("CONTRACT:CT-1"),
+            label: String::from("Contrato CT-1"),
+            fde: String::from(FdeState::Both.as_str()),
+            sha256: None,
+        }],
+        fde_summary: FdeSummary {
+            true_count: 0,
+            false_count: 0,
+            neither_gaps: 0,
+            both_conflicts: 1,
+        },
+        fde_conflicts: vec![String::from("Pago x campo divergente")],
+        archive_gaps: Vec::new(),
+        site_scores: [
+            Score::Missing,
+            Score::Missing,
+            Score::Present(700_000),
+            Score::Missing,
+            Score::Present(700_000),
+            Score::Present(700_000),
+            Score::Missing,
+        ],
+        instrument: Instrument::Incomplete(GuardSite::T1Framing),
+        bounds: Bounds {
+            lower_ppm: 700_000,
+            upper_ppm: 700_000,
+            capacity_ppm: DEFAULT_ACCEPT_PPM,
+        },
+        gov_channel_ok: true,
+        tools_used: 1,
+        max_tools: DEFAULT_MAX_TOOLS,
+        evidence_hashes: Vec::new(),
+        tts_seconds: 100,
+        ttr_seconds: Some(20),
+        vital_halt_triggered: false,
+        survival_clock: SurvivalClockAssessment {
+            tts_seconds: 100,
+            ttr_seconds: Some(20),
+            ..SurvivalClockAssessment::default()
+        },
+        epistemic_blind_spot: None,
+        equivocation_certificates: Vec::new(),
+        seal_error: None,
+        regime: Regime::Quarantine(GuardSite::T1Framing),
+    };
+
+    let h_before = compute_harness_receipt_hash("nominal", "accepted", None, "prompt1", &[]);
+    stamp_provisional_rollup_provenance(&mut bundle, "local_abc", Some("frost_xyz"));
+    let refs: Vec<&str> = bundle.evidence_hashes.iter().map(String::as_str).collect();
+    assert_eq!(refs, vec!["prov:1|local:local_abc|frost:frost_xyz"]);
+    let h_after = compute_harness_receipt_hash("nominal", "accepted", None, "prompt1", &refs);
+    assert_ne!(h_before, h_after);
+
+    let fde_after = merge_anti_alibi_vector_fde(
+        VectorCollection::ResponsesAndS3Star,
+        FdeState::True,
+        "VEC:RESP:99",
+        EvidenceProvenanceClass::CorroboratedField,
+        &bundle,
+    );
+    assert_eq!(fde_after, FdeState::Both);
+}

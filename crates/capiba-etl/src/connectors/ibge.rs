@@ -7,6 +7,11 @@ use std::path::Path;
 
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::regional_repo::{
+    DEFAULT_MACROREGION_MESH_ID, RegionalMembershipSeed, RegionalMeshSeed,
+    recompute_regional_rollups_from_leaves_db, seed_macroregions_and_mesh_db,
+    upsert_regional_mesh_db,
+};
 use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
 use capiba_store::territory_repo::upsert_data_provenance_db;
 use serde::{Deserialize, Serialize};
@@ -1059,5 +1064,209 @@ mod tests {
             .unwrap();
         assert!(olinda_dep.is_none());
     }
+
+    #[test]
+    fn syncs_offline_macro_5_and_optional_ibge_2017_meshes() {
+        let db = CivicSqlDb::open_sqlite(std::path::Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('ter_br', NULL, 'country', 'Brasil', '0', '2026-01-01T00:00:00Z'),
+                        ('ter_uf_pe', 'ter_br', 'state', 'PE', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'ter_uf_pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z'),
+                        ('br-pe-olinda', 'ter_uf_pe', 'municipality', 'Olinda', '2609600', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+                 VALUES ('br-pe-recife', 'populacao_total', 15000000000, 'hab', 2025, 'ibge', '2026-01-01T00:00:00Z'),
+                        ('br-pe-olinda', 'populacao_total', 3800000000, 'hab', 2025, 'ibge', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'cobertura_esgotamento', 700000, 'ppm', 2025, 'snis', '2026-01-01T00:00:00Z'),
+                        ('br-pe-olinda', 'cobertura_esgotamento', 500000, 'ppm', 2025, 'snis', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        let rgi = vec![
+            IbgeRegionalDivisionEntry {
+                municipality_ibge: String::from("2611606"),
+                immediate_ibge: String::from("260001"),
+                immediate_name: String::from("Recife (Imediata)"),
+                intermediate_ibge: String::from("2601"),
+                intermediate_name: String::from("Recife (Intermediária)"),
+            },
+            IbgeRegionalDivisionEntry {
+                municipality_ibge: String::from("2609600"),
+                immediate_ibge: String::from("260001"),
+                immediate_name: String::from("Recife (Imediata)"),
+                intermediate_ibge: String::from("2601"),
+                intermediate_name: String::from("Recife (Intermediária)"),
+            },
+        ];
+        let rep = sync_ibge_regional_meshes_db(&db, Some(&rgi), 2025).expect("sync meshes");
+        assert!(rep.macro_edges >= 4);
+        assert!(rep.ibge_2017_edges >= 3);
+        assert!(rep.rollups_computed >= 2);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IbgeRegionalDivisionEntry {
+    pub municipality_ibge: String,
+    pub immediate_ibge: String,
+    pub immediate_name: String,
+    pub intermediate_ibge: String,
+    pub intermediate_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegionalMeshSyncReport {
+    pub macro_edges: usize,
+    pub ibge_2017_edges: usize,
+    pub rollups_computed: usize,
+}
+
+/// Seeds offline `ibge_macro_5` macroregions and optionally syncs IBGE 2017
+/// intermediate/immediate regional divisions, recomputing provisional leaf-direct rollups.
+pub fn sync_ibge_regional_meshes_db(
+    db: &CivicSqlDb,
+    regional_entries: Option<&[IbgeRegionalDivisionEntry]>,
+    valid_year: i64,
+) -> StoreResult<RegionalMeshSyncReport> {
+    let macro_edges = seed_macroregions_and_mesh_db(db, None, Some("2020-01-01"))?;
+    let mut ibge_2017_edges = 0_usize;
+
+    if let Some(entries) = regional_entries.filter(|s| !s.is_empty()) {
+        let now = utc_now_iso();
+        let mun_rows = db.query_rows(
+            "SELECT id, parent_id, ibge_code FROM territories WHERE level = 'municipality' AND ibge_code IS NOT NULL",
+            &[],
+        )?;
+        let mut by_ibge: HashMap<String, (String, Option<String>)> = HashMap::new();
+        for r in mun_rows {
+            let id: String = r.get(0)?;
+            let parent_id: Option<String> = r.get(1)?;
+            let code: String = r.get(2)?;
+            by_ibge.insert(code.trim().to_owned(), (id, parent_id));
+        }
+
+        let mut int_nodes: HashMap<String, (String, Option<String>)> = HashMap::new();
+        let mut ime_nodes: HashMap<String, (String, String, Option<String>)> = HashMap::new();
+        let mut memberships: Vec<RegionalMembershipSeed> = Vec::new();
+        let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+
+        for e in entries {
+            let Some((mun_id, parent_state)) = by_ibge.get(e.municipality_ibge.trim()) else {
+                continue;
+            };
+            let int_id = format!("ter_rgi_int_{}", e.intermediate_ibge.trim());
+            let ime_id = format!("ter_rgi_ime_{}", e.immediate_ibge.trim());
+            int_nodes
+                .entry(int_id.clone())
+                .or_insert_with(|| (e.intermediate_name.trim().to_owned(), parent_state.clone()));
+            ime_nodes
+                .entry(ime_id.clone())
+                .or_insert_with(|| (e.immediate_name.trim().to_owned(), int_id.clone(), parent_state.clone()));
+
+            if seen_pairs.insert((int_id.clone(), ime_id.clone())) {
+                memberships.push(RegionalMembershipSeed {
+                    parent_territory_id: int_id,
+                    child_territory_id: ime_id.clone(),
+                    valid_from: String::from("2017-01-01"),
+                    valid_to: None,
+                    source_sha256: String::new(),
+                });
+            }
+            if seen_pairs.insert((ime_id.clone(), mun_id.clone())) {
+                memberships.push(RegionalMembershipSeed {
+                    parent_territory_id: ime_id,
+                    child_territory_id: mun_id.clone(),
+                    valid_from: String::from("2017-01-01"),
+                    valid_to: None,
+                    source_sha256: String::new(),
+                });
+            }
+        }
+
+        if !memberships.is_empty() {
+            db.in_transaction(|tx| {
+                for (id, (name, parent_state)) in &int_nodes {
+                    tx.execute(
+                        "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
+                         VALUES (?1, ?2, 'intermediate_region', ?3, ?4, '{}', ?5)
+                         ON CONFLICT (id) DO NOTHING",
+                        &[
+                            SqlParam::from(id.as_str()),
+                            SqlParam::from(parent_state.as_deref()),
+                            SqlParam::from(name.as_str()),
+                            SqlParam::from(id.strip_prefix("ter_rgi_int_").unwrap_or("")),
+                            SqlParam::from(now.as_str()),
+                        ],
+                    )?;
+                }
+                for (id, (name, int_id, _)) in &ime_nodes {
+                    tx.execute(
+                        "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
+                         VALUES (?1, ?2, 'immediate_region', ?3, ?4, '{}', ?5)
+                         ON CONFLICT (id) DO NOTHING",
+                        &[
+                            SqlParam::from(id.as_str()),
+                            SqlParam::from(int_id.as_str()),
+                            SqlParam::from(name.as_str()),
+                            SqlParam::from(id.strip_prefix("ter_rgi_ime_").unwrap_or("")),
+                            SqlParam::from(now.as_str()),
+                        ],
+                    )?;
+                }
+                Ok(())
+            })?;
+
+            ibge_2017_edges = upsert_regional_mesh_db(
+                db,
+                &RegionalMeshSeed {
+                    mesh_id: String::from("ibge_2017"),
+                    mesh_kind: String::from("intermediate_immediate"),
+                    vintage_year: 2017,
+                    valid_from: String::from("2017-01-01"),
+                    valid_to: None,
+                    is_exact_partition: true,
+                    source_name: String::from("ibge_dt_rgi_2017"),
+                },
+                &memberships,
+            )?;
+        }
+    }
+
+    let mut rollups_computed = recompute_regional_rollups_from_leaves_db(
+        db,
+        DEFAULT_MACROREGION_MESH_ID,
+        valid_year,
+        "cobertura_esgotamento",
+        true,
+        None,
+        Some(0),
+    )?
+    .len();
+    if ibge_2017_edges > 0 {
+        rollups_computed += recompute_regional_rollups_from_leaves_db(
+            db,
+            "ibge_2017",
+            valid_year,
+            "cobertura_esgotamento",
+            true,
+            None,
+            Some(0),
+        )?
+        .len();
+    }
+
+    Ok(RegionalMeshSyncReport {
+        macro_edges,
+        ibge_2017_edges,
+        rollups_computed,
+    })
 }
 

@@ -549,3 +549,22 @@ export async function importDtnBundleJson(rawJson) {
     total_in_queue: totalInQueue
   };
 }
+
+export async function purgeSafeChannelDrafts() {
+  for (let i = memoryFallbackQueue.length - 1; i >= 0; i -= 1) {
+    const item = memoryFallbackQueue[i];
+    if (item?.protective_mode || item?.channel === "safe_channel") {
+      memoryFallbackQueue.splice(i, 1);
+    }
+  }
+  if (!hasIndexedDb()) return { purged: 0 };
+  const items = await listPendingSignals();
+  let purged = 0;
+  for (const item of items) {
+    if (item?.protective_mode || item?.channel === "safe_channel") {
+      await removePendingSignal(item.id);
+      purged += 1;
+    }
+  }
+  return { purged };
+}

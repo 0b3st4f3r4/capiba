@@ -13,7 +13,15 @@ CREATE TABLE IF NOT EXISTS territories (
     level TEXT NOT NULL CHECK (
         level IN (
             'country',
+            'macroregion',
             'state',
+            'intermediate_region',
+            'immediate_region',
+            'metropolitan_region',
+            'health_region',
+            'intermunicipal_consortium',
+            'watershed_basin',
+            'biome',
             'municipality',
             'judicial_district',
             'rpa_or_district',
@@ -949,3 +957,146 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     checksum_sha256 TEXT NOT NULL,
     applied_at TEXT NOT NULL
 );
+
+-- 33. Travas de isolamento federativo & anti-ciclo em territories / RACI
+CREATE TRIGGER IF NOT EXISTS trg_territories_no_self_parent_ins
+BEFORE INSERT ON territories
+WHEN NEW.parent_id IS NOT NULL AND NEW.parent_id = NEW.id
+BEGIN
+    SELECT RAISE(ABORT, 'territories.parent_id cannot reference itself');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_territories_no_self_parent_upd
+BEFORE UPDATE OF parent_id ON territories
+WHEN NEW.parent_id IS NOT NULL AND NEW.parent_id = NEW.id
+BEGIN
+    SELECT RAISE(ABORT, 'territories.parent_id cannot reference itself');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_signals_federative_only_ins
+BEFORE INSERT ON algedonic_signals
+WHEN EXISTS (
+    SELECT 1 FROM territories t
+    WHERE t.id = NEW.territory_id
+      AND t.level IN (
+          'macroregion', 'intermediate_region', 'immediate_region',
+          'metropolitan_region', 'health_region', 'intermunicipal_consortium',
+          'watershed_basin', 'biome', 'custom_zone'
+      )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'algedonic_signals.territory_id cannot reference analytical/non-federative level');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_authority_territories_federative_only_ins
+BEFORE INSERT ON authority_territories
+WHEN EXISTS (
+    SELECT 1 FROM territories t
+    WHERE t.id = NEW.territory_id
+      AND t.level IN (
+          'macroregion', 'intermediate_region', 'immediate_region',
+          'metropolitan_region', 'health_region', 'intermunicipal_consortium',
+          'watershed_basin', 'biome', 'custom_zone'
+      )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'authority_territories.territory_id cannot reference analytical/non-federative level');
+END;
+
+-- 34. Plano B: Malhas territoriais DAG (exclusivo >= municipality)
+CREATE TABLE IF NOT EXISTS territory_meshes (
+    mesh_id TEXT PRIMARY KEY,
+    mesh_kind TEXT NOT NULL,
+    vintage_year INTEGER NOT NULL,
+    valid_from TEXT NOT NULL,
+    valid_to TEXT,
+    is_exact_partition INTEGER NOT NULL DEFAULT 1 CHECK (is_exact_partition IN (0, 1)),
+    source_name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS territory_memberships (
+    mesh_id TEXT NOT NULL REFERENCES territory_meshes(mesh_id) ON DELETE CASCADE,
+    parent_territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
+    child_territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
+    valid_from TEXT NOT NULL,
+    valid_to TEXT,
+    source_sha256 TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (mesh_id, parent_territory_id, child_territory_id, valid_from)
+);
+
+CREATE INDEX IF NOT EXISTS idx_territory_memberships_child
+    ON territory_memberships(mesh_id, child_territory_id);
+
+CREATE TABLE IF NOT EXISTS territory_closure (
+    mesh_id TEXT NOT NULL REFERENCES territory_meshes(mesh_id) ON DELETE CASCADE,
+    ancestor_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
+    descendant_id TEXT NOT NULL REFERENCES territories(id) ON DELETE RESTRICT,
+    depth INTEGER NOT NULL CHECK (depth >= 0 AND depth < 16),
+    PRIMARY KEY (mesh_id, ancestor_id, descendant_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_territory_closure_descendant
+    ON territory_closure(mesh_id, descendant_id);
+
+CREATE TABLE IF NOT EXISTS territory_rollup_snapshots (
+    mesh_id TEXT NOT NULL,
+    territory_id TEXT NOT NULL REFERENCES territories(id) ON DELETE CASCADE,
+    territory_level TEXT NOT NULL,
+    valid_year INTEGER NOT NULL,
+    metric_code TEXT NOT NULL,
+    n_total INTEGER NOT NULL,
+    n_known INTEGER NOT NULL,
+    n_applicable_unknown INTEGER NOT NULL,
+    n_inapplicable INTEGER NOT NULL,
+    n_not_askable INTEGER NOT NULL,
+    eligible_universe INTEGER NOT NULL,
+    coverage_ppm INTEGER NOT NULL,
+    num_sum_text TEXT NOT NULL,
+    den_sum_text TEXT NOT NULL,
+    ratio_ppm INTEGER,
+    ratio_codd_tag INTEGER NOT NULL,
+    p10_ppm INTEGER,
+    p50_ppm INTEGER,
+    p90_ppm INTEGER,
+    min_ppm INTEGER,
+    max_ppm INTEGER,
+    worst_child_id TEXT,
+    best_child_id TEXT,
+    intra_regional_leontief_floor_ppm INTEGER,
+    gini_intra_ppm INTEGER,
+    kish_deff_ppm INTEGER NOT NULL DEFAULT 1000000,
+    n_eff INTEGER NOT NULL DEFAULT 0,
+    fde_u8 INTEGER NOT NULL DEFAULT 0,
+    lpa2v_mu INTEGER NOT NULL DEFAULT 0,
+    lpa2v_lambda INTEGER NOT NULL DEFAULT 0,
+    flags_bitmask INTEGER NOT NULL DEFAULT 0,
+    level1_packed_byte INTEGER NOT NULL DEFAULT 0,
+    algedonic_global INTEGER NOT NULL DEFAULT 0 CHECK (algedonic_global IN (0, 1)),
+    algedonic_interior INTEGER NOT NULL DEFAULT 0 CHECK (algedonic_interior IN (0, 1)),
+    algedonic_rgi_cluster INTEGER NOT NULL DEFAULT 0 CHECK (algedonic_rgi_cluster IN (0, 1)),
+    is_provisional INTEGER NOT NULL DEFAULT 0 CHECK (is_provisional IN (0, 1)),
+    local_membership_manifest_sha256 TEXT NOT NULL DEFAULT '',
+    synced_frost_manifest_sha256 TEXT,
+    sync_age_secs INTEGER,
+    hysteresis_streak_epochs INTEGER NOT NULL DEFAULT 0,
+    computed_at TEXT NOT NULL,
+    PRIMARY KEY (mesh_id, territory_id, valid_year, metric_code)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rollup_snapshots_lookup
+    ON territory_rollup_snapshots(mesh_id, territory_level, valid_year, metric_code);
+
+-- 35. Canal Seguro Nativo (Dead-drop cifrado em super-buckets rotativos 2G)
+CREATE TABLE IF NOT EXISTS protected_signal_dead_drops (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    super_bucket INTEGER NOT NULL CHECK (super_bucket BETWEEN 0 AND 7),
+    day_epoch INTEGER NOT NULL,
+    box_id TEXT NOT NULL,
+    payload_b64 TEXT NOT NULL,
+    padded_len INTEGER NOT NULL DEFAULT 128,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_dead_drops_bucket_seq
+    ON protected_signal_dead_drops(super_bucket, seq ASC);

@@ -556,3 +556,146 @@ async fn evo_b13_pqc_key_rotation_verifies_historical_and_current_checkpoints_an
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn phase1_regions_safe_channel_and_protective_vault_routes() {
+    use tower::ServiceExt as _;
+
+    let tmp = std::env::temp_dir().join(format!("capiba_phase1_routes_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let db_path = tmp.join("capiba.db");
+    let id_path = tmp.join("identity.db");
+    let custody_path = tmp.join("custody.redb");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    capiba_etl::run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    let state = AppState::new_with_paths(
+        db_path,
+        id_path,
+        custody_path,
+        static_dir,
+        web_dir,
+        String::from("phase1-salt-0123456789"),
+        String::from("phase1-pepper-0123456789"),
+        "phase1-routes-seed",
+    )
+    .expect("AppState");
+
+    let sql_db = state.civic_sql_db().expect("civic_sql_db");
+    capiba_etl::connectors::ibge::sync_ibge_regional_meshes_db(&sql_db, None, 2025)
+        .expect("sync offline ibge_macro_5");
+
+    let app = create_router(state.clone());
+
+    let (st_reg, regions) = send(&app, Method::GET, "/api/regions?mesh_id=ibge_macro_5", None, None).await;
+    assert_eq!(st_reg, StatusCode::OK, "GET /api/regions: {regions}");
+    let reg_arr = regions.as_array().expect("regions array");
+    assert!(reg_arr.iter().any(|r| r["id"] == "ter_reg_macro_ne"));
+
+    let (st_roll, rollup) = send(
+        &app,
+        Method::GET,
+        "/api/regions/ter_reg_macro_ne/rollup?mesh_id=ibge_macro_5&year=2025&metric=populacao_total&recompute=true",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_roll, StatusCode::OK, "GET rollup: {rollup}");
+    assert_eq!(rollup["territory_id"], "ter_reg_macro_ne");
+    assert_eq!(rollup["is_provisional"], true);
+
+    let (st_drill, drill) = send(
+        &app,
+        Method::GET,
+        "/api/regions/ter_reg_macro_ne/drilldown?mesh_id=ibge_macro_5&year=2025&metric=populacao_total",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_drill, StatusCode::OK, "GET drilldown: {drill}");
+    assert!(
+        drill["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["municipality_id"] == "br-pe-recife")
+    );
+
+    // Safe Channel POST + GET with Cache-Control: no-store
+    let post_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/safe-channel/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "super_bucket": 3,
+                "day_epoch": 20_790,
+                "box_id": "box_phase1_01",
+                "payload_b64": "Y2lwaGVydGV4dF9wYWRkZWRfMTI4X2J5dGVzX3NhZmVfY2hhbm5lbA==",
+                "padded_len": 128
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let post_resp = app.clone().oneshot(post_req).await.unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    let post_cc = post_resp
+        .headers()
+        .get(axum::http::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(post_cc.contains("no-store"));
+
+    let feed_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/safe-channel/feed?bucket=3&after_seq=0&limit=16")
+        .body(Body::empty())
+        .unwrap();
+    let feed_resp = app.clone().oneshot(feed_req).await.unwrap();
+    assert_eq!(feed_resp.status(), StatusCode::OK);
+    let feed_cc = feed_resp
+        .headers()
+        .get(axum::http::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(feed_cc.contains("no-store"));
+    let feed_bytes = axum::body::to_bytes(feed_resp.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let feed_json: Value = serde_json::from_slice(&feed_bytes).unwrap();
+    assert_eq!(feed_json["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(feed_json["entries"][0]["box_id"], "box_phase1_01");
+
+    // Protective mode vault seal blinds territory_id
+    let author_sk = SigningKey::from_bytes(&[0x44; 32]);
+    let author_pk_hex = hex::encode(author_sk.verifying_key().to_bytes());
+    let ev_hash = sha256_hex(b"evidence-protective-mode");
+    let nonce = "nonce-prot-1";
+    let msg = temporal_vault_sealing_message(&ev_hash, Some("br-pe-recife"), "retaliacao_ameaca", nonce);
+    let sig_hex = hex::encode(author_sk.sign(msg.as_bytes()).to_bytes());
+    let (st_v, v_resp) = send(
+        &app,
+        Method::POST,
+        "/api/vault/seal",
+        None,
+        Some(json!({
+            "evidence_sha256": ev_hash,
+            "territory_id": "br-pe-recife",
+            "category": "retaliacao_ameaca",
+            "sealing_pubkey_hex": author_pk_hex,
+            "sealing_signature_hex": sig_hex,
+            "nonce": nonce,
+            "protective_mode": true
+        })),
+    )
+    .await;
+    assert_eq!(st_v, StatusCode::CREATED, "protective vault seal: {v_resp}");
+    assert_eq!(v_resp["blinded"], true);
+    assert!(v_resp["territory_id"].is_null());
+    assert!(v_resp["territory_commitment"].as_str().is_some());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -34,6 +34,7 @@ pub mod cpf;
 pub mod geo;
 pub mod ledger;
 pub mod privacy;
+pub mod regional;
 pub mod reputation;
 pub mod sha256;
 

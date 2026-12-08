@@ -21,8 +21,10 @@ pub mod ports;
 #[cfg(feature = "postgres")]
 pub mod postgres_adapter;
 pub mod pqc;
+pub mod regional_repo;
 pub mod reputation_repo;
 pub mod routing_repo;
+pub mod safe_channel_repo;
 pub mod sql_db;
 pub mod sqlite_adapter;
 pub mod territory_repo;

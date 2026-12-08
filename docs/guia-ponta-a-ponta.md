@@ -151,7 +151,7 @@ No celular (`<= 768px`), a navegação passa para a barra inferior fixa, e rascu
 ```mermaid
 flowchart LR
     A["1. Fontes Oficiais<br/>(IBGE, SICONFI, PNCP, TSE...)"] --> B["2. capiba-etl<br/>Valida, calcula SHA-256,<br/>grava proveniência"]
-    B --> C["3. capiba-store<br/>Banco Cívico (40 tabelas)<br/>!= Cofre LGPD (9 tabelas)"]
+    B --> C["3. capiba-store<br/>Banco Cívico (45 tabelas)<br/>!= Cofre LGPD (9 tabelas)"]
     B --> D["4. capiba-lakehouse<br/>Parquet zero-float · PMTiles<br/>Grafo CSR · Vetorial"]
     C --> E["5. capiba-api (Axum)<br/>Hardening CSP/HSTS/mTLS<br/>+ Harness IA"]
     D --> E

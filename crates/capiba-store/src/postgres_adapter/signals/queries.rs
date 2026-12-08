@@ -383,7 +383,9 @@ pub(super) async fn pg_get_mediated_entity_profile<C: GenericClient + Sync>(
         let kind = classify_institutional_kind(Some(&unit_kind), &id, &name);
         if !matches!(
             kind,
-            MediatedEntityKind::Suas | MediatedEntityKind::ConselhoTutelar
+            MediatedEntityKind::Suas
+                | MediatedEntityKind::ConselhoTutelar
+                | MediatedEntityKind::ExternalGuarantor
         ) {
             return Ok(None);
         }

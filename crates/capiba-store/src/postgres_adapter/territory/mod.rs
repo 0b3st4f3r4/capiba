@@ -55,10 +55,10 @@ use crate::territory_repo::{
 use super::vault_notif_fed::pg_record_algedonic_notification;
 use super::{PostgresCivicStore, parse_json_obj, pg_err};
 
-pub(crate) const PG_TERRITORY_SUBTREE_SQL: &str = "WITH RECURSIVE territory_subtree(id) AS (
-    SELECT id FROM territories WHERE id = $1
+pub(crate) const PG_TERRITORY_SUBTREE_SQL: &str = "WITH RECURSIVE territory_subtree(id, depth) AS (
+    SELECT id, 0 FROM territories WHERE id = $1
     UNION ALL
-    SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+    SELECT t.id, s.depth + 1 FROM territories t JOIN territory_subtree s ON t.parent_id = s.id WHERE s.depth < 16
 ) SELECT id FROM territory_subtree";
 
 pub(crate) const PG_TERRITORY_ANCESTRY_SQL: &str = "WITH RECURSIVE territory_ancestry(id, parent_id, depth) AS (
