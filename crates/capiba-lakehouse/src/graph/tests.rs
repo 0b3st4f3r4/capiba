@@ -1063,27 +1063,6 @@ fn sqlite_rebuild_traces_mandate_codevasf_contract_target_territories_and_cnpj_r
     db.init_schema().expect("schema");
 
     db.in_transaction(|tx| {
-        // Simulate Phase 2 tables & columns inside SQLite test DB
-        tx.execute(
-            "CREATE TABLE IF NOT EXISTS contract_target_territories (
-                contract_id TEXT NOT NULL,
-                territory_id TEXT NOT NULL,
-                PRIMARY KEY (contract_id, territory_id)
-            )",
-            &[],
-        )?;
-        tx.execute(
-            "CREATE TABLE IF NOT EXISTS fiscal_flow_edges (
-                id TEXT PRIMARY KEY,
-                from_kind TEXT NOT NULL,
-                from_id TEXT NOT NULL,
-                to_kind TEXT NOT NULL,
-                to_id TEXT NOT NULL,
-                edge_kind TEXT NOT NULL,
-                weight_cents INTEGER NOT NULL DEFAULT 0
-            )",
-            &[],
-        )?;
         tx.execute(
             "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
              VALUES
@@ -1123,13 +1102,15 @@ fn sqlite_rebuild_traces_mandate_codevasf_contract_target_territories_and_cnpj_r
             &[],
         )?;
         tx.execute(
-            "INSERT INTO contract_target_territories (contract_id, territory_id)
-             VALUES ('pc-codevasf-1', 'br-ba-juazeiro'), ('pc-codevasf-1', 'br-sem-ibge')",
+            "INSERT INTO contract_target_territories (contract_id, territory_id, allocation_share_ppm, source_name, created_at)
+             VALUES
+                ('pc-codevasf-1', 'br-ba-juazeiro', 500000, 'PNCP', '2026-01-15T00:00:00Z'),
+                ('pc-codevasf-1', 'br-sem-ibge', 500000, 'PNCP', '2026-01-15T00:00:00Z')",
             &[],
         )?;
         tx.execute(
-            "INSERT INTO fiscal_flow_edges (id, from_kind, from_id, to_kind, to_id, edge_kind, weight_cents)
-             VALUES ('fe-pool-1', 'mandate', 'm-fed-1', 'territory', 'br-ba-juazeiro', 'FungiblePool', 9_999_999)",
+            "INSERT INTO fiscal_flow_edges (id, source_node_type, source_node_id, target_node_type, target_node_id, edge_kind, weight_cents, fiscal_year, territory_id, source_name, created_at)
+             VALUES ('fe-pool-1', 'mandate', 'm-fed-1', 'territory', 'br-ba-juazeiro', 'FungiblePool', 9_999_999, 2026, 'br-ba-juazeiro', 'SICONFI', '2026-01-15T00:00:00Z')",
             &[],
         )?;
         Ok(())
@@ -1431,4 +1412,89 @@ fn regional_overlap_detects_cross_municipality_and_consortium_corporate_overlap(
 
     assert_eq!(rep1.internal_homonymy_leads.len(), 1);
     assert!(rep1.internal_homonymy_leads[0].contains("internal_homonymy_lead"));
+}
+
+#[test]
+fn graph_entity_kind_parse_and_fiscal_flow_edges_support_canonical_phase2_node_types() {
+    assert_eq!(GraphEntityKind::parse("mandate").unwrap(), GraphEntityKind::Mandate);
+    assert_eq!(GraphEntityKind::parse("authority_unit").unwrap(), GraphEntityKind::AuthorityUnit);
+    assert_eq!(GraphEntityKind::parse("contract").unwrap(), GraphEntityKind::Contract);
+    assert_eq!(GraphEntityKind::parse("territory").unwrap(), GraphEntityKind::Territory);
+    assert_eq!(GraphEntityKind::parse("municipality").unwrap(), GraphEntityKind::Territory);
+    assert_eq!(GraphEntityKind::parse("consortium_hub").unwrap(), GraphEntityKind::Territory);
+    assert_eq!(GraphEntityKind::parse("hub_municipality").unwrap(), GraphEntityKind::Territory);
+    assert_eq!(GraphEntityKind::parse("contractor").unwrap(), GraphEntityKind::Contractor);
+    assert_eq!(GraphEntityKind::parse("partner").unwrap(), GraphEntityKind::Partner);
+    assert_eq!(GraphEntityKind::parse("cnpj_root_8").unwrap(), GraphEntityKind::Contractor);
+    assert_eq!(GraphEntityKind::parse("emenda_pix").unwrap(), GraphEntityKind::Amendment);
+    assert_eq!(GraphEntityKind::parse("treasury").unwrap(), GraphEntityKind::AuthorityUnit);
+    assert_eq!(GraphEntityKind::parse("federal_transfer").unwrap(), GraphEntityKind::AuthorityUnit);
+    assert_eq!(GraphEntityKind::parse("loa").unwrap(), GraphEntityKind::AuthorityUnit);
+    assert!(GraphEntityKind::parse("unknown_kind_xyz").is_err());
+
+    let conn = Connection::open_in_memory().expect("mem");
+    let db = CivicSqlDb::from_sqlite_connection(conn);
+    db.init_schema().expect("schema");
+
+    db.in_transaction(|tx| {
+        tx.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+             VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO policy_domains (code, popular_label, loa_function_code)
+             VALUES ('saude', 'Saúde', '10') ON CONFLICT DO NOTHING",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at)
+             VALUES ('sec-saude', 'Sec Saúde', 'executive', 'secretariat_or_ministry', 'municipal', '2026-01-01T00:00:00Z')",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO contractors (id, cnpj, legal_name, source_name, created_at)
+             VALUES ('ctr-rec-1', '12.345.678/0001-90', 'Clinica Recife LTDA', 'PNCP', '2026-01-01T00:00:00Z')",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, start_date, source_name, metadata_json, updated_at)
+             VALUES ('pc-rec-1', 'CT-01/2026', 'ctr-rec-1', 'sec-saude', 'br-pe-recife', 'saude', 'Exames', 500_000, '2026-02-01', 'PNCP', '{}', '2026-02-01T00:00:00Z')",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO fiscal_flow_edges (
+                id, source_node_type, source_node_id, target_node_type, target_node_id,
+                edge_kind, weight_cents, fiscal_year, territory_id, source_name, created_at
+             ) VALUES
+                ('fe-pool-treasury', 'treasury', 'fpm', 'territory', 'br-pe-recife', 'FungiblePool', 10_000_000, 2026, 'br-pe-recife', 'STN', '2026-02-01T00:00:00Z'),
+                ('fe-gap-pix', 'emenda_pix', 'em-pix-1', 'territory', 'br-pe-recife', 'OpaqueGap', 3_000_000, 2026, 'br-pe-recife', 'CGU', '2026-02-01T00:00:00Z'),
+                ('fe-det-transfer', 'federal_transfer', 'fns-bloco', 'consortium_hub', 'br-pe-recife', 'DeterministicKey', 250_000, 2026, 'br-pe-recife', 'FNS', '2026-02-01T00:00:00Z'),
+                ('fe-str-root8', 'contractor', 'ctr-rec-1', 'cnpj_root_8', '12345678', 'StructuralAffiliation', 0, 2026, 'br-pe-recife', 'RFB', '2026-02-01T00:00:00Z')",
+            &[],
+        )?;
+        Ok(())
+    })
+    .expect("seed canonical fiscal_flow_edges");
+
+    let graph = CsrCivicGraph::new();
+    graph.rebuild_from_sql(&db).expect("rebuild");
+    let rep = graph
+        .analyze_entity_neighborhood(GraphEntityKind::Territory, "br-pe-recife", 3)
+        .expect("neighborhood");
+    assert_eq!(rep.linked_contract_flow_cents, 500_000);
+    assert_eq!(rep.fungible_pool_edges_ignored, 1);
+    assert_eq!(rep.opaque_gap_edges_ignored, 1);
+
+    let rep_transfer = graph
+        .analyze_entity_neighborhood(GraphEntityKind::AuthorityUnit, "fns-bloco", 3)
+        .expect("federal_transfer -> consortium_hub reachable");
+    assert_eq!(rep_transfer.linked_contract_flow_cents, 500_000);
+    assert!(rep_transfer.causal_deterministic_edges_traversed >= 3);
+
+    let rep_root8 = graph
+        .analyze_entity_neighborhood(GraphEntityKind::Contractor, "12345678", 1)
+        .expect("cnpj_root_8 node reachable via StructuralAffiliation");
+    assert_eq!(rep_root8.linked_contract_flow_cents, 0);
+    assert_eq!(rep_root8.structural_affiliation_edges_traversed, 1);
 }

@@ -523,8 +523,11 @@ impl CsrCivicGraph {
 
         // 6. Optional Phase 2 SQL table `fiscal_flow_edges` (gracefully ignored if table absent)
         let fiscal_rows = query(
-            "SELECT from_kind, from_id, to_kind, to_id, edge_kind, weight_cents FROM fiscal_flow_edges",
+            "SELECT source_node_type, source_node_id, target_node_type, target_node_id, edge_kind, weight_cents FROM fiscal_flow_edges",
         )
+        .or_else(|_| {
+            query("SELECT from_kind, from_id, to_kind, to_id, edge_kind, weight_cents FROM fiscal_flow_edges")
+        })
         .or_else(|_| {
             query("SELECT source_kind, source_id, target_kind, target_id, edge_kind, weight_cents FROM fiscal_flow_edges")
         })
@@ -548,16 +551,40 @@ impl CsrCivicGraph {
             let Ok(weight) = r.get_i64(5) else {
                 continue;
             };
-            let (Ok(from_kind), Ok(to_kind), Ok(fiscal_kind)) = (
+            let Ok(fiscal_kind) = FiscalEdgeKind::parse(&fk_raw) else {
+                continue;
+            };
+            let (from_kind, to_kind) = match (
                 GraphEntityKind::parse(&from_k_raw),
                 GraphEntityKind::parse(&to_k_raw),
-                FiscalEdgeKind::parse(&fk_raw),
-            ) else {
-                continue;
+            ) {
+                (Ok(fk), Ok(tk)) => (fk, tk),
+                (from_res, to_res)
+                    if matches!(
+                        fiscal_kind,
+                        FiscalEdgeKind::FungiblePool | FiscalEdgeKind::OpaqueGap
+                    ) =>
+                {
+                    (
+                        from_res.unwrap_or(GraphEntityKind::AuthorityUnit),
+                        to_res.unwrap_or(GraphEntityKind::Territory),
+                    )
+                }
+                _ => continue,
             };
             let graph_edge_kind = match (from_kind, to_kind, fiscal_kind) {
                 (_, _, FiscalEdgeKind::FungiblePool) => GraphEdgeKind::FungiblePoolTransfer,
                 (_, _, FiscalEdgeKind::OpaqueGap) => GraphEdgeKind::OpaqueFiscalGap,
+                (
+                    GraphEntityKind::Partner,
+                    GraphEntityKind::Contractor,
+                    FiscalEdgeKind::StructuralAffiliation,
+                )
+                | (
+                    GraphEntityKind::Contractor,
+                    GraphEntityKind::Partner,
+                    FiscalEdgeKind::StructuralAffiliation,
+                ) => GraphEdgeKind::PartnerOf,
                 (_, _, FiscalEdgeKind::StructuralAffiliation) => GraphEdgeKind::SharedCnpjRoot8,
                 (GraphEntityKind::Mandate, GraphEntityKind::AuthorityUnit, _) => {
                     GraphEdgeKind::MandateToAuthorityUnit
@@ -565,14 +592,22 @@ impl CsrCivicGraph {
                 (GraphEntityKind::AuthorityUnit, GraphEntityKind::Contract, _) => {
                     GraphEdgeKind::AuthorityContracted
                 }
-                (GraphEntityKind::Contract, GraphEntityKind::Territory, _) => {
-                    GraphEdgeKind::ContractTargetTerritory
-                }
+                (
+                    GraphEntityKind::Contract | GraphEntityKind::AuthorityUnit,
+                    GraphEntityKind::Territory,
+                    _,
+                ) => GraphEdgeKind::ContractTargetTerritory,
                 (GraphEntityKind::Contractor, GraphEntityKind::Contract, _) => {
                     GraphEdgeKind::ContractedBy
                 }
                 (GraphEntityKind::Mandate, GraphEntityKind::Amendment, _) => {
                     GraphEdgeKind::FundedByAmendment
+                }
+                (GraphEntityKind::Mandate, GraphEntityKind::Territory, _) => {
+                    GraphEdgeKind::MandateInTerritory
+                }
+                (GraphEntityKind::Amendment, GraphEntityKind::Territory, _) => {
+                    GraphEdgeKind::AmendmentToTerritory
                 }
                 _ => GraphEdgeKind::ContractedBy,
             };

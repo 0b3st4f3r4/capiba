@@ -44,14 +44,17 @@ pub enum GraphEntityKind {
 impl GraphEntityKind {
     pub fn parse(raw: &str) -> LakehouseResult<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "contractor" => Ok(Self::Contractor),
+            "contractor" | "cnpj_root_8" => Ok(Self::Contractor),
             "partner" => Ok(Self::Partner),
             "contract" => Ok(Self::Contract),
-            "amendment" => Ok(Self::Amendment),
+            "amendment" | "emenda_pix" => Ok(Self::Amendment),
             "mandate" => Ok(Self::Mandate),
-            "territory" => Ok(Self::Territory),
+            "territory" | "municipality" | "consortium_hub" | "hub_municipality" => {
+                Ok(Self::Territory)
+            }
             "sanction" => Ok(Self::Sanction),
-            "authority_unit" | "authority" | "foment_entity" => Ok(Self::AuthorityUnit),
+            "authority_unit" | "authority" | "foment_entity" | "treasury"
+            | "federal_transfer" | "loa" => Ok(Self::AuthorityUnit),
             other => Err(LakehouseError::BadRequest(format!(
                 "Tipo de entidade de grafo inválido: '{other}'"
             ))),
