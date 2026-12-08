@@ -34,7 +34,7 @@ rustls = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 tokio-postgres = { version = "0.7", optional = true }
 tokio-rustls = { workspace = true, optional = true }
 uuid.workspace = true

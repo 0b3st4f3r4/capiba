@@ -1527,6 +1527,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[tokio::test]
     async fn postgres_sql_db_getters_placeholders_and_transactions_work() {
+        let _pg_guard = crate::pg_test_lock().lock().await;
         let require_pg = std::env::var("CAPIBA_REQUIRE_PG_TESTS").as_deref() == Ok("1");
         let pg_url = match std::env::var("CAPIBA_TEST_POSTGRES_URL") {
             Ok(v) if !v.trim().is_empty() => v,

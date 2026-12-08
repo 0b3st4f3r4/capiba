@@ -959,7 +959,8 @@ pub async fn sync_lakehouse_from_db_with_embedder(
 ) -> StoreResult<LakehouseSyncReport> {
     ensure_snapshots_populated(db).await?;
 
-    let lakehouse = CapibaLakehouse::open_local(lakehouse_dir.to_path_buf());
+    let lakehouse = CapibaLakehouse::open_from_env(lakehouse_dir.to_path_buf())
+        .map_err(|e| StoreError::BadRequest(e.to_string()))?;
     let now = utc_now_iso();
 
     // -------------------------------------------------------------------------

@@ -12,6 +12,7 @@ workspace = true
 default = ["sqlite"]
 sqlite = ["dep:rusqlite", "capiba-store/sqlite", "capiba-lakehouse/sqlite", "capiba-etl/sqlite"]
 postgres = ["capiba-store/postgres", "capiba-lakehouse/postgres", "capiba-etl/postgres"]
+s3-object-store = ["capiba-lakehouse/s3-object-store", "capiba-etl/s3-object-store"]
 
 [dependencies]
 axum.workspace = true

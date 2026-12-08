@@ -206,6 +206,8 @@ fn map_toml_key_to_env(section: &str, key: &str) -> String {
         ("database", "db_path") => String::from("CAPIBA_DB_PATH"),
         ("database", "identity_db_path") => String::from("CAPIBA_IDENTITY_DB_PATH"),
         ("database", "custody_path") => String::from("CAPIBA_CUSTODY_PATH"),
+        ("database", "sqlite_read_pool_max") => String::from("CAPIBA_SQLITE_READ_POOL_MAX"),
+        ("database", "pg_pool_max_size") => String::from("CAPIBA_PG_POOL_MAX_SIZE"),
         ("security", "hsts_enabled") => String::from("CAPIBA_HSTS_ENABLED"),
         ("security", "trust_proxy") => String::from("CAPIBA_TRUST_PROXY"),
         ("security", "allow_insecure_dev_secrets") => {
@@ -213,6 +215,7 @@ fn map_toml_key_to_env(section: &str, key: &str) -> String {
         }
         ("security", "rate_limit_read_per_min") => String::from("CAPIBA_RATE_LIMIT_READ_PER_MIN"),
         ("security", "rate_limit_write_per_min") => String::from("CAPIBA_RATE_LIMIT_WRITE_PER_MIN"),
+        ("security", "request_timeout_secs") => String::from("CAPIBA_REQUEST_TIMEOUT_SECS"),
         ("security", "profile_updates_max") => String::from("CAPIBA_PROFILE_UPDATES_MAX"),
         ("security", "profile_updates_window_days") => {
             String::from("CAPIBA_PROFILE_UPDATES_WINDOW_DAYS")
@@ -233,6 +236,10 @@ fn map_toml_key_to_env(section: &str, key: &str) -> String {
         ("lakehouse", "sync_snapshot_limit") => {
             String::from("CAPIBA_LAKEHOUSE_SYNC_SNAPSHOT_LIMIT")
         }
+        ("lakehouse", "bronze_s3_bucket") => String::from("CAPIBA_BRONZE_S3_BUCKET"),
+        ("lakehouse", "bronze_s3_region") => String::from("CAPIBA_BRONZE_S3_REGION"),
+        ("lakehouse", "bronze_s3_endpoint") => String::from("CAPIBA_BRONZE_S3_ENDPOINT"),
+        ("lakehouse", "bronze_s3_prefix") => String::from("CAPIBA_BRONZE_S3_PREFIX"),
         ("", other) => format!("CAPIBA_{}", other.to_ascii_uppercase()),
         (sec, other) => format!(
             "CAPIBA_{}_{}",
@@ -541,5 +548,31 @@ mod tests {
         assert_eq!(layered.get_u64("CAPIBA_OSC_VIGIL_TICK_SECS", 86400), 3600);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn maps_operational_pool_timeout_and_s3_bronze_toml_knobs() {
+        let toml_raw = "\
+            [database]\n\
+            sqlite_read_pool_max = 12\n\
+            pg_pool_max_size = 24\n\
+            [security]\n\
+            request_timeout_secs = 45\n\
+            [lakehouse]\n\
+            bronze_s3_bucket = \"capiba-bronze\"\n\
+            bronze_s3_region = \"sa-east-1\"\n\
+            bronze_s3_endpoint = \"https://s3.example.invalid\"\n\
+            bronze_s3_prefix = \"prod\"\n";
+        let parsed = EnvSource::parse_toml(toml_raw);
+        assert_eq!(parsed.get("CAPIBA_SQLITE_READ_POOL_MAX").map(String::as_str), Some("12"));
+        assert_eq!(parsed.get("CAPIBA_PG_POOL_MAX_SIZE").map(String::as_str), Some("24"));
+        assert_eq!(parsed.get("CAPIBA_REQUEST_TIMEOUT_SECS").map(String::as_str), Some("45"));
+        assert_eq!(parsed.get("CAPIBA_BRONZE_S3_BUCKET").map(String::as_str), Some("capiba-bronze"));
+        assert_eq!(parsed.get("CAPIBA_BRONZE_S3_REGION").map(String::as_str), Some("sa-east-1"));
+        assert_eq!(
+            parsed.get("CAPIBA_BRONZE_S3_ENDPOINT").map(String::as_str),
+            Some("https://s3.example.invalid")
+        );
+        assert_eq!(parsed.get("CAPIBA_BRONZE_S3_PREFIX").map(String::as_str), Some("prod"));
     }
 }

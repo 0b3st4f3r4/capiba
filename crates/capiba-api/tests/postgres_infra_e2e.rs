@@ -232,7 +232,11 @@ async fn postgres_state_graph_scheduler_and_s2_sync_e2e() {
         let g_env = make_env(&[
             ("CAPIBA_NODE_ROLE", String::from("frost_guardian")),
             ("CAPIBA_NODE_ID", format!("pg-guardian-{idx}")),
+            ("CAPIBA_OLTP_BACKEND", String::from("postgres")),
+            ("CAPIBA_DATABASE_URL", pg_url.clone()),
+            ("CAPIBA_CUSTODY_BACKEND", String::from("redb")),
             ("CAPIBA_DB_PATH", g_dir.join("g.db").display().to_string()),
+            ("CAPIBA_CUSTODY_PATH", g_dir.join("custody.redb").display().to_string()),
             ("CAPIBA_STATIC_DATA_DIR", g_dir.join("static").display().to_string()),
             ("CAPIBA_WEB_DIR", web_dir_path().display().to_string()),
             ("CAPIBA_SALT", format!("salt-g-{idx}")),

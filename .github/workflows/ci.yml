@@ -47,6 +47,14 @@ jobs:
       - name: Run Clippy across workspace (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Check optional s3-object-store feature (clippy + tests)
+        run: |
+          cargo clippy -p capiba-lakehouse -p capiba-etl -p capiba-api --features s3-object-store --all-targets -- -D warnings
+          cargo test -p capiba-lakehouse --features s3-object-store --lib
+
+      - name: Validate Dockerfile (cargo-chef syntax & lint)
+        run: docker build --check .
+
       - name: Run workspace test suite
         run: cargo test --workspace
 
@@ -164,13 +172,23 @@ jobs:
       - name: Run Clippy across PostgreSQL-enabled crates (deny warnings)
         run: cargo clippy -p capiba-store -p capiba-lakehouse -p capiba-etl -p capiba-api --features postgres --all-targets -- -D warnings
 
+      - name: Check zero-SQLite PostgreSQL build (clippy + dependency tree)
+        run: |
+          cargo clippy -p capiba-store -p capiba-lakehouse -p capiba-etl -p capiba-api --no-default-features --features postgres --all-targets -- -D warnings
+          if cargo tree -p capiba-api --no-default-features --features postgres | grep -iE 'rusqlite|libsqlite3'; then
+            echo "Erro: rusqlite/libsqlite3 vazou para o build PG-only." >&2
+            exit 1
+          fi
+
       - name: Run PostgreSQL 16 parity & zero-SQLite E2E test suites
         run: |
-          cargo test -p capiba-store --features postgres -- --test-threads=1
+          cargo test -p capiba-store --features postgres
           cargo test -p capiba-lakehouse --features postgres -- --test-threads=1
           cargo test -p capiba-etl --features postgres -- --test-threads=1
           cargo test -p capiba-api --features postgres --lib sql_custody -- --test-threads=1
           cargo test -p capiba-api --features postgres --test postgres_infra_e2e -- --test-threads=1
+          cargo test -p capiba-api --no-default-features --features postgres --lib
+          cargo test -p capiba-api --no-default-features --features postgres --test postgres_infra_e2e -- --test-threads=1
 
   wasm-repro:
     name: WASM Reproducibility & Vectors Parity

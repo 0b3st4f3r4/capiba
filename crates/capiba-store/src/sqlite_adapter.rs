@@ -3,7 +3,7 @@
 //! SQLite WAL implementation of the hexagonal ports [`CivicOltpStore`] and [`IdentityVaultStore`].
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use capiba_core::geo::RawDeviceCoords;
@@ -109,11 +109,138 @@ use crate::vault_repo::{
     verify_temporal_vault_seal,
 };
 
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
+}
+
+struct PooledConn {
+    conn: Connection,
+    #[cfg(unix)]
+    file_id: Option<(u64, u64)>,
+}
+
+impl PooledConn {
+    fn from_opened(conn: Connection, path: &Path) -> Self {
+        #[cfg(unix)]
+        let file_id = if path.to_str() == Some(":memory:") {
+            None
+        } else {
+            file_identity(path)
+        };
+        Self {
+            conn,
+            #[cfg(unix)]
+            file_id,
+        }
+    }
+
+    fn matches_path(&self, path: &Path) -> bool {
+        if path.to_str() == Some(":memory:") {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            self.file_id.is_some() && self.file_id == file_identity(path)
+        }
+        #[cfg(not(unix))]
+        {
+            path.exists()
+        }
+    }
+
+    fn into_clean_for_reuse(mut self, path: &Path) -> Option<Self> {
+        if path.to_str() == Some(":memory:") {
+            return None;
+        }
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            if !self.conn.is_autocommit() {
+                return None;
+            }
+        }
+        #[cfg(unix)]
+        {
+            self.file_id = file_identity(path);
+            self.file_id?;
+        }
+        #[cfg(not(unix))]
+        if !path.exists() {
+            return None;
+        }
+        let _ = &mut self;
+        Some(self)
+    }
+}
+
+fn configured_read_pool_max() -> usize {
+    std::env::var("CAPIBA_SQLITE_READ_POOL_MAX")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(1, 32))
+        .unwrap_or(8)
+}
+
+#[derive(Clone)]
+struct SqliteReadPool {
+    idle: Arc<Mutex<Vec<PooledConn>>>,
+    max_idle: usize,
+}
+
+impl SqliteReadPool {
+    fn new(max_idle: usize) -> Self {
+        Self {
+            idle: Arc::new(Mutex::new(Vec::with_capacity(max_idle))),
+            max_idle,
+        }
+    }
+
+    fn checkout(&self, path: &Path) -> Option<PooledConn> {
+        loop {
+            let candidate = {
+                let mut guard = self
+                    .idle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.pop()
+            }?;
+            if candidate.matches_path(path) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    fn checkin(&self, pooled: PooledConn, path: &Path) {
+        let Some(clean) = pooled.into_clean_for_reuse(path) else {
+            return;
+        };
+        let mut guard = self
+            .idle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() < self.max_idle {
+            guard.push(clean);
+        }
+    }
+
+    #[cfg(test)]
+    fn idle_len(&self) -> usize {
+        self.idle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
 #[derive(Clone)]
 pub struct SqliteCivicStore {
     db_path: PathBuf,
     read_only: bool,
-    write_lock: Arc<Mutex<()>>,
+    read_pool: SqliteReadPool,
+    write_gate: Arc<tokio::sync::Mutex<Option<PooledConn>>>,
 }
 
 impl SqliteCivicStore {
@@ -122,7 +249,8 @@ impl SqliteCivicStore {
         Self {
             db_path,
             read_only,
-            write_lock: Arc::new(Mutex::new(())),
+            read_pool: SqliteReadPool::new(configured_read_pool_max()),
+            write_gate: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -133,13 +261,22 @@ impl SqliteCivicStore {
     {
         let db_path = self.db_path.clone();
         let read_only = self.read_only;
+        let read_pool = self.read_pool.clone();
         tokio::task::spawn_blocking(move || {
-            let conn = if read_only {
-                open_readonly_connection(&db_path)?
-            } else {
-                open_connection(&db_path)?
+            let pooled = match read_pool.checkout(&db_path) {
+                Some(p) => p,
+                None => {
+                    let conn = if read_only {
+                        open_readonly_connection(&db_path)?
+                    } else {
+                        open_connection(&db_path)?
+                    };
+                    PooledConn::from_opened(conn, &db_path)
+                }
             };
-            f(&conn)
+            let res = f(&pooled.conn);
+            read_pool.checkin(pooled, &db_path);
+            res
         })
         .await
         .map_err(|e| StoreError::BadRequest(format!("Erro interno em task de leitura: {e}")))?
@@ -158,17 +295,26 @@ impl SqliteCivicStore {
                 ),
             });
         }
+        let mut guard = self.write_gate.lock().await;
+        let existing = guard.take();
         let db_path = self.db_path.clone();
-        let lock = Arc::clone(&self.write_lock);
-        tokio::task::spawn_blocking(move || {
-            let _guard = lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut conn = open_connection(&db_path)?;
-            f(&mut conn)
+        let join_res = tokio::task::spawn_blocking(move || -> StoreResult<(StoreResult<T>, Option<PooledConn>)> {
+            let mut pooled = match existing {
+                Some(p) if p.matches_path(&db_path) => p,
+                _ => {
+                    let conn = open_connection(&db_path)?;
+                    PooledConn::from_opened(conn, &db_path)
+                }
+            };
+            let res = f(&mut pooled.conn);
+            let next_pooled = pooled.into_clean_for_reuse(&db_path);
+            Ok((res, next_pooled))
         })
-        .await
-        .map_err(|e| StoreError::BadRequest(format!("Erro interno em task de escrita: {e}")))?
+        .await;
+        let (res, next_pooled) = join_res
+            .map_err(|e| StoreError::BadRequest(format!("Erro interno em task de escrita: {e}")))??;
+        *guard = next_pooled;
+        res
     }
 }
 
@@ -2188,16 +2334,21 @@ impl CivicOltpStore for SqliteCivicStore {
 pub struct SqliteIdentityStore {
     identity_db_path: PathBuf,
     civic_db_path: PathBuf,
-    write_lock: Arc<Mutex<()>>,
+    id_read_pool: SqliteReadPool,
+    civic_read_pool: SqliteReadPool,
+    write_gate: Arc<tokio::sync::Mutex<Option<PooledConn>>>,
 }
 
 impl SqliteIdentityStore {
     #[must_use]
     pub fn new(identity_db_path: PathBuf, civic_db_path: PathBuf) -> Self {
+        let max_idle = configured_read_pool_max();
         Self {
             identity_db_path,
             civic_db_path,
-            write_lock: Arc::new(Mutex::new(())),
+            id_read_pool: SqliteReadPool::new(max_idle),
+            civic_read_pool: SqliteReadPool::new(max_idle),
+            write_gate: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -2207,9 +2358,15 @@ impl SqliteIdentityStore {
         F: FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
     {
         let id_path = self.identity_db_path.clone();
+        let id_pool = self.id_read_pool.clone();
         tokio::task::spawn_blocking(move || {
-            let id_conn = open_identity_connection(&id_path)?;
-            f(&id_conn)
+            let id_pooled = match id_pool.checkout(&id_path) {
+                Some(p) => p,
+                None => PooledConn::from_opened(open_identity_connection(&id_path)?, &id_path),
+            };
+            let res = f(&id_pooled.conn);
+            id_pool.checkin(id_pooled, &id_path);
+            res
         })
         .await
         .map_err(|e| StoreError::BadRequest(format!("Erro interno em task de identidade: {e}")))?
@@ -2220,17 +2377,23 @@ impl SqliteIdentityStore {
         T: Send + 'static,
         F: FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
     {
+        let mut guard = self.write_gate.lock().await;
+        let existing = guard.take();
         let id_path = self.identity_db_path.clone();
-        let lock = Arc::clone(&self.write_lock);
-        tokio::task::spawn_blocking(move || {
-            let _guard = lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let id_conn = open_identity_connection(&id_path)?;
-            f(&id_conn)
+        let join_res = tokio::task::spawn_blocking(move || -> StoreResult<(StoreResult<T>, Option<PooledConn>)> {
+            let id_pooled = match existing {
+                Some(p) if p.matches_path(&id_path) => p,
+                _ => PooledConn::from_opened(open_identity_connection(&id_path)?, &id_path),
+            };
+            let res = f(&id_pooled.conn);
+            let next_pooled = id_pooled.into_clean_for_reuse(&id_path);
+            Ok((res, next_pooled))
         })
-        .await
-        .map_err(|e| StoreError::BadRequest(format!("Erro interno em task de identidade: {e}")))?
+        .await;
+        let (res, next_pooled) = join_res
+            .map_err(|e| StoreError::BadRequest(format!("Erro interno em task de identidade: {e}")))??;
+        *guard = next_pooled;
+        res
     }
 
     async fn run_dual_read<T, F>(&self, f: F) -> StoreResult<T>
@@ -2240,10 +2403,21 @@ impl SqliteIdentityStore {
     {
         let id_path = self.identity_db_path.clone();
         let pub_path = self.civic_db_path.clone();
+        let id_pool = self.id_read_pool.clone();
+        let civic_pool = self.civic_read_pool.clone();
         tokio::task::spawn_blocking(move || {
-            let id_conn = open_identity_connection(&id_path)?;
-            let pub_conn = open_readonly_connection(&pub_path)?;
-            f(&id_conn, &pub_conn)
+            let id_pooled = match id_pool.checkout(&id_path) {
+                Some(p) => p,
+                None => PooledConn::from_opened(open_identity_connection(&id_path)?, &id_path),
+            };
+            let pub_pooled = match civic_pool.checkout(&pub_path) {
+                Some(p) => p,
+                None => PooledConn::from_opened(open_readonly_connection(&pub_path)?, &pub_path),
+            };
+            let res = f(&id_pooled.conn, &pub_pooled.conn);
+            id_pool.checkin(id_pooled, &id_path);
+            civic_pool.checkin(pub_pooled, &pub_path);
+            res
         })
         .await
         .map_err(|e| StoreError::BadRequest(format!("Erro interno em task dual: {e}")))?
@@ -2254,19 +2428,30 @@ impl SqliteIdentityStore {
         T: Send + 'static,
         F: FnOnce(&Connection, &Connection) -> StoreResult<T> + Send + 'static,
     {
+        let mut guard = self.write_gate.lock().await;
+        let existing = guard.take();
         let id_path = self.identity_db_path.clone();
         let pub_path = self.civic_db_path.clone();
-        let lock = Arc::clone(&self.write_lock);
-        tokio::task::spawn_blocking(move || {
-            let _guard = lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let id_conn = open_identity_connection(&id_path)?;
-            let pub_conn = open_readonly_connection(&pub_path)?;
-            f(&id_conn, &pub_conn)
+        let civic_pool = self.civic_read_pool.clone();
+        let join_res = tokio::task::spawn_blocking(move || -> StoreResult<(StoreResult<T>, Option<PooledConn>)> {
+            let id_pooled = match existing {
+                Some(p) if p.matches_path(&id_path) => p,
+                _ => PooledConn::from_opened(open_identity_connection(&id_path)?, &id_path),
+            };
+            let pub_pooled = match civic_pool.checkout(&pub_path) {
+                Some(p) => p,
+                None => PooledConn::from_opened(open_readonly_connection(&pub_path)?, &pub_path),
+            };
+            let res = f(&id_pooled.conn, &pub_pooled.conn);
+            civic_pool.checkin(pub_pooled, &pub_path);
+            let next_pooled = id_pooled.into_clean_for_reuse(&id_path);
+            Ok((res, next_pooled))
         })
-        .await
-        .map_err(|e| StoreError::BadRequest(format!("Erro interno em task dual: {e}")))?
+        .await;
+        let (res, next_pooled) = join_res
+            .map_err(|e| StoreError::BadRequest(format!("Erro interno em task dual: {e}")))??;
+        *guard = next_pooled;
+        res
     }
 }
 
@@ -2514,5 +2699,154 @@ impl IdentityVaultStore for SqliteIdentityStore {
         Box::pin(self.run_dual_write(move |id_conn, pub_conn| {
             complete_govbr_registration(id_conn, pub_conn, input, &salt)
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::init_schema;
+    use crate::ports::LedgerStorePort;
+
+    fn unique_tmp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "capiba_sqlite_pool_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir tmp");
+        dir
+    }
+
+    #[tokio::test]
+    async fn sqlite_civic_store_reuses_pooled_connections_and_serializes_writes() {
+        let dir = unique_tmp_dir("reuse");
+        let db_path = dir.join("civic.db");
+        {
+            let conn = open_connection(&db_path).expect("open");
+            init_schema(&conn).expect("init_schema");
+        }
+
+        let store = SqliteCivicStore::new(db_path, false);
+
+        let mut write_futs = Vec::new();
+        for idx in 0..8_usize {
+            let s = store.clone();
+            write_futs.push(tokio::spawn(async move {
+                s.append_event("pool_test_ev", "br-pe-recife", &json!({ "idx": idx }), None)
+                    .await
+            }));
+        }
+        for handle in write_futs {
+            handle.await.expect("join write").expect("append_event");
+        }
+
+        let mut read_futs = Vec::new();
+        for _ in 0..8_usize {
+            let s = store.clone();
+            read_futs.push(tokio::spawn(async move { s.verify_full_chain().await }));
+        }
+        for handle in read_futs {
+            let ver = handle.await.expect("join read").expect("verify_full_chain");
+            assert!(ver.valid);
+            assert_eq!(ver.checked_entries, 8);
+        }
+
+        assert!(store.read_pool.idle_len() >= 1);
+        assert!(store.write_gate.lock().await.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sqlite_civic_store_detects_replaced_db_file_inode() {
+        let dir = unique_tmp_dir("inode");
+        let db1 = dir.join("civic.db");
+        {
+            let conn = open_connection(&db1).expect("open db1");
+            init_schema(&conn).expect("init db1");
+            append_event(&conn, "db1_marker", "br-pe-recife", &json!({ "db": 1 }), None)
+                .expect("append db1");
+        }
+
+        let store = SqliteCivicStore::new(db1.clone(), false);
+        let ver1 = store.verify_full_chain().await.expect("verify db1");
+        assert_eq!(ver1.checked_entries, 1);
+        assert!(store.read_pool.idle_len() >= 1);
+
+        let db2 = dir.join("civic_replacement.db");
+        {
+            let conn = open_connection(&db2).expect("open db2");
+            init_schema(&conn).expect("init db2");
+            append_event(&conn, "db2_marker_a", "br-pe-recife", &json!({ "db": 2 }), None)
+                .expect("append db2 a");
+            append_event(&conn, "db2_marker_b", "br-pe-recife", &json!({ "db": 2 }), None)
+                .expect("append db2 b");
+        }
+        std::fs::rename(&db2, &db1).expect("atomic replace db1");
+
+        let ver2 = store.verify_full_chain().await.expect("verify replaced db");
+        assert_eq!(ver2.checked_entries, 2);
+
+        store
+            .append_event("db2_marker_c", "br-pe-recife", &json!({ "db": 2 }), None)
+            .await
+            .expect("write on replaced db");
+        let ver3 = store.verify_full_chain().await.expect("verify after write");
+        assert_eq!(ver3.checked_entries, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sqlite_civic_store_recovers_from_uncommitted_transaction_error() {
+        let dir = unique_tmp_dir("rollback");
+        let db_path = dir.join("civic.db");
+        {
+            let conn = open_connection(&db_path).expect("open");
+            init_schema(&conn).expect("init_schema");
+        }
+
+        let store = SqliteCivicStore::new(db_path, false);
+
+        let err = store
+            .run_write(|conn| {
+                conn.execute_batch("BEGIN IMMEDIATE;")?;
+                conn.execute(
+                    "INSERT INTO territories (id, parent_id, level, name, created_at)
+                     VALUES ('ghost-tx-test', NULL, 'municipality', 'Ghost', '2026-01-01T00:00:00Z')",
+                    params![],
+                )?;
+                Err::<(), _>(StoreError::BadRequest(String::from("simulated failure mid-tx")))
+            })
+            .await
+            .expect_err("expected simulated error");
+        assert!(matches!(err, StoreError::BadRequest(_)));
+
+        let autocommit = store
+            .run_write(|conn| Ok(conn.is_autocommit()))
+            .await
+            .expect("follow-up write");
+        assert!(autocommit);
+
+        let ghost_exists = store
+            .run_read(|conn| {
+                let exists: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM territories WHERE id = 'ghost-tx-test'",
+                    params![],
+                    |row| row.get(0),
+                )?;
+                Ok(exists)
+            })
+            .await
+            .expect("read ghost check");
+        assert_eq!(ghost_exists, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

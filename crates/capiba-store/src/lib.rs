@@ -36,6 +36,12 @@ pub mod sqlite_adapter;
 pub mod territory_repo;
 pub mod vault_repo;
 
+#[cfg(all(test, feature = "postgres"))]
+pub(crate) fn pg_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 #[cfg(all(test, feature = "sqlite"))]
 #[path = "lib_tests.rs"]
 mod tests;

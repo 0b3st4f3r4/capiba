@@ -23,6 +23,8 @@ oltp_backend = "sqlite"
 # db_path = "data/capiba_brasil.db"
 # identity_db_path = "data/capiba_identity.db"
 # custody_path = "data/capiba_custody.redb"
+# sqlite_read_pool_max = 8
+# pg_pool_max_size = 16
 
 [security]
 hsts_enabled = false
@@ -30,6 +32,7 @@ trust_proxy = false
 allow_insecure_dev_secrets = false
 rate_limit_read_per_min = 600
 rate_limit_write_per_min = 60
+# request_timeout_secs = 60
 profile_updates_max = 2
 profile_updates_window_days = 30
 
@@ -51,3 +54,7 @@ wiki_remote_fetch = true
 [lakehouse]
 # dir = "data/lakehouse"
 # sync_snapshot_limit = 120
+# bronze_s3_bucket = ""
+# bronze_s3_region = "us-east-1"
+# bronze_s3_endpoint = ""
+# bronze_s3_prefix = "capiba"

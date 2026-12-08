@@ -793,9 +793,13 @@ impl AppState {
         let mtls = MtlsConfig::from_env_source(env);
         let federation_client = FederationClientConfig::from_env_source(env)?;
 
+        #[cfg(feature = "sqlite")]
+        let default_oltp_backend = "sqlite";
+        #[cfg(all(feature = "postgres", not(feature = "sqlite")))]
+        let default_oltp_backend = "postgres";
         let oltp_backend = env
             .get("CAPIBA_OLTP_BACKEND")
-            .unwrap_or_else(|| String::from("sqlite"))
+            .unwrap_or_else(|| String::from(default_oltp_backend))
             .trim()
             .to_ascii_lowercase();
         let use_postgres = match oltp_backend.as_str() {
@@ -918,12 +922,14 @@ impl AppState {
             state.pg_identity = pg_identity_pre;
             state.pg_civic = pg_civic_pre;
         }
-        if let Some(lk_dir) = env
+        let lk_dir = env
             .get("CAPIBA_LAKEHOUSE_DIR")
             .map(PathBuf::from)
-        {
-            state.lakehouse = Arc::new(CapibaLakehouse::open_local(lk_dir));
-        }
+            .unwrap_or_else(|| state.lakehouse.root_dir.clone());
+        state.lakehouse = Arc::new(
+            CapibaLakehouse::open_from_env_source(lk_dir, env)
+                .map_err(|e| StoreError::BadRequest(e.to_string()))?,
+        );
         if let Some(emb_url) = env
             .get("CAPIBA_EMBEDDING_URL")
             .map(|s| s.trim().to_owned())

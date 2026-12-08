@@ -676,6 +676,7 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_civic_store_and_identity_store_pass_oltp_conformance_suite() {
+        let _pg_guard = crate::pg_test_lock().lock().await;
         let require_pg = std::env::var("CAPIBA_REQUIRE_PG_TESTS").as_deref() == Ok("1");
         let pg_url = match std::env::var("CAPIBA_TEST_POSTGRES_URL") {
             Ok(v) if !v.trim().is_empty() => v,

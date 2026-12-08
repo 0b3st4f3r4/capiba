@@ -35,6 +35,7 @@ pub use iceberg::historical_ibge::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use capiba_store::env_file::{EnvSource, get_env_var};
 use capiba_store::ledger_repo::utc_now_iso;
 
 use crate::bronze::{BronzeCasPort, LocalFsBronzeCas};
@@ -72,6 +73,75 @@ impl CapibaLakehouse {
             graph: CsrCivicGraph::new(),
             vector: LocalHybridVectorStore::new(root_dir.clone()),
             root_dir,
+        }
+    }
+
+    pub fn open_from_env_source(root_dir: PathBuf, env: &EnvSource) -> LakehouseResult<Self> {
+        let Some(bucket) = env.get("CAPIBA_BRONZE_S3_BUCKET") else {
+            return Ok(Self::open_local(root_dir));
+        };
+        Self::open_s3_from_options(
+            root_dir,
+            &bucket,
+            env.get("CAPIBA_BRONZE_S3_REGION").as_deref(),
+            env.get("CAPIBA_BRONZE_S3_ENDPOINT").as_deref(),
+            env.get("CAPIBA_BRONZE_S3_ACCESS_KEY_ID").as_deref(),
+            env.get("CAPIBA_BRONZE_S3_SECRET_ACCESS_KEY").as_deref(),
+            env.get("CAPIBA_BRONZE_S3_PREFIX").as_deref(),
+        )
+    }
+
+    pub fn open_from_env(root_dir: PathBuf) -> LakehouseResult<Self> {
+        let Some(bucket) = get_env_var("CAPIBA_BRONZE_S3_BUCKET") else {
+            return Ok(Self::open_local(root_dir));
+        };
+        Self::open_s3_from_options(
+            root_dir,
+            &bucket,
+            get_env_var("CAPIBA_BRONZE_S3_REGION").as_deref(),
+            get_env_var("CAPIBA_BRONZE_S3_ENDPOINT").as_deref(),
+            get_env_var("CAPIBA_BRONZE_S3_ACCESS_KEY_ID").as_deref(),
+            get_env_var("CAPIBA_BRONZE_S3_SECRET_ACCESS_KEY").as_deref(),
+            get_env_var("CAPIBA_BRONZE_S3_PREFIX").as_deref(),
+        )
+    }
+
+    fn open_s3_from_options(
+        root_dir: PathBuf,
+        bucket: &str,
+        region: Option<&str>,
+        endpoint: Option<&str>,
+        access_key_id: Option<&str>,
+        secret_access_key: Option<&str>,
+        prefix: Option<&str>,
+    ) -> LakehouseResult<Self> {
+        #[cfg(feature = "s3-object-store")]
+        {
+            let region = region
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("us-east-1");
+            let prefix = prefix
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("capiba");
+            let bronze = crate::s3_bronze::ObjectStoreBronzeCas::from_s3_config(
+                bucket,
+                region,
+                endpoint,
+                access_key_id,
+                secret_access_key,
+                prefix,
+            )?;
+            Ok(Self::open_with_bronze(root_dir, Arc::new(bronze)))
+        }
+        #[cfg(not(feature = "s3-object-store"))]
+        {
+            let _ = (bucket, region, endpoint, access_key_id, secret_access_key, prefix);
+            let _ = root_dir;
+            Err(crate::error::LakehouseError::BadRequest(String::from(
+                "CAPIBA_BRONZE_S3_BUCKET requer compilação com --features s3-object-store.",
+            )))
         }
     }
 
@@ -130,5 +200,34 @@ mod tests {
         let manifest = lk.build_full_fork_manifest().await.expect("manifest");
         assert_eq!(manifest.bronze_objects_count, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_from_env_source_defaults_to_local_when_bucket_unset() {
+        let dir = std::env::temp_dir().join(format!("capiba_lk_env_local_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let env = EnvSource::parse("CAPIBA_BRONZE_S3_REGION=us-east-1\n");
+        let lk = CapibaLakehouse::open_from_env_source(dir.clone(), &env)
+            .expect("open_from_env_source local");
+        assert_eq!(lk.root_dir(), dir.as_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_from_env_source_handles_s3_bucket_according_to_feature() {
+        let dir = std::env::temp_dir().join(format!("capiba_lk_env_s3_{}", std::process::id()));
+        let env = EnvSource::parse(
+            "CAPIBA_BRONZE_S3_BUCKET=capiba-bronze-test\n\
+             CAPIBA_BRONZE_S3_REGION=us-east-1\n\
+             CAPIBA_BRONZE_S3_ENDPOINT=http://127.0.0.1:9000\n\
+             CAPIBA_BRONZE_S3_ACCESS_KEY_ID=minioadmin\n\
+             CAPIBA_BRONZE_S3_SECRET_ACCESS_KEY=minioadmin\n\
+             CAPIBA_BRONZE_S3_PREFIX=capiba-e2e\n",
+        );
+        let res = CapibaLakehouse::open_from_env_source(dir, &env);
+        #[cfg(feature = "s3-object-store")]
+        assert!(res.is_ok(), "s3 feature should build ObjectStoreBronzeCas: {res:?}");
+        #[cfg(not(feature = "s3-object-store"))]
+        assert!(matches!(res, Err(crate::error::LakehouseError::BadRequest(_))));
     }
 }

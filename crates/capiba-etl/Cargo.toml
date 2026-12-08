@@ -12,6 +12,7 @@ workspace = true
 default = ["sqlite"]
 sqlite = ["dep:rusqlite", "capiba-store/sqlite", "capiba-lakehouse/sqlite"]
 postgres = ["capiba-store/postgres", "capiba-lakehouse/postgres"]
+s3-object-store = ["capiba-lakehouse/s3-object-store"]
 
 [dependencies]
 capiba-core = { path = "../capiba-core" }
