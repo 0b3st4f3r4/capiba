@@ -2276,4 +2276,97 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn parquet_vector_store_supports_multi_region_and_qd_prefix_filter() {
+        use crate::vector::{DeterministicHashEmbedder, EmbeddingPort};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "capiba_pq_multiregion_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ParquetVectorStore::new(dir.clone());
+        let emb = DeterministicHashEmbedder::new(64);
+
+        let chunks = vec![
+            SanitizedVectorChunk::from_official_public_text(
+                String::from("pq-qd-1"),
+                String::from("qd:2611606:2025-07-01"),
+                capiba_core::sha256::sha256_hex(b"pq-qd-1"),
+                Some(String::from("br-pe-recife")),
+                Some(String::from("PE")),
+                Some(String::from("saude")),
+                Some(2025),
+                "Diário Oficial Recife compra de ambulâncias e desfibriladores.",
+                EvidenceProvenanceClass::OfficialPrimary,
+            )
+            .unwrap(),
+            SanitizedVectorChunk::from_official_public_text(
+                String::from("pq-qd-2"),
+                String::from("qd:2609600:2025-07-02"),
+                capiba_core::sha256::sha256_hex(b"pq-qd-2"),
+                Some(String::from("br-pe-olinda")),
+                Some(String::from("PE")),
+                Some(String::from("saude")),
+                Some(2025),
+                "Diário Oficial Olinda manutenção de ambulâncias e desfibriladores.",
+                EvidenceProvenanceClass::OfficialPrimary,
+            )
+            .unwrap(),
+            SanitizedVectorChunk::from_official_public_text(
+                String::from("pq-other-1"),
+                String::from("pncp:2611606:2025-07-03"),
+                capiba_core::sha256::sha256_hex(b"pq-other-1"),
+                Some(String::from("br-pe-recife")),
+                Some(String::from("PE")),
+                Some(String::from("saude")),
+                Some(2025),
+                "Contrato PNCP ambulâncias e desfibriladores municipais.",
+                EvidenceProvenanceClass::OfficialPrimary,
+            )
+            .unwrap(),
+        ];
+        let texts: Vec<&str> = chunks.iter().map(SanitizedVectorChunk::text).collect();
+        let vecs = emb.embed_batch(&texts).await.unwrap();
+        store
+            .upsert_chunks(VectorCollection::PublicDocuments, emb.spec(), &chunks, &vecs)
+            .await
+            .unwrap();
+
+        let query = "ambulancias desfibriladores";
+        let qv = emb.embed_sync(query);
+        let filter = VectorScopeFilter {
+            territory_ids: vec![
+                String::from("br-pe-recife"),
+                String::from("br-pe-olinda"),
+            ],
+            source_ref_prefix: Some(String::from("qd:")),
+            ..VectorScopeFilter::default()
+        };
+        let out = store
+            .hybrid_search(
+                VectorCollection::PublicDocuments,
+                emb.spec(),
+                query,
+                &qv,
+                &filter,
+                5,
+            )
+            .await
+            .unwrap();
+        match out {
+            HybridRetrievalOutcome::Hits { hits, .. } => {
+                assert_eq!(hits.len(), 2);
+                assert!(hits.iter().all(|h| h.ref_id.starts_with("qd:")));
+            }
+            other => panic!("esperava 2 Hits Parquet multi-região qd:, obteve {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

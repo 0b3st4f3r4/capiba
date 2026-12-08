@@ -9,7 +9,14 @@
 //! - Time travel by `snapshot_id` preserving retroactive corrections.
 
 mod gold;
+pub mod historical_ibge;
 mod trajectory;
+
+pub use historical_ibge::{
+    HISTORICAL_IBGE_TABLE, HistoricalBridgeManifest, HistoricalSeriesPoint,
+    HistoricalSeriesReport, IBGE_CONTINUITY_BREAK_YEAR, Ibge1989To2017BridgeEntry,
+    IbgeHistoricalBridgeTable,
+};
 
 #[cfg(test)]
 mod tests;
@@ -1066,6 +1073,18 @@ impl FileIcebergCatalog {
             .join("metadata");
         if gold_rollups_meta_dir.exists() {
             let meta = self.load_table_metadata_by_name(GOLD_REGIONAL_ROLLUPS_TABLE)?;
+            refs.push(IcebergTableManifestRef {
+                table_name: meta.table_name,
+                current_snapshot_id: meta.current_snapshot_id,
+                metadata_version: meta.metadata_version,
+                snapshot_count: meta.snapshots.len(),
+            });
+        }
+        let hist_ibge_meta_dir = self
+            .table_dir_by_name(HISTORICAL_IBGE_TABLE)
+            .join("metadata");
+        if hist_ibge_meta_dir.exists() {
+            let meta = self.load_table_metadata_by_name(HISTORICAL_IBGE_TABLE)?;
             refs.push(IcebergTableManifestRef {
                 table_name: meta.table_name,
                 current_snapshot_id: meta.current_snapshot_id,

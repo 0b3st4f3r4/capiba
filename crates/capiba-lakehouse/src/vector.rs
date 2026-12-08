@@ -174,6 +174,10 @@ impl SanitizedVectorChunk {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VectorScopeFilter {
     pub territory_id: Option<String>,
+    #[serde(default)]
+    pub territory_ids: Vec<String>,
+    #[serde(default)]
+    pub source_ref_prefix: Option<String>,
     pub uf: Option<String>,
     pub policy_domain_code: Option<String>,
     pub valid_year: Option<i32>,
@@ -184,6 +188,19 @@ impl VectorScopeFilter {
     pub(crate) fn matches(&self, chunk: &SanitizedVectorChunk) -> bool {
         if let Some(ref tid) = self.territory_id
             && chunk.territory_id.as_deref() != Some(tid.as_str())
+        {
+            return false;
+        }
+        if !self.territory_ids.is_empty() {
+            let Some(chunk_tid) = chunk.territory_id.as_deref() else {
+                return false;
+            };
+            if !self.territory_ids.iter().any(|t| t == chunk_tid) {
+                return false;
+            }
+        }
+        if let Some(ref prefix) = self.source_ref_prefix
+            && !chunk.source_ref_id.starts_with(prefix.as_str())
         {
             return false;
         }
@@ -2209,6 +2226,169 @@ mod tests {
                 .unwrap(),
             2
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multi_region_and_source_ref_prefix_filter_public_documents_gazettes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "capiba_vec_multiregion_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = LocalHybridVectorStore::new(dir.clone());
+        let emb = DeterministicHashEmbedder::new(64);
+
+        let chunks = vec![
+            SanitizedVectorChunk::from_official_public_text(
+                String::from("qd-recife-1"),
+                String::from("qd:2611606:2025-04-12"),
+                sha256_hex(b"qd-recife-1"),
+                Some(String::from("br-pe-recife")),
+                Some(String::from("PE")),
+                Some(String::from("saude")),
+                Some(2025),
+                "Diário Oficial Recife dispensa emergencial de hemodiálise e medicamentos oncológicos.",
+                EvidenceProvenanceClass::OfficialPrimary,
+            )
+            .unwrap(),
+            SanitizedVectorChunk::from_official_public_text(
+                String::from("qd-olinda-1"),
+                String::from("qd:2609600:2025-05-03"),
+                sha256_hex(b"qd-olinda-1"),
+                Some(String::from("br-pe-olinda")),
+                Some(String::from("PE")),
+                Some(String::from("saude")),
+                Some(2025),
+                "Diário Oficial Olinda pregão de medicamentos oncológicos e insumos de hemodiálise.",
+                EvidenceProvenanceClass::OfficialPrimary,
+            )
+            .unwrap(),
+            SanitizedVectorChunk::from_official_public_text(
+                String::from("tce-recife-1"),
+                String::from("tce:pe:2025-99"),
+                sha256_hex(b"tce-recife-1"),
+                Some(String::from("br-pe-recife")),
+                Some(String::from("PE")),
+                Some(String::from("saude")),
+                Some(2025),
+                "Acórdão TCE sobre medicamentos oncológicos e hemodiálise no município.",
+                EvidenceProvenanceClass::OfficialPrimary,
+            )
+            .unwrap(),
+            SanitizedVectorChunk::from_official_public_text(
+                String::from("qd-jaboatao-1"),
+                String::from("qd:2607901:2025-06-01"),
+                sha256_hex(b"qd-jaboatao-1"),
+                Some(String::from("br-pe-jaboatao")),
+                Some(String::from("PE")),
+                Some(String::from("saude")),
+                Some(2025),
+                "Diário Oficial Jaboatão contratação de hemodiálise e oncológicos.",
+                EvidenceProvenanceClass::OfficialPrimary,
+            )
+            .unwrap(),
+        ];
+
+        let refs: Vec<&str> = chunks.iter().map(SanitizedVectorChunk::text).collect();
+        let vecs = emb.embed_batch(&refs).await.unwrap();
+        store
+            .upsert_chunks(VectorCollection::PublicDocuments, emb.spec(), &chunks, &vecs)
+            .await
+            .unwrap();
+
+        let query = "hemodiálise medicamentos oncológicos";
+        let qv = emb.embed_batch(&[query]).await.unwrap();
+
+        // Multi-region filter (Recife + Olinda) + Querido Diário prefix "qd:"
+        let multi_qd_filter = VectorScopeFilter {
+            territory_ids: vec![
+                String::from("br-pe-recife"),
+                String::from("br-pe-olinda"),
+            ],
+            source_ref_prefix: Some(String::from("qd:")),
+            ..VectorScopeFilter::default()
+        };
+        let out = store
+            .hybrid_search(
+                VectorCollection::PublicDocuments,
+                emb.spec(),
+                query,
+                &qv[0],
+                &multi_qd_filter,
+                10,
+            )
+            .await
+            .unwrap();
+        match out {
+            HybridRetrievalOutcome::Hits { hits, .. } => {
+                assert_eq!(hits.len(), 2);
+                let ref_ids: Vec<&str> = hits.iter().map(|h| h.ref_id.as_str()).collect();
+                assert!(ref_ids.contains(&"qd:2611606:2025-04-12"));
+                assert!(ref_ids.contains(&"qd:2609600:2025-05-03"));
+                assert!(!ref_ids.contains(&"tce:pe:2025-99"));
+                assert!(!ref_ids.contains(&"qd:2607901:2025-06-01"));
+            }
+            other => panic!("expected Hits, got {other:?}"),
+        }
+
+        // Combined territory_id + territory_ids preserves territory_id restriction
+        let intersected_filter = VectorScopeFilter {
+            territory_id: Some(String::from("br-pe-recife")),
+            territory_ids: vec![
+                String::from("br-pe-recife"),
+                String::from("br-pe-olinda"),
+            ],
+            source_ref_prefix: Some(String::from("qd:")),
+            ..VectorScopeFilter::default()
+        };
+        let single_out = store
+            .hybrid_search(
+                VectorCollection::PublicDocuments,
+                emb.spec(),
+                query,
+                &qv[0],
+                &intersected_filter,
+                10,
+            )
+            .await
+            .unwrap();
+        match single_out {
+            HybridRetrievalOutcome::Hits { hits, .. } => {
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].ref_id, "qd:2611606:2025-04-12");
+            }
+            other => panic!("expected single Hit, got {other:?}"),
+        }
+
+        // Backwards-compatible default filter without territory_ids or source_ref_prefix
+        let legacy_filter = VectorScopeFilter {
+            territory_id: Some(String::from("br-pe-recife")),
+            ..VectorScopeFilter::default()
+        };
+        let legacy_out = store
+            .hybrid_search(
+                VectorCollection::PublicDocuments,
+                emb.spec(),
+                query,
+                &qv[0],
+                &legacy_filter,
+                10,
+            )
+            .await
+            .unwrap();
+        match legacy_out {
+            HybridRetrievalOutcome::Hits { hits, .. } => {
+                assert_eq!(hits.len(), 2);
+            }
+            other => panic!("expected 2 Hits for br-pe-recife, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

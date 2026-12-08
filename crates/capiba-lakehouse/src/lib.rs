@@ -11,6 +11,7 @@
 //! - [`vector`]: Hybrid BM25 + vector search under the 4 stochological locks for connected LLM usage.
 
 pub mod bronze;
+pub mod contextual_layers;
 pub mod diagnostics;
 pub mod error;
 pub mod geo;
@@ -21,6 +22,15 @@ pub mod iceberg_parquet;
 #[cfg(feature = "s3-object-store")]
 pub mod s3_bronze;
 pub mod vector;
+
+pub use contextual_layers::{
+    CivicPointKind, ContextualLayerKind, ContextualPolygonFeature, GeoreferencedCivicPoint,
+    LocalContextualLayersStore, PointInPolygonLayerReport,
+};
+pub use iceberg::historical_ibge::{
+    self, HistoricalSeriesPoint, HistoricalSeriesReport, Ibge1989To2017BridgeEntry,
+    IbgeHistoricalBridgeTable,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -40,6 +50,7 @@ pub struct CapibaLakehouse {
     pub bronze: Arc<dyn BronzeCasPort>,
     pub iceberg: FileIcebergCatalog,
     pub geo: LocalGeoLakehouse,
+    pub contextual_layers: LocalContextualLayersStore,
     pub graph: CsrCivicGraph,
     pub vector: LocalHybridVectorStore,
 }
@@ -57,6 +68,7 @@ impl CapibaLakehouse {
             bronze,
             iceberg: FileIcebergCatalog::new(root_dir.clone()),
             geo: LocalGeoLakehouse::new(root_dir.clone()),
+            contextual_layers: LocalContextualLayersStore::new(root_dir.clone()),
             graph: CsrCivicGraph::new(),
             vector: LocalHybridVectorStore::new(root_dir.clone()),
             root_dir,
