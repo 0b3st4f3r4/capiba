@@ -59,44 +59,139 @@ pub struct MteListaSujaSyncReport {
     pub detail: String,
 }
 
+fn strip_mte_uf_suffix<'a>(raw: &'a str, uf_up: &str) -> &'a str {
+    let t = raw.trim_end_matches(['.', ',', '-', ' ']).trim();
+    if let Some(slash) = t.rfind('/') {
+        let after = t[slash + 1..].trim().to_ascii_uppercase();
+        if after.is_empty()
+            || after == uf_up
+            || after.starts_with(&format!("{uf_up} "))
+            || after.starts_with(&format!("{uf_up}."))
+            || after.starts_with(&format!("{uf_up},"))
+        {
+            return t[..slash].trim();
+        }
+    }
+    let up = t.to_ascii_uppercase();
+    for sep in [
+        format!(" - {uf_up}"),
+        format!("-{uf_up}"),
+        format!(", {uf_up}"),
+        format!(",{uf_up}"),
+        format!(" ({uf_up})"),
+        format!("({uf_up})"),
+        format!(" {uf_up}"),
+    ] {
+        if up.ends_with(&sep) && t.len() > sep.len() {
+            return t[..t.len() - sep.len()].trim();
+        }
+    }
+    t
+}
+
+fn has_explicit_other_uf_suffix(raw: &str, expected_uf_up: &str) -> bool {
+    let t = raw.trim_end_matches(['.', ',', '-', ' ']).trim();
+    if let Some(slash) = t.rfind('/') {
+        let after = t[slash + 1..].trim().to_ascii_uppercase();
+        if after.len() == 2 && after.chars().all(|c| c.is_ascii_alphabetic()) && after != expected_uf_up {
+            return true;
+        }
+    }
+    false
+}
+
 /// Extrai candidatos ordenados de nome de município a partir do endereço `Estabelecimento`
 /// (ex.: `"AV. X, APTO 14, NOSSA SENHORA DO Ó, IPOJUCA/ PE"` -> `["ipojuca"]`).
 pub(crate) fn extract_mun_candidates(estabelecimento: &str, uf: &str) -> Vec<String> {
-    let trimmed = estabelecimento.trim();
-    if trimmed.is_empty() {
+    let normalized_text = estabelecimento
+        .trim()
+        .replace(['\u{2013}', '\u{2014}'], "-")
+        .replace(['\u{2018}', '\u{2019}'], "'");
+    if normalized_text.is_empty() {
         return Vec::new();
     }
     let uf_up = uf.trim().to_ascii_uppercase();
-    // Localiza a última barra `/` seguida pela sigla da UF (tolerando espaços como `"IPOJUCA/ PE"`).
-    let before_uf = if let Some(slash) = trimmed.rfind('/') {
-        let after = trimmed[slash + 1..].trim().to_ascii_uppercase();
-        if after.starts_with(&uf_up) || after.is_empty() {
-            trimmed[..slash].trim()
-        } else {
-            trimmed
-        }
-    } else {
-        trimmed
-    };
-    let clean = before_uf.trim_end_matches(['.', ',', '-', ' ']);
+    if uf_up == "DF" && !has_explicit_other_uf_suffix(&normalized_text, "DF") {
+        return vec![String::from("brasilia")];
+    }
+
+    let before_uf = strip_mte_uf_suffix(&normalized_text, &uf_up);
+    let clean = before_uf.trim_end_matches(['.', ',', '-', ' ']).trim();
     let mut cands = Vec::new();
-    if let Some(comma_tail) = clean.rsplit(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-        cands.push(normalize_pt_ascii(comma_tail));
-        if let Some(dash_tail) = comma_tail.rsplit(" - ").next().map(str::trim).filter(|s| !s.is_empty()) {
-            let n = normalize_pt_ascii(dash_tail);
-            if !cands.contains(&n) {
-                cands.push(n);
+    let mut push_cand = |raw: &str| {
+        let n = normalize_pt_ascii(raw);
+        if n.is_empty() {
+            return;
+        }
+        if !cands.contains(&n) {
+            cands.push(n.clone());
+        }
+        for prefix in [
+            "municipio de ",
+            "municipio do ",
+            "municipio da ",
+            "cidade de ",
+            "zona rural de ",
+            "zona rural do ",
+            "zona rural da ",
+            "zona rual de ",
+            "distrito de ",
+        ] {
+            if let Some(rest) = n.strip_prefix(prefix) {
+                let r = rest.trim();
+                if !r.is_empty() && !cands.contains(&r.to_owned()) {
+                    cands.push(r.to_owned());
+                }
+            }
+        }
+        for marker in [
+            " municipio de ",
+            " municipio do ",
+            " municipio da ",
+            " cidade de ",
+            " em ",
+            " de ",
+        ] {
+            if let Some(idx) = n.rfind(marker) {
+                let tail = n[idx + marker.len()..].trim();
+                if !tail.is_empty() && !cands.contains(&tail.to_owned()) {
+                    cands.push(tail.to_owned());
+                }
+            }
+        }
+    };
+
+    let parts: Vec<&str> = clean
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    for seg in parts.iter().rev().take(3) {
+        push_cand(seg);
+        if seg.contains(" - ") {
+            for sub in seg.rsplit(" - ") {
+                push_cand(sub);
+            }
+        } else if seg.contains('-') {
+            for sub in seg.rsplit('-') {
+                push_cand(sub);
             }
         }
     }
-    let full_norm = normalize_pt_ascii(clean);
-    if !full_norm.is_empty() && !cands.contains(&full_norm) {
-        cands.push(full_norm);
-    }
+    push_cand(clean);
     cands
 }
 
 pub(crate) fn parse_mte_lista_suja_csv(bytes: &[u8]) -> StoreResult<Vec<MteCleanRow>> {
+    let prefix = std::str::from_utf8(&bytes[..bytes.len().min(256)])
+        .unwrap_or("")
+        .trim_start()
+        .to_ascii_lowercase();
+    if prefix.starts_with("<!doctype") || prefix.starts_with("<html") {
+        return Err(StoreError::BadRequest(String::from(
+            "Resposta HTML/restrita recebida do portal MTE em vez de CSV oficial.",
+        )));
+    }
     let mut lines = bytes.split(|&b| b == b'\n');
     let Some(hdr_raw) = lines.next() else {
         return Ok(Vec::new());
@@ -501,6 +596,57 @@ pub(crate) fn persist_mte_lista_suja_rows_db(
     })
 }
 
+fn mte_unavailable_report(detail: String) -> MteListaSujaSyncReport {
+    MteListaSujaSyncReport {
+        status: String::from("source_unavailable"),
+        source_url: String::from(MTE_LISTA_SUJA_CSV_URL),
+        payload_sha256: String::new(),
+        rows_parsed: 0,
+        pj_rows: 0,
+        pf_redacted_rows: 0,
+        unmatched_municipalities: 0,
+        municipalities_ingested: 0,
+        municipalities_measured_zero: 0,
+        municipalities_unavailable: 0,
+        contractors_crossed: 0,
+        indicators_upserted: 0,
+        detail,
+    }
+}
+
+pub(crate) fn validate_and_promote_mte_csv(
+    staging_path: &Path,
+    dest_path: &Path,
+) -> StoreResult<Vec<MteCleanRow>> {
+    let read_and_parse = || -> StoreResult<Vec<MteCleanRow>> {
+        let bytes = std::fs::read(staging_path).map_err(|e| {
+            StoreError::BadRequest(format!("Falha ao ler staging {}: {e}", staging_path.display()))
+        })?;
+        let rows = parse_mte_lista_suja_csv(&bytes)?;
+        if rows.is_empty() {
+            return Err(StoreError::BadRequest(String::from(
+                "CSV da Lista Suja MTE vazio após parse; cache existente preservado.",
+            )));
+        }
+        if let Some(parent) = dest_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                StoreError::BadRequest(format!("Falha ao criar diretório {}: {e}", parent.display()))
+            })?;
+        }
+        std::fs::rename(staging_path, dest_path).map_err(|e| {
+            StoreError::BadRequest(format!("Falha ao promover CSV {}: {e}", dest_path.display()))
+        })?;
+        Ok(rows)
+    };
+    let res = read_and_parse();
+    if res.is_err() {
+        let _ = std::fs::remove_file(staging_path);
+    }
+    res
+}
+
 pub async fn sync_mte_lista_suja_db(
     db: &CivicSqlDb,
     uf_filter: Option<&str>,
@@ -510,33 +656,61 @@ pub async fn sync_mte_lista_suja_db(
     let csv_path = cache_dir.join("cadastro_de_empregadores.csv");
 
     if online {
+        let staging_path = cache_dir.join("cadastro_de_empregadores.csv.staging");
         let client = build_http_client(60)
             .map_err(|e| StoreError::BadRequest(format!("Erro cliente HTTP MTE: {e}")))?;
-        stream_download_to_cache(&client, &[MTE_LISTA_SUJA_CSV_URL], &csv_path)
+        let download_res = stream_download_to_cache(&client, &[MTE_LISTA_SUJA_CSV_URL], &staging_path)
             .await
-            .map_err(StoreError::BadRequest)?;
-    } else if !csv_path.exists() {
-        return Ok(MteListaSujaSyncReport {
-            status: String::from("source_unavailable"),
-            source_url: String::from(MTE_LISTA_SUJA_CSV_URL),
-            payload_sha256: String::new(),
-            rows_parsed: 0,
-            pj_rows: 0,
-            pf_redacted_rows: 0,
-            unmatched_municipalities: 0,
-            municipalities_ingested: 0,
-            municipalities_measured_zero: 0,
-            municipalities_unavailable: 0,
-            contractors_crossed: 0,
-            indicators_upserted: 0,
-            detail: String::from("Cache local da Lista Suja MTE ausente no modo offline."),
-        });
+            .map_err(StoreError::BadRequest)
+            .and_then(|_| validate_and_promote_mte_csv(&staging_path, &csv_path));
+        match download_res {
+            Ok(rows) => {
+                let bytes = std::fs::read(&csv_path).map_err(|e| {
+                    StoreError::BadRequest(format!("Falha ao ler {}: {e}", csv_path.display()))
+                })?;
+                let sha = sha256_file(&csv_path).unwrap_or_else(|_| sha256_hex(&bytes));
+                return persist_mte_lista_suja_rows_db(db, &rows, uf_filter, &sha);
+            }
+            Err(upstream_err) => {
+                let _ = std::fs::remove_file(&staging_path);
+                if let Ok(bytes) = std::fs::read(&csv_path)
+                    && let Ok(rows) = parse_mte_lista_suja_csv(&bytes)
+                    && !rows.is_empty()
+                {
+                    let sha = sha256_file(&csv_path).unwrap_or_else(|_| sha256_hex(&bytes));
+                    return persist_mte_lista_suja_rows_db(db, &rows, uf_filter, &sha);
+                }
+                return Ok(mte_unavailable_report(format!(
+                    "Portal MTE indisponível/restrito e sem cache CSV válido em {}: {upstream_err}",
+                    csv_path.display()
+                )));
+            }
+        }
     }
 
-    let bytes = std::fs::read(&csv_path)
-        .map_err(|e| StoreError::BadRequest(format!("Falha ao ler {}: {e}", csv_path.display())))?;
+    if !csv_path.exists() {
+        return Ok(mte_unavailable_report(String::from(
+            "Cache local da Lista Suja MTE ausente no modo offline.",
+        )));
+    }
+    let Ok(bytes) = std::fs::read(&csv_path) else {
+        return Ok(mte_unavailable_report(format!(
+            "Falha ao ler cache local {} no modo offline.",
+            csv_path.display()
+        )));
+    };
+    let Ok(rows) = parse_mte_lista_suja_csv(&bytes) else {
+        return Ok(mte_unavailable_report(format!(
+            "Cache local {} inválido ou HTML em vez de CSV oficial.",
+            csv_path.display()
+        )));
+    };
+    if rows.is_empty() {
+        return Ok(mte_unavailable_report(String::from(
+            "Cache local da Lista Suja MTE vazio.",
+        )));
+    }
     let sha = sha256_file(&csv_path).unwrap_or_else(|_| sha256_hex(&bytes));
-    let rows = parse_mte_lista_suja_csv(&bytes)?;
     persist_mte_lista_suja_rows_db(db, &rows, uf_filter, &sha)
 }
 
@@ -661,5 +835,58 @@ mod tests {
         let rep = persist_mte_lista_suja_rows_db(&db, &rows, Some("PE"), "hash").expect("persist");
         assert_eq!(rep.municipalities_measured_zero, 0);
         assert_eq!(rep.municipalities_unavailable, 1);
+    }
+
+    #[test]
+    fn extracts_diverse_mte_address_formats_and_df_ras_safely() {
+        assert!(extract_mun_candidates("SÍTIO SERRA, ZONA RURAL, EXU-PE", "PE").contains(&String::from("exu")));
+        assert!(extract_mun_candidates("FAZENDA BARBOSA, ZONA RURAL, INGAÍ, MG", "MG").contains(&String::from("ingai")));
+        assert!(extract_mun_candidates("FAZENDA CONCEIÇÃO, SANTA INÊS – BA,", "BA").contains(&String::from("santa ines")));
+        assert!(extract_mun_candidates("BAIRRO RIOZINHO, IRATI PR.", "PR").contains(&String::from("irati")));
+        assert!(
+            extract_mun_candidates("SÍTIO APARECIDA, ZONA RURAL, SANTA RITA D’OESTE/SP", "SP")
+                .contains(&String::from("santa rita doeste"))
+        );
+        assert!(
+            extract_mun_candidates("FAZENDA SÃO JOSÉ, MUNICÍPIO DE CORUMBÁ/MS", "MS")
+                .contains(&String::from("corumba"))
+        );
+        assert!(
+            extract_mun_candidates("ALOJAMENTOS LOCALIZADOS NA CIDADE DE GASTÃO VIDIGAL/SP", "SP")
+                .contains(&String::from("gastao vidigal"))
+        );
+        assert_eq!(
+            extract_mun_candidates("QUADRA QNA 11, TAGUATINGA/DF", "DF"),
+            vec![String::from("brasilia")]
+        );
+        assert!(!extract_mun_candidates("TRAVESSA X, JARDIM NOVO, OSASCO/SP", "DF").contains(&String::from("brasilia")));
+    }
+
+    #[test]
+    fn staging_validation_preserves_existing_valid_csv_when_upstream_returns_html() {
+        let dir = std::env::temp_dir().join(format!("capiba_mte_staging_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let dest = dir.join("cadastro_de_empregadores.csv");
+        let valid_csv = "ID;UF;Estabelecimento;CNPJ/CPF;Trabalhadores envolvidos\n1;PE;RUA X, RECIFE/PE;;5\n";
+        std::fs::write(&dest, valid_csv).expect("write valid cache");
+
+        let staging = dir.join("cadastro_de_empregadores.csv.staging");
+        std::fs::write(
+            &staging,
+            "<!DOCTYPE html><html><title>Info Conteúdo Restrito</title></html>",
+        )
+        .expect("write html staging");
+
+        let err = validate_and_promote_mte_csv(&staging, &dest).expect_err("html must be rejected");
+        assert!(err.to_string().contains("HTML"));
+        assert!(!staging.exists(), "rejected staging file must be cleaned up");
+        assert_eq!(
+            std::fs::read_to_string(&dest).expect("read preserved cache"),
+            valid_csv
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
