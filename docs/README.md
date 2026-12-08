@@ -11,6 +11,7 @@ Use o roteiro abaixo de acordo com o que você busca entender ou operar:
 ### 1. Para entender o projeto do zero (Visão Humana Ponta-a-Ponta)
 - **[Guia Ponta-a-Ponta para Humanos](guia-ponta-a-ponta.md)** — Explica, com capturas reais de tela, animações e exemplos práticos, por que o Capiba existe e como funcionam suas 5 jornadas: Território, Diagnóstico Anti-Goodhart, Sinais & Matriz 3D, Dinheiro Público (`Sistema 3*`) e Proteção Anti-Retaliação (`Cofre Temporal`, `WASM`, `Federação`).
 - **[Constituição e Modelo de Negócio](constituicao-e-modelo-de-negocio.md)** — As 4 Cláusulas Pétreas que impedem captura comercial ou estatal, o modelo **B2Counterpower**, a separação de poderes (Mantenedor ≠ Custódia FROST ≠ Núcleo Matemático) e a licença híbrida (`AGPL-3.0-only` + `MIT OR Apache-2.0`).
+- **[Validação Participativa Onda 2](validacao-participativa-onda2.md)** — Protocolo contínuo por bioma e UF (Lei nº 15.263/2025): amostragem estratificada, gates *Stop-the-Line*, fallback localizado automático em `regional-voice.js` e auditoria ética de campo (`FieldProtocolSafetyAudit`).
 
 ### 2. Para entender a engenharia, matemática e arquitetura de dados
 - **[Arquitetura do Sistema](arquitetura.md)** — Visão técnica dos **8 crates Rust**, invariantes `#![no_std]`/zero-float, **Matriz 3D/RACI**, **Algedonia**, **2 Índices Transparentes + Codd (Decisão 2-A)**, **Enciclopédia Viva das 3 Superfícies**, **Harness Estocológico de IA** e **PWA Zero-Build + WASM**.

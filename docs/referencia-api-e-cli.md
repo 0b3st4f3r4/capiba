@@ -113,6 +113,9 @@ Todos os endpoints são servidos por padrão em `http://127.0.0.1:8000` (configu
 | `GET /api/lakehouse/diagnostics` | Relatório `GoldDiagnosticsReport`: spot-checks `S3*`, clusters de fracionamento, *threshold bunching* e Brier/Murphy. |
 | `GET /api/lakehouse/graph/{entity_kind}/{entity_id}` | Travessia determinística no grafo societário `CSR` (`QSA × PNCP × TSE × Emendas × Sanções CGU/TCU/PGFN`) com tipagem epistêmica `FiscalEdgeKind`. |
 | `GET /api/lakehouse/graph/regional-overlap` | **Fase 2**: consulta sobreposição contratual/societária multientidade em uma malha/região (`?mesh_id=...&territory_ids=...`) via `analyze_regional_overlap` no `CsrCivicGraph`. |
+| `GET /api/lakehouse/historical/ibge-1989-2017` | **Fase 3**: consulta a ponte estática `IBGE 1989 -> 2017` no Lakehouse (`?territory_id=...&metric_code=...`) com `NotAskable` pré-emancipação, `continuity_break_year = 2017` e zero `IBGE 1989` no OLTP. |
+| `GET /api/lakehouse/geo/point-layers` | **Fase 3**: retorna contagens pontuais exatas (`COUNT`) de equipamentos reais georreferenciados (CNES/INEP/SUAS/ANA-SNISB/SENAPPEN) em bacias/biomas/UCs/TIs/concessões (`?layer_kind=...&territory_id=...`, `area_proration_prohibited: true`). |
+| `POST /api/curation/participatory-validation/evaluate` | **Fase 3**: avalia lote da **Validação Participativa Onda 2** via `capiba_core::participatory`, retornando bloqueio *Stop-the-Line*, diretivas `LocalizedVoiceFallbackDirective` e `FieldProtocolSafetyAudit`. |
 | `GET /api/tiles/br.pmtiles` | Arquivo vetorial `PMTiles v3` servido com suporte a `HTTP 206 Range Requests`. |
 | `GET /api/federation/status` · `metrics` · `cue` · `audit-drilldown` | Estado da federação (`HyParView`, `Level1Cue <= 10 bits/s`, métricas lock-free e drill-down Nível 2). |
 | `POST /api/federation/peers/announce` | Anúncio/ingresso de par na topologia `HyParView`. |

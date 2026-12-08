@@ -44,10 +44,11 @@ A interface adapta automaticamente suas cores à **bandeira da Unidade Federativ
 
 ![Adaptação automática às bandeiras estaduais, modo escuro e versão mobile](assets/temas-uf-e-mobile.gif)
 
-Logo abaixo do cabeçalho territorial e da faixa **Resumo em 30 segundos & Meus Lugares** (salvos apenas no navegador), você encontra duas ferramentas centrais:
+Logo abaixo do cabeçalho territorial e da faixa **Resumo em 30 segundos & Meus Lugares** (salvos apenas no navegador), você encontra ferramentas oficiais sem dado sintético:
 
 1. **Mapa Multicamada Oficial (`RPAs / Distritos / Bairros / Zona Rural`)**: construído apenas com malhas oficiais do IBGE Censo 2022 e divisões municipais reais — nunca com grades retangulares inventadas.
-2. **Enciclopédia Viva do Território (3 Superfícies Não-Compensáveis)**: organiza os fatos da cidade em três planos separados para que um não esconda o outro:
+2. **Bacias, Biomas & Série Histórica 1989 → 2017 (Fase 3)**: consulta equipamentos públicos **reais** dentro de bacias e biomas por ponto georreferenciado exato (sem estimar por área) e apresenta séries históricas `1989 -> 2017` identificando municípios emancipados depois (`"Município ainda não existia neste ano"`).
+3. **Enciclopédia Viva do Território (3 Superfícies Não-Compensáveis)**: organiza os fatos da cidade em três planos separados para que um não esconda o outro:
    - **Superfície Vital (`S_vital`)**: fuso horário oficial, ciclo solar e fotoperíodo, clima (Köppen), bioma, espécies locais e saúde básica (CNES, mortalidade infantil).
    - **Superfície Epistêmica (`S_epi`)**: o que **sabemos com certeza** e o que **está em ponto cego**. Mostra os indicadores do IBGE/INEP/SIM e o painel de **Proveniência dos 6 Eixos**, separando explicitamente:
      - `ingested`: fonte oficial baixada e conferida com hash `SHA-256`;

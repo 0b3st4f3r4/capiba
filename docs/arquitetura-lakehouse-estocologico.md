@@ -77,10 +77,12 @@ flowchart TB
   - `silver_territories_geo` *(GeoParquet)*: malhas IBGE (5.571 municípios, 17.576 bairros, ~450k setores) ordenadas por curva de Hilbert com `bbox` em micrograus inteiros.
   - `gold_territory_stoch_snapshots`: saída determinística das UDFs Pure-TCB (`level1_packed_byte`, `s_epi/s_vital/s_gov`, `v_struct/v_op`, `meng_bias`, `deff_total`, `LPA2v`, `theta_basin`, `ruin_step`).
   - `gold_regional_rollups` *(Parquet particionado em `mesh={mesh_id}/valid_year={year}/part.parquet`)*: saída particionada da Fase 2 (`GoldRegionalRollup`, sem depender de `latest.json` monolítico), preservando o `LakehouseForkManifest` e isolando contratos/métricas de consórcios públicos em `territory_scope = 'consortium'` (interestaduais em `uf = 'BR'`).
+  - `historical_ibge_1989_2017` *(equivalência estática `IBGE 1989 -> 2017`, 100% fora do OLTP)*: ponte determinística implementada em [historical_ibge.rs](../crates/capiba-lakehouse/src/iceberg/historical_ibge.rs) (`IbgeHistoricalBridgeTable`, `is_exact_1989_to_2017_partition`, `continuity_break_year = Some(2017)`), mantendo vínculo binário `1` sobre `ibge7` sem rateio fracionário por área e aplicando `CoddStatusTag::NotAskable` para anos pré-emancipação via `is_pre_emancipation_for_ibge`.
 
-### 3.2 Geoespacial (`GeoParquet` + `PMTiles`)
+### 3.2 Geoespacial (`GeoParquet`, `PMTiles` & Camadas Vetoriais Ponto-em-Polígono)
 - Validação de ponto cidadão em memória (`RawDeviceCoords` em micrograus) sem nunca persistir lat/lon.
 - Compilação pela camada Ouro de `capiba_br_territories.pmtiles` servido via `GET /api/tiles/br.pmtiles` (`HTTP 206 Range Requests`), eliminando servidor GIS e reduzindo consumo móvel em 4G.
+- **Camadas Contextuais Classe (ii) ([contextual_layers.rs](../crates/capiba-lakehouse/src/contextual_layers.rs))**: motor `point-in-polygon` puro-Rust (`i64`/`i128` ray-casting + pré-filtro bbox) em `geo/contextual_layers/` para `WatershedBasin`, `Biome`, `ConservationUnit`, `IndigenousLand` e `ConcessionArea` sobre pontos reais de CNES, INEP, SUAS, barragens ANA-SNISB e unidades SENAPPEN, produzindo exclusivamente contagens exatas (`COUNT`) com invariante explícito `area_proration_prohibited = true`.
 
 ### 3.3 Grafo Societário Determinístico (`CSR` em Rust Puro)
 - Construído deterministicamente a partir de `silver_graph_nodes` e `silver_graph_edges` (`offsets: Vec<u32>`, `neighbors: Vec<u32>`, `edge_kind: Vec<u8>`, `edge_weight_cents: Vec<i64>`).
@@ -91,7 +93,7 @@ flowchart TB
 ### 3.4 Vetorial Híbrido + LLM Conectada (`LocalHybridVectorStore` / `ParquetVectorStore` + `EmbeddingPort`)
 Para acoplar LLMs ([llm.rs](../crates/capiba-api/src/llm.rs)) e busca semântica ao harness estocológico ([harness/](../crates/capiba-api/src/harness/mod.rs)) sem comprometer a TCB:
 
-1. **Engine Atual**: `LocalHybridVectorStore` + `ParquetVectorStore` sobre Apache Arrow/Parquet (busca híbrida vetorial + lexical via `spawn_blocking` em `routes/search.rs` e `ParquetVectorStore` com filtro por `territory_id`/`policy_domain_code`/`valid_year`, portátil em *Fork Pacífico*; evolução futura opcional para formato `.lance` nativo).
+1. **Engine Atual**: `LocalHybridVectorStore` + `ParquetVectorStore` sobre Apache Arrow/Parquet (busca híbrida vetorial + lexical via `spawn_blocking` em `routes/search.rs` e `ParquetVectorStore` com filtro multi-região por `territory_id`/`territory_ids`/`policy_domain_code`/`valid_year`/`source_ref_prefix`, resolvido estritamente em modo unimesh via `territory_closure` no Harness de IA e indexando extratos sanitizados de gazetas do `Querido Diário` sob prefixo `qd:` em `PublicDocuments`, portátil em *Fork Pacífico*; evolução futura opcional para formato `.lance` nativo).
 2. **Travas Estocológicas & Anti-Circularidade**:
    - **Zero PII**: ingestão vetorial aceita somente `SanitizedVectorChunk` (derivado de `SanitizedSummary` ou textos públicos oficiais).
    - **Anti-Colapso de Codd (Zero Top-K Forçado)**: abaixo do limiar calibrado de relevância, retorna `HybridRetrievalOutcome::NoGroundedEvidence { codd_status: ApplicableUnknown }`, alimentando `FdeState::Neither` e `archive_gaps`.
