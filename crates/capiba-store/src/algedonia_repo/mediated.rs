@@ -3,7 +3,7 @@
 use capiba_core::algedonia::{
     AlgedoniaConfig, InstitutionalSourceClaim, MEDIATED_RATE_LIMIT_MAX_SIGNALS,
     MEDIATED_RATE_LIMIT_WINDOW_MINUTES, MediatedEntityKind, classify_institutional_kind,
-    compute_algedonic_score_x100,
+    compute_algedonic_score_x100, evaluate_qualified_collective_mediation,
 };
 use capiba_core::privacy::sanitize_signal_text;
 use capiba_core::sha256::sha256_hex;
@@ -87,6 +87,9 @@ pub fn get_mediated_entity_profile(
         let contact_json: Value = serde_json::from_str(&contact_raw).unwrap_or_else(|_| json!({}));
         let pubkeys_hex = extract_entity_pubkeys_hex(pem_opt.as_deref(), &contact_json);
         let kind = classify_institutional_kind(Some(&org_type), &id, &name);
+        if kind == MediatedEntityKind::RegulatoryBody {
+            return Ok(None);
+        }
         let municipality_id = resolve_municipality_id_sqlite(conn, &tid)?;
         return Ok(Some(MediatedEntityProfileOut {
             entity_id: id,
@@ -117,12 +120,18 @@ pub fn get_mediated_entity_profile(
         )
         .optional()?
     {
-        let kind = classify_institutional_kind(Some(&unit_kind), &id, &name);
+        let hint = if unit_kind == "rights_or_policy_council" {
+            "policy_council"
+        } else {
+            unit_kind.as_str()
+        };
+        let kind = classify_institutional_kind(Some(hint), &id, &name);
         if !matches!(
             kind,
             MediatedEntityKind::Suas
                 | MediatedEntityKind::ConselhoTutelar
                 | MediatedEntityKind::ExternalGuarantor
+                | MediatedEntityKind::PolicyCouncil
         ) {
             return Ok(None);
         }
@@ -249,9 +258,14 @@ pub fn submit_mediated_signal(
     }
     let Some(entity_kind) = MediatedEntityKind::parse(&input.mediated_entity_kind) else {
         return Err(StoreError::BadRequest(String::from(
-            "mediated_entity_kind inválido: esperado 'osc', 'suas', 'conselho_tutelar' ou 'external_guarantor'.",
+            "mediated_entity_kind inválido: esperado 'osc', 'suas', 'conselho_tutelar', 'policy_council' ou 'external_guarantor'.",
         )));
     };
+    if entity_kind == MediatedEntityKind::RegulatoryBody {
+        return Err(StoreError::BadRequest(String::from(
+            "Entidade reguladora (regulatory_body) não é elegível para mediação institucional nem como garantidor externo.",
+        )));
+    }
 
     let tx = conn.transaction()?;
     let Some(profile) = get_mediated_entity_profile(&tx, &input.mediated_entity_id)? else {
@@ -332,10 +346,34 @@ pub fn submit_mediated_signal(
     let sla_due = (now + Duration::days(sla_days))
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
-    let trust_tier = "mediated_institutional";
+    let eff_mun = if !input.mediated_municipality_id.trim().is_empty() {
+        input.mediated_municipality_id.clone()
+    } else {
+        profile.municipality_id.clone()
+    };
     let score_x100 =
         compute_algedonic_score_x100(input.submit.severity, 0, 1, 0, cfg.citizen_score_cap);
     let score = (score_x100 as f64) / 100.0;
+    let initial_claims = [InstitutionalSourceClaim {
+        entity_id: profile.entity_id.clone(),
+        kind: entity_kind,
+        municipality_id: eff_mun.clone(),
+    }];
+    let (trust_tier, suppress_vitrine) =
+        evaluate_qualified_collective_mediation(&initial_claims, 0, score_x100, cfg);
+    let (embargo_status, protective_embargo_until): (&str, Option<String>) =
+        if input.submit.protective_mode || (trust_tier != "mediated_institutional" && suppress_vitrine) {
+            (
+                "embargoed_pending_guarantor",
+                Some(
+                    (now + Duration::hours(168))
+                        .format("%Y-%m-%dT%H:%M:%S+00:00")
+                        .to_string(),
+                ),
+            )
+        } else {
+            ("none", None)
+        };
 
     let signal_id = input
         .submit
@@ -380,8 +418,9 @@ pub fn submit_mediated_signal(
             severity, summary, external_protocol_channel, external_protocol_code,
             location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
             author_corroborate_nullifier, author_attest_nullifier, trust_tier,
-            algedonic_score_x100, created_at, updated_at, sla_due_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, 0, NULL, NULL, ?15, ?16, ?17, ?18, ?19)",
+            algedonic_score_x100, embargo_status, protective_embargo_until,
+            created_at, updated_at, sla_due_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, 0, NULL, NULL, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         params![
             signal_id,
             protocol_code,
@@ -399,6 +438,8 @@ pub fn submit_mediated_signal(
             reporter_hash,
             trust_tier,
             score_x100,
+            embargo_status,
+            protective_embargo_until,
             now_str,
             now_str,
             sla_due
@@ -463,11 +504,6 @@ pub fn submit_mediated_signal(
         ],
     )?;
 
-    let eff_mun = if !input.mediated_municipality_id.trim().is_empty() {
-        input.mediated_municipality_id.clone()
-    } else {
-        profile.municipality_id.clone()
-    };
     let entry = append_event(
         &tx,
         "mediated_signal_created",
@@ -482,6 +518,8 @@ pub fn submit_mediated_signal(
             "severity": input.submit.severity,
             "summary_hash": summary_sha,
             "trust_tier": trust_tier,
+            "embargo_status": embargo_status,
+            "protective_embargo_until": protective_embargo_until,
             "mediated_entity_id": profile.entity_id,
             "mediated_entity_kind": entity_kind.as_str(),
             "mediated_municipality_id": eff_mun,

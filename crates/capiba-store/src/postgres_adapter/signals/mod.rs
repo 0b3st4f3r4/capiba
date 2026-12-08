@@ -13,11 +13,10 @@ use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 
 use crate::algedonia_repo::{
-    CommunityAttestationInput,
-    CommunityAttestationReceipt, MediatedEntityProfileOut,
+    CommunityAttestationInput, CommunityAttestationReceipt, MediatedEntityProfileOut,
     MediatedSignalInput, OverdueReviewSweepOut, ReopenPrecheckOut, ReopenSignalInput,
     ReopenSignalReceipt, RetractSignalInput, RetractSignalReceipt, SignalDetailOut,
-    SignalReceiptOut, SignalSummaryOut, SubmitSignalInput,
+    SignalReceiptOut, SignalSummaryOut, SubmitSignalInput, default_embargo_status,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::LedgerEntryOut;
@@ -49,7 +48,8 @@ SELECT
     COALESCE((SELECT COUNT(*)::BIGINT FROM signal_corroborations sc
               WHERE sc.signal_id = s.id AND sc.corroborator_type = 'citizen' AND sc.actor_pep_declared = 1), 0)::BIGINT AS pep_corroborations,
     COALESCE((SELECT COUNT(*)::BIGINT FROM signal_community_attestations sca
-              WHERE sca.signal_id = s.id AND sca.actor_pep_declared = 1), 0)::BIGINT AS pep_attestations
+              WHERE sca.signal_id = s.id AND sca.actor_pep_declared = 1), 0)::BIGINT AS pep_attestations,
+    s.embargo_status, s.protective_embargo_until
 FROM algedonic_signals s
 LEFT JOIN territories t ON t.id = s.territory_id
 LEFT JOIN authority_units au ON au.id = s.primary_authority_unit_id";
@@ -81,6 +81,10 @@ pub(super) fn row_to_pg_signal_summary(r: &Row) -> SignalSummaryOut {
         reporter_pep_declared: r.get::<_, i32>(23) != 0,
         pep_corroborations: r.get(24),
         pep_attestations: r.get(25),
+        embargo_status: r
+            .get::<_, Option<String>>(26)
+            .unwrap_or_else(default_embargo_status),
+        protective_embargo_until: r.get(27),
         created_at: r.get(20),
         updated_at: r.get(21),
         sla_due_at: r.get(22),

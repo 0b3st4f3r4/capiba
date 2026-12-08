@@ -9,6 +9,7 @@ use capiba_core::algedonia::{
     MEDIATED_RATE_LIMIT_MAX_SIGNALS, MEDIATED_RATE_LIMIT_WINDOW_MINUTES, MediatedEntityKind,
     RESPONSE_REVIEW_SLA_DAYS, compute_algedonic_score_x100,
     evaluate_mediated_halt_eligibility, evaluate_next_trust_tier,
+    evaluate_qualified_collective_mediation,
 };
 use capiba_core::civic_stoch::{
     ExilePhase, SignedWitness, WitnessOutcome, cross_witness_reconcile,
@@ -592,6 +593,19 @@ pub(super) async fn pg_submit_signal(store: &PostgresCivicStore, input: &SubmitS
     let sev_i32 = i32::try_from(input.severity).unwrap_or(3);
     let pep_i32 = i32::from(input.reporter_pep_declared);
     let summary_ref = clean_summary.as_str();
+    let (embargo_status, protective_embargo_until): (&str, Option<String>) =
+        if input.protective_mode {
+            (
+                "embargoed_pending_guarantor",
+                Some(
+                    (now + Duration::hours(168))
+                        .format("%Y-%m-%dT%H:%M:%S+00:00")
+                        .to_string(),
+                ),
+            )
+        } else {
+            ("none", None)
+        };
     tx.execute(
         "INSERT INTO algedonic_signals (
             id, protocol_code, territory_id, facility_id,
@@ -600,8 +614,9 @@ pub(super) async fn pg_submit_signal(store: &PostgresCivicStore, input: &SubmitS
             severity, summary, external_protocol_channel, external_protocol_code,
             location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
             author_corroborate_nullifier, author_attest_nullifier, trust_tier,
-            algedonic_score_x100, created_at, updated_at, sla_due_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
+            algedonic_score_x100, embargo_status, protective_embargo_until,
+            created_at, updated_at, sla_due_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)",
         &[
             &signal_id,
             &protocol_code,
@@ -622,6 +637,8 @@ pub(super) async fn pg_submit_signal(store: &PostgresCivicStore, input: &SubmitS
             &author_att_nullifier,
             &trust_tier,
             &score_x100,
+            &embargo_status,
+            &protective_embargo_until,
             &now_str,
             &now_str,
             &sla_due,
@@ -764,7 +781,8 @@ pub(super) async fn pg_corroborate_signal(store: &PostgresCivicStore, signal_id:
         .query_opt(
             "SELECT protocol_code, severity::BIGINT, trust_tier, primary_authority_unit_id,
                     current_escalation_stage::BIGINT, reporter_pseudonym_hash, territory_id, summary,
-                    author_corroborate_nullifier, reporter_pep_declared
+                    author_corroborate_nullifier, reporter_pep_declared,
+                    embargo_status, protective_embargo_until
              FROM algedonic_signals WHERE id = $1",
             &[&signal_id],
         )
@@ -785,6 +803,8 @@ pub(super) async fn pg_corroborate_signal(store: &PostgresCivicStore, signal_id:
     let signal_summary: String = sr.get(7);
     let author_corroborate_nullifier: Option<String> = sr.get(8);
     let reporter_pep_declared = sr.get::<_, i32>(9) != 0;
+    let cur_embargo_status: String = sr.get(10);
+    let cur_embargo_until: Option<String> = sr.get(11);
 
     if current_tier == "retracted" {
         return Err(StoreError::Conflict(String::from(
@@ -923,17 +943,46 @@ pub(super) async fn pg_corroborate_signal(store: &PostgresCivicStore, signal_id:
         cfg.citizen_score_cap,
     );
     let new_score = (new_score_x100 as f64) / 100.0;
-    let new_tier = evaluate_next_trust_tier(
-        &current_tier,
-        cit_cnt,
-        eval_org_cnt,
-        new_score_x100,
-        cfg,
-    );
+    let (new_tier, suppress_public_vitrine) = if current_tier == "mediated_institutional" {
+        evaluate_qualified_collective_mediation(&existing_claims, cit_cnt, new_score_x100, cfg)
+    } else {
+        (
+            evaluate_next_trust_tier(&current_tier, cit_cnt, eval_org_cnt, new_score_x100, cfg),
+            false,
+        )
+    };
+    let (next_embargo_status, next_embargo_until): (String, Option<String>) =
+        if cur_embargo_status == "none"
+            && current_tier == "mediated_institutional"
+            && new_tier != "mediated_institutional"
+            && suppress_public_vitrine
+            && cit_cnt == 0
+        {
+            (
+                String::from("embargoed_pending_guarantor"),
+                Some(
+                    (Utc::now() + Duration::hours(168))
+                        .format("%Y-%m-%dT%H:%M:%S+00:00")
+                        .to_string(),
+                ),
+            )
+        } else {
+            (cur_embargo_status.clone(), cur_embargo_until.clone())
+        };
 
     tx.execute(
-        "UPDATE algedonic_signals SET trust_tier = $1, algedonic_score_x100 = $2, updated_at = $3 WHERE id = $4",
-        &[&new_tier, &new_score_x100, &now_str, &signal_id],
+        "UPDATE algedonic_signals
+         SET trust_tier = $1, algedonic_score_x100 = $2,
+             embargo_status = $3, protective_embargo_until = $4, updated_at = $5
+         WHERE id = $6",
+        &[
+            &new_tier,
+            &new_score_x100,
+            &next_embargo_status,
+            &next_embargo_until,
+            &now_str,
+            &signal_id,
+        ],
     )
     .await
     .map_err(|e| pg_err("corroborate_update", e))?;
@@ -1839,9 +1888,14 @@ pub(super) async fn pg_submit_mediated_signal(store: &PostgresCivicStore, input:
     }
     let Some(entity_kind) = MediatedEntityKind::parse(&input.mediated_entity_kind) else {
         return Err(StoreError::BadRequest(String::from(
-            "mediated_entity_kind inválido: esperado 'osc', 'suas', 'conselho_tutelar' ou 'external_guarantor'.",
+            "mediated_entity_kind inválido: esperado 'osc', 'suas', 'conselho_tutelar', 'policy_council' ou 'external_guarantor'.",
         )));
     };
+    if entity_kind == MediatedEntityKind::RegulatoryBody {
+        return Err(StoreError::BadRequest(String::from(
+            "Entidade reguladora (regulatory_body) não é elegível para mediação institucional nem como garantidor externo.",
+        )));
+    }
 
     let mut client = store.client().await?;
     let tx = client
@@ -1936,10 +1990,34 @@ pub(super) async fn pg_submit_mediated_signal(store: &PostgresCivicStore, input:
     let sla_due = (now + Duration::days(sla_days))
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
-    let trust_tier = "mediated_institutional";
+    let eff_mun = if !input.mediated_municipality_id.trim().is_empty() {
+        input.mediated_municipality_id.clone()
+    } else {
+        profile.municipality_id.clone()
+    };
     let score_x100 =
         compute_algedonic_score_x100(input.submit.severity, 0, 1, 0, cfg.citizen_score_cap);
     let score = (score_x100 as f64) / 100.0;
+    let initial_claims = [InstitutionalSourceClaim {
+        entity_id: profile.entity_id.clone(),
+        kind: entity_kind,
+        municipality_id: eff_mun.clone(),
+    }];
+    let (trust_tier, suppress_vitrine) =
+        evaluate_qualified_collective_mediation(&initial_claims, 0, score_x100, cfg);
+    let (embargo_status, protective_embargo_until): (&str, Option<String>) =
+        if input.submit.protective_mode || (trust_tier != "mediated_institutional" && suppress_vitrine) {
+            (
+                "embargoed_pending_guarantor",
+                Some(
+                    (now + Duration::hours(168))
+                        .format("%Y-%m-%dT%H:%M:%S+00:00")
+                        .to_string(),
+                ),
+            )
+        } else {
+            ("none", None)
+        };
 
     let signal_id = input
         .submit
@@ -1988,8 +2066,9 @@ pub(super) async fn pg_submit_mediated_signal(store: &PostgresCivicStore, input:
             severity, summary, external_protocol_channel, external_protocol_code,
             location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
             author_corroborate_nullifier, author_attest_nullifier, trust_tier,
-            algedonic_score_x100, created_at, updated_at, sla_due_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, 0, $15, $16, $17, $18, $19, $20, $21)",
+            algedonic_score_x100, embargo_status, protective_embargo_until,
+            created_at, updated_at, sla_due_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, 0, $15, $16, $17, $18, $19, $20, $21, $22, $23)",
         &[
             &signal_id,
             &protocol_code,
@@ -2009,6 +2088,8 @@ pub(super) async fn pg_submit_mediated_signal(store: &PostgresCivicStore, input:
             &null_opt,
             &trust_tier,
             &score_x100,
+            &embargo_status,
+            &protective_embargo_until,
             &now_str,
             &now_str,
             &sla_due,
@@ -2082,11 +2163,6 @@ pub(super) async fn pg_submit_mediated_signal(store: &PostgresCivicStore, input:
     .await
     .map_err(|e| pg_err("pg_med_auth_ev", e))?;
 
-    let eff_mun = if !input.mediated_municipality_id.trim().is_empty() {
-        input.mediated_municipality_id.clone()
-    } else {
-        profile.municipality_id.clone()
-    };
     let entry = pg_append_ledger_event(
         &tx,
         "mediated_signal_created",
@@ -2101,6 +2177,8 @@ pub(super) async fn pg_submit_mediated_signal(store: &PostgresCivicStore, input:
             "severity": input.submit.severity,
             "summary_hash": summary_sha,
             "trust_tier": trust_tier,
+            "embargo_status": embargo_status,
+            "protective_embargo_until": protective_embargo_until,
             "mediated_entity_id": profile.entity_id,
             "mediated_entity_kind": entity_kind.as_str(),
             "mediated_municipality_id": eff_mun,

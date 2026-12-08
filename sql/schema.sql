@@ -320,6 +320,15 @@ CREATE TABLE IF NOT EXISTS algedonic_signals (
         )
     ),
     algedonic_score_x100 INTEGER NOT NULL DEFAULT 0,
+    embargo_status TEXT NOT NULL DEFAULT 'none' CHECK (
+        embargo_status IN (
+            'none',
+            'embargoed_pending_guarantor',
+            'guarantor_cleared',
+            'auto_escalated_168h'
+        )
+    ),
+    protective_embargo_until TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     sla_due_at TEXT
@@ -973,6 +982,27 @@ BEGIN
     SELECT RAISE(ABORT, 'territories.parent_id cannot reference itself');
 END;
 
+CREATE TRIGGER IF NOT EXISTS trg_territories_no_cycle_upd
+BEFORE UPDATE OF parent_id ON territories
+WHEN NEW.parent_id IS NOT NULL AND NEW.parent_id != NEW.id
+BEGIN
+    SELECT RAISE(ABORT, 'territories.parent_id cannot create an ancestry cycle')
+    WHERE NEW.parent_id = NEW.id
+       OR EXISTS (
+           WITH RECURSIVE ancestors(id, parent_id, depth) AS (
+               SELECT id, parent_id, 1
+               FROM territories
+               WHERE id = NEW.parent_id
+               UNION ALL
+               SELECT t.id, t.parent_id, a.depth + 1
+               FROM territories t
+               JOIN ancestors a ON t.id = a.parent_id
+               WHERE a.parent_id IS NOT NULL AND a.depth < 64
+           )
+           SELECT 1 FROM ancestors WHERE id = NEW.id
+       );
+END;
+
 CREATE TRIGGER IF NOT EXISTS trg_signals_federative_only_ins
 BEFORE INSERT ON algedonic_signals
 WHEN EXISTS (
@@ -988,8 +1018,38 @@ BEGIN
     SELECT RAISE(ABORT, 'algedonic_signals.territory_id cannot reference analytical/non-federative level');
 END;
 
+CREATE TRIGGER IF NOT EXISTS trg_signals_federative_only_upd
+BEFORE UPDATE OF territory_id ON algedonic_signals
+WHEN EXISTS (
+    SELECT 1 FROM territories t
+    WHERE t.id = NEW.territory_id
+      AND t.level IN (
+          'macroregion', 'intermediate_region', 'immediate_region',
+          'metropolitan_region', 'health_region', 'intermunicipal_consortium',
+          'watershed_basin', 'biome', 'custom_zone'
+      )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'algedonic_signals.territory_id cannot reference analytical/non-federative level');
+END;
+
 CREATE TRIGGER IF NOT EXISTS trg_authority_territories_federative_only_ins
 BEFORE INSERT ON authority_territories
+WHEN EXISTS (
+    SELECT 1 FROM territories t
+    WHERE t.id = NEW.territory_id
+      AND t.level IN (
+          'macroregion', 'intermediate_region', 'immediate_region',
+          'metropolitan_region', 'health_region', 'intermunicipal_consortium',
+          'watershed_basin', 'biome', 'custom_zone'
+      )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'authority_territories.territory_id cannot reference analytical/non-federative level');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_authority_territories_federative_only_upd
+BEFORE UPDATE OF territory_id ON authority_territories
 WHEN EXISTS (
     SELECT 1 FROM territories t
     WHERE t.id = NEW.territory_id
@@ -1080,6 +1140,7 @@ CREATE TABLE IF NOT EXISTS territory_rollup_snapshots (
     synced_frost_manifest_sha256 TEXT,
     sync_age_secs INTEGER,
     hysteresis_streak_epochs INTEGER NOT NULL DEFAULT 0,
+    data_epoch_sha256 TEXT NOT NULL DEFAULT '',
     computed_at TEXT NOT NULL,
     PRIMARY KEY (mesh_id, territory_id, valid_year, metric_code)
 );
@@ -1091,8 +1152,10 @@ CREATE INDEX IF NOT EXISTS idx_rollup_snapshots_lookup
 CREATE TABLE IF NOT EXISTS protected_signal_dead_drops (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     super_bucket INTEGER NOT NULL CHECK (super_bucket BETWEEN 0 AND 7),
+    bucket_seq INTEGER NOT NULL DEFAULT 0,
     day_epoch INTEGER NOT NULL,
-    box_id TEXT NOT NULL,
+    box_id TEXT NOT NULL DEFAULT '',
+    box_quota_hmac TEXT NOT NULL DEFAULT '',
     payload_b64 TEXT NOT NULL,
     padded_len INTEGER NOT NULL DEFAULT 128,
     created_at TEXT NOT NULL
@@ -1100,3 +1163,5 @@ CREATE TABLE IF NOT EXISTS protected_signal_dead_drops (
 
 CREATE INDEX IF NOT EXISTS idx_dead_drops_bucket_seq
     ON protected_signal_dead_drops(super_bucket, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_dead_drops_super_bucket_seq
+    ON protected_signal_dead_drops(super_bucket, bucket_seq ASC);

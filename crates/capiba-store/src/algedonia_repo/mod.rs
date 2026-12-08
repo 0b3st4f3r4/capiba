@@ -3,7 +3,8 @@
 
 use capiba_core::algedonia::{
     AlgedoniaConfig, InstitutionalSourceClaim, MediatedEntityKind, compute_algedonic_score_x100,
-    evaluate_mediated_halt_eligibility, evaluate_next_trust_tier, evaluate_vital_halt,
+    evaluate_mediated_halt_eligibility, evaluate_next_trust_tier,
+    evaluate_qualified_collective_mediation, evaluate_vital_halt,
 };
 use capiba_core::privacy::sanitize_signal_text;
 use capiba_core::sha256::{sha256, sha256_hex};
@@ -221,6 +222,10 @@ pub struct SignalSummaryOut {
     pub pep_corroborations: i64,
     #[serde(default)]
     pub pep_attestations: i64,
+    #[serde(default = "default_embargo_status")]
+    pub embargo_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protective_embargo_until: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub sla_due_at: Option<String>,
@@ -304,6 +309,11 @@ pub struct SubmitSignalInput {
     pub preassigned_signal_id: Option<String>,
     pub author_corroborate_nullifier: Option<String>,
     pub author_attest_nullifier: Option<String>,
+    pub protective_mode: bool,
+}
+
+pub(crate) fn default_embargo_status() -> String {
+    String::from("none")
 }
 
 
@@ -393,7 +403,8 @@ SELECT
     COALESCE((SELECT COUNT(*) FROM signal_corroborations sc
               WHERE sc.signal_id = s.id AND sc.corroborator_type = 'citizen' AND sc.actor_pep_declared = 1), 0) AS pep_corroborations,
     COALESCE((SELECT COUNT(*) FROM signal_community_attestations sca
-              WHERE sca.signal_id = s.id AND sca.actor_pep_declared = 1), 0) AS pep_attestations
+              WHERE sca.signal_id = s.id AND sca.actor_pep_declared = 1), 0) AS pep_attestations,
+    s.embargo_status, s.protective_embargo_until
 FROM algedonic_signals s
 LEFT JOIN territories t ON t.id = s.territory_id
 LEFT JOIN authority_units au ON au.id = s.primary_authority_unit_id";
@@ -427,6 +438,10 @@ pub fn row_to_signal_summary(r: &Row<'_>) -> rusqlite::Result<SignalSummaryOut> 
         reporter_pep_declared: r.get::<_, i64>(23)? != 0,
         pep_corroborations: r.get(24)?,
         pep_attestations: r.get(25)?,
+        embargo_status: r
+            .get::<_, Option<String>>(26)?
+            .unwrap_or_else(default_embargo_status),
+        protective_embargo_until: r.get(27)?,
         created_at: r.get(20)?,
         updated_at: r.get(21)?,
         sla_due_at: r.get(22)?,
@@ -527,6 +542,7 @@ pub fn resolve_municipality_id_sqlite(conn: &Connection, territory_id: &str) -> 
                 UNION ALL
                 SELECT t.id, t.parent_id, t.level, a.depth + 1
                 FROM territories t JOIN ancestry a ON t.id = a.parent_id
+                WHERE a.depth < 16
              )
              SELECT id FROM ancestry WHERE level = 'municipality' ORDER BY depth ASC LIMIT 1",
             [territory_id],
@@ -647,6 +663,20 @@ pub fn submit_signal(
         ext_channel = Some(String::from("outro"));
     }
 
+    let (embargo_status, protective_embargo_until): (&str, Option<String>) =
+        if input.protective_mode {
+            (
+                "embargoed_pending_guarantor",
+                Some(
+                    (now + Duration::hours(168))
+                        .format("%Y-%m-%dT%H:%M:%S+00:00")
+                        .to_string(),
+                ),
+            )
+        } else {
+            ("none", None)
+        };
+
     tx.execute(
         "INSERT INTO algedonic_signals (
             id, protocol_code, territory_id, facility_id,
@@ -655,8 +685,9 @@ pub fn submit_signal(
             severity, summary, external_protocol_channel, external_protocol_code,
             location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
             author_corroborate_nullifier, author_attest_nullifier, trust_tier,
-            algedonic_score_x100, created_at, updated_at, sla_due_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+            algedonic_score_x100, embargo_status, protective_embargo_until,
+            created_at, updated_at, sla_due_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         params![
             signal_id,
             protocol_code,
@@ -677,6 +708,8 @@ pub fn submit_signal(
             author_att_nullifier,
             trust_tier,
             score_x100,
+            embargo_status,
+            protective_embargo_until,
             now_str,
             now_str,
             sla_due
@@ -851,12 +884,15 @@ pub fn corroborate_signal_full(
         signal_summary: String,
         author_corroborate_nullifier: Option<String>,
         reporter_pep_declared: bool,
+        embargo_status: String,
+        protective_embargo_until: Option<String>,
     }
     let sig: Option<CorroborateSignalRow> = tx
         .query_row(
             "SELECT protocol_code, severity, trust_tier, primary_authority_unit_id,
                     current_escalation_stage, reporter_pseudonym_hash, territory_id, summary,
-                    author_corroborate_nullifier, reporter_pep_declared
+                    author_corroborate_nullifier, reporter_pep_declared,
+                    embargo_status, protective_embargo_until
              FROM algedonic_signals WHERE id = ?1",
             [signal_id],
             |r| {
@@ -871,6 +907,8 @@ pub fn corroborate_signal_full(
                     signal_summary: r.get(7)?,
                     author_corroborate_nullifier: r.get(8)?,
                     reporter_pep_declared: r.get::<_, i64>(9)? != 0,
+                    embargo_status: r.get(10)?,
+                    protective_embargo_until: r.get(11)?,
                 })
             },
         )
@@ -886,6 +924,8 @@ pub fn corroborate_signal_full(
         signal_summary,
         author_corroborate_nullifier,
         reporter_pep_declared,
+        embargo_status: cur_embargo_status,
+        protective_embargo_until: cur_embargo_until,
     }) = sig
     else {
         return Err(StoreError::NotFound(format!(
@@ -1022,12 +1062,46 @@ pub fn corroborate_signal_full(
         cfg.citizen_score_cap,
     );
     let new_score = (new_score_x100 as f64) / 100.0;
-    let new_tier =
-        evaluate_next_trust_tier(&current_tier, cit_cnt, eval_org_cnt, new_score_x100, cfg);
+    let (new_tier, suppress_public_vitrine) = if current_tier == "mediated_institutional" {
+        evaluate_qualified_collective_mediation(&existing_claims, cit_cnt, new_score_x100, cfg)
+    } else {
+        (
+            evaluate_next_trust_tier(&current_tier, cit_cnt, eval_org_cnt, new_score_x100, cfg),
+            false,
+        )
+    };
+    let (next_embargo_status, next_embargo_until): (String, Option<String>) =
+        if cur_embargo_status == "none"
+            && current_tier == "mediated_institutional"
+            && new_tier != "mediated_institutional"
+            && suppress_public_vitrine
+            && cit_cnt == 0
+        {
+            (
+                String::from("embargoed_pending_guarantor"),
+                Some(
+                    (Utc::now() + Duration::hours(168))
+                        .format("%Y-%m-%dT%H:%M:%S+00:00")
+                        .to_string(),
+                ),
+            )
+        } else {
+            (cur_embargo_status.clone(), cur_embargo_until.clone())
+        };
 
     tx.execute(
-        "UPDATE algedonic_signals SET trust_tier = ?1, algedonic_score_x100 = ?2, updated_at = ?3 WHERE id = ?4",
-        params![new_tier, new_score_x100, now_str, signal_id],
+        "UPDATE algedonic_signals
+         SET trust_tier = ?1, algedonic_score_x100 = ?2,
+             embargo_status = ?3, protective_embargo_until = ?4, updated_at = ?5
+         WHERE id = ?6",
+        params![
+            new_tier,
+            new_score_x100,
+            next_embargo_status,
+            next_embargo_until,
+            now_str,
+            signal_id
+        ],
     )?;
 
     let entry = append_event(

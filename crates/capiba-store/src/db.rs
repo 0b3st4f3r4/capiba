@@ -321,6 +321,21 @@ fn ensure_pre_schema_nullifier_columns(conn: &Connection) -> StoreResult<()> {
             )?;
         }
     }
+    let dd_cols = table_column_names(conn, "protected_signal_dead_drops")?;
+    if !dd_cols.is_empty() {
+        if !dd_cols.iter().any(|c| c == "bucket_seq") {
+            conn.execute(
+                "ALTER TABLE protected_signal_dead_drops ADD COLUMN bucket_seq INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !dd_cols.iter().any(|c| c == "box_quota_hmac") {
+            conn.execute(
+                "ALTER TABLE protected_signal_dead_drops ADD COLUMN box_quota_hmac TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -361,6 +376,12 @@ pub fn init_schema(conn: &Connection) -> StoreResult<()> {
         conn,
         "0002_phase1_micro_macro_and_safe_channel",
         "DAG regional meshes, rollup snapshots, RACI federative locks & safe-channel dead drops",
+        SCHEMA_SQL,
+    )?;
+    crate::migrations::record_sqlite_migration(
+        conn,
+        "0003_patch_p0_hardening",
+        "P0 hardening: territory cycle guard, RACI UPDATE triggers, embargo status, rollup data epoch & safe-channel v2",
         SCHEMA_SQL,
     )?;
     Ok(())
@@ -949,6 +970,31 @@ fn ensure_idempotent_columns(conn: &Connection) -> StoreResult<()> {
         "response_kind",
         "ALTER TABLE authority_events ADD COLUMN response_kind TEXT NOT NULL DEFAULT 'substantive_response' CHECK (response_kind IN ('protocol_only', 'substantive_response'))",
     )?;
+    ensure_col(
+        "algedonic_signals",
+        "embargo_status",
+        "ALTER TABLE algedonic_signals ADD COLUMN embargo_status TEXT NOT NULL DEFAULT 'none' CHECK (embargo_status IN ('none', 'embargoed_pending_guarantor', 'guarantor_cleared', 'auto_escalated_168h'))",
+    )?;
+    ensure_col(
+        "algedonic_signals",
+        "protective_embargo_until",
+        "ALTER TABLE algedonic_signals ADD COLUMN protective_embargo_until TEXT",
+    )?;
+    ensure_col(
+        "territory_rollup_snapshots",
+        "data_epoch_sha256",
+        "ALTER TABLE territory_rollup_snapshots ADD COLUMN data_epoch_sha256 TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_col(
+        "protected_signal_dead_drops",
+        "bucket_seq",
+        "ALTER TABLE protected_signal_dead_drops ADD COLUMN bucket_seq INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_col(
+        "protected_signal_dead_drops",
+        "box_quota_hmac",
+        "ALTER TABLE protected_signal_dead_drops ADD COLUMN box_quota_hmac TEXT NOT NULL DEFAULT ''",
+    )?;
     conn.execute_batch(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_qsa_contractor_partner_unique
             ON contractor_partners_qsa(contractor_id, partner_doc_hash, reference_year);
@@ -1343,5 +1389,75 @@ mod tests {
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_triggers_block_territory_cycles_and_raci_update_to_analytical() {
+        let conn = open_connection(std::path::Path::new(":memory:")).expect("mem");
+        init_schema(&conn).expect("init");
+        let now = "2026-01-01T00:00:00Z";
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+                ('br', NULL, 'country', 'Brasil', '2026-01-01T00:00:00Z'),
+                ('br-pe', 'br', 'state', 'Pernambuco', '2026-01-01T00:00:00Z'),
+                ('br-pe-rec', 'br-pe', 'municipality', 'Recife', '2026-01-01T00:00:00Z'),
+                ('ter_reg_macro_ne', NULL, 'macroregion', 'Nordeste', '2026-01-01T00:00:00Z'),
+                ('ter_rgi_ime_260001', NULL, 'immediate_region', 'RGI Recife', '2026-01-01T00:00:00Z');
+             INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, active, can_receive_direct_dispatch, sla_days, created_at) VALUES
+                ('au-exec', 'Prefeitura Recife', 'executive', 'executive_head', 'municipal', 1, 1, 15, '2026-01-01T00:00:00Z');
+             INSERT INTO authority_territories (authority_unit_id, territory_id) VALUES ('au-exec', 'br-pe-rec');
+             INSERT INTO algedonic_signals (
+                id, protocol_code, territory_id, policy_domain_code, demand_nature,
+                federative_sphere, primary_authority_unit_id, severity, summary,
+                reporter_pseudonym_hash, created_at, updated_at
+             ) VALUES (
+                'sig-1', 'CAP-2026-AABBCC', 'br-pe-rec', 'saude', 'service_or_infrastructure_gap',
+                'municipal', 'au-exec', 4, 'Falta de água', 'rep-1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+             );",
+        )
+        .expect("seed");
+
+        // Depth >= 2 ancestry cycle (br.parent_id = br-pe-rec) MUST abort
+        assert!(
+            conn.execute("UPDATE territories SET parent_id = 'br-pe-rec' WHERE id = 'br'", [])
+                .is_err(),
+            "depth >= 2 territory cycle must be rejected by trigger"
+        );
+        // Valid non-cycle update works
+        conn.execute(
+            "UPDATE territories SET name = 'Brasil (República)' WHERE id = 'br'",
+            [],
+        )
+        .expect("non-cycle update allowed");
+
+        // BEFORE UPDATE OF territory_id on algedonic_signals -> analytical level MUST abort
+        assert!(
+            conn.execute(
+                "UPDATE algedonic_signals SET territory_id = 'ter_reg_macro_ne' WHERE id = 'sig-1'",
+                [],
+            )
+            .is_err(),
+            "BEFORE UPDATE OF territory_id to macroregion must abort on algedonic_signals"
+        );
+
+        // BEFORE UPDATE OF territory_id on authority_territories -> analytical level MUST abort
+        assert!(
+            conn.execute(
+                "UPDATE authority_territories SET territory_id = 'ter_rgi_ime_260001' WHERE authority_unit_id = 'au-exec'",
+                [],
+            )
+            .is_err(),
+            "BEFORE UPDATE OF territory_id to immediate_region must abort on authority_territories"
+        );
+
+        let mig: String = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = '0003_patch_p0_hardening'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("0003_patch_p0_hardening migration recorded");
+        assert_eq!(mig, "0003_patch_p0_hardening");
+        let _ = now;
     }
 }

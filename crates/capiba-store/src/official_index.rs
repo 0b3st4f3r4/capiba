@@ -278,6 +278,8 @@ pub struct OfficialOutcomeIndexOut {
     pub pending_connectors: u32,
     pub unavailable_sources: u32,
     pub not_audited_sources_count: u32,
+    #[serde(default)]
+    pub capacity_support_needed: bool,
     pub opacity_alert: bool,
     pub verdict_code: String,
     pub verdict_label: String,
@@ -924,10 +926,10 @@ fn load_facility_counts_by_surface(
         "COALESCE(SUM(CASE WHEN facility_type IN ('school', 'daycare') THEN 1 ELSE 0 END), 0)"
     };
     let sql = format!(
-        "WITH RECURSIVE territory_subtree(id) AS (
-            SELECT id FROM territories WHERE id = ?1
+        "WITH RECURSIVE territory_subtree(id, depth) AS (
+            SELECT id, 0 FROM territories WHERE id = ?1
             UNION ALL
-            SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+            SELECT t.id, s.depth + 1 FROM territories t JOIN territory_subtree s ON t.parent_id = s.id WHERE s.depth < 16
          )
          SELECT
             COALESCE(SUM(CASE WHEN facility_type IN ('ubs', 'caps', 'hospital_or_upa') THEN 1 ELSE 0 END), 0),
@@ -1322,6 +1324,17 @@ pub(crate) fn assemble_official_outcome_bundle(
     let infant_mortality_pooled_years_n = (small_births && infant_mortality_smoothed_x100.is_some())
         .then(|| u32::try_from(inputs.mortality_multiyear_series.len().min(5)).unwrap_or(5));
 
+    let siconfi_loa_delayed_small_mun = pop_total.is_some_and(|p| p < 20_000)
+        && inputs
+            .prov_by_source
+            .get("siconfi_loa")
+            .is_some_and(|s| {
+                matches!(
+                    s.status.as_str(),
+                    "source_unavailable" | "entity_omission_verified"
+                )
+            });
+    let capacity_constrained_gaps = u32::from(siconfi_loa_delayed_small_mun);
     let core_input = OfficialOutcomeInput {
         ideb_anos_iniciais_x10: ideb_early_x10000.map(|v| div_round(v, 1_000)),
         ideb_anos_finais_x10: ideb_late_x10000.map(|v| div_round(v, 1_000)),
@@ -1344,7 +1357,7 @@ pub(crate) fn assemble_official_outcome_bundle(
         cultural_sports_per_100k_x100,
         ingested_sources: inputs.prov.ingested_sources,
         entity_omissions_verified: inputs.prov.entity_omissions_verified,
-        capacity_constrained_gaps: inputs.prov.pending_connectors,
+        capacity_constrained_gaps,
         pending_connectors: inputs.prov.pending_connectors,
         unavailable_sources: inputs.prov.unavailable_sources,
         measured_zero_sources: inputs.prov.measured_zero_sources,
@@ -1550,6 +1563,7 @@ pub(crate) fn assemble_official_outcome_bundle(
         pending_connectors: inputs.prov.pending_connectors,
         unavailable_sources: inputs.prov.unavailable_sources,
         not_audited_sources_count: score.not_audited_sources_count,
+        capacity_support_needed: score.capacity_support_needed,
         opacity_alert: score.opacity_alert,
         verdict_code: String::from(score.verdict_code),
         verdict_label: String::from(score.verdict_label_pt()),
@@ -1698,10 +1712,10 @@ pub(crate) fn compute_official_outcome_bundle(
         load_facility_counts_by_surface(conn, territory_id)?;
 
     let (signals_count, facilities_count): (i64, i64) = conn.query_row(
-        "WITH RECURSIVE territory_subtree(id) AS (
-            SELECT id FROM territories WHERE id = ?1
+        "WITH RECURSIVE territory_subtree(id, depth) AS (
+            SELECT id, 0 FROM territories WHERE id = ?1
             UNION ALL
-            SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+            SELECT t.id, s.depth + 1 FROM territories t JOIN territory_subtree s ON t.parent_id = s.id WHERE s.depth < 16
          )
          SELECT
             (SELECT COUNT(*) FROM algedonic_signals WHERE territory_id IN (SELECT id FROM territory_subtree)),
@@ -2343,5 +2357,56 @@ mod tests {
         assert!(bs.warning);
         assert!(bs.official_vulnerability_markers >= 2);
         assert_eq!(bs.reason_code, "equity_vulnerability_zero_signals_blind_spot");
+    }
+
+    #[test]
+    fn p0_pending_connectors_never_trigger_capacity_support_needed_without_small_mun_loa_delay() {
+        let mut raw = BTreeMap::new();
+        raw.insert(
+            String::from("populacao_total"),
+            RawIndicatorValue {
+                value_x10000: 15_000_000_000, // 1.5M hab
+                reference_year: 2024,
+                is_provisional: false,
+                reference_period: None,
+            },
+        );
+        let big_city = assemble_official_outcome_bundle(OfficialBundleInputs {
+            raw_indicators: raw,
+            prov: ProvenanceCounts {
+                ingested_sources: 5,
+                pending_connectors: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(big_city.index.pending_connectors, 4);
+        assert!(!big_city.index.capacity_support_needed);
+
+        let mut small_raw = BTreeMap::new();
+        small_raw.insert(
+            String::from("populacao_total"),
+            RawIndicatorValue {
+                value_x10000: 120_000_000, // 12k hab (< 20k)
+                reference_year: 2024,
+                is_provisional: false,
+                reference_period: None,
+            },
+        );
+        let mut prov_by_source = BTreeMap::new();
+        prov_by_source.insert(
+            String::from("siconfi_loa"),
+            SourceProvenanceInfo {
+                status: String::from("source_unavailable"),
+                is_truncated: false,
+                is_provisional: false,
+            },
+        );
+        let small_city = assemble_official_outcome_bundle(OfficialBundleInputs {
+            raw_indicators: small_raw,
+            prov_by_source,
+            ..Default::default()
+        });
+        assert!(small_city.index.capacity_support_needed);
     }
 }

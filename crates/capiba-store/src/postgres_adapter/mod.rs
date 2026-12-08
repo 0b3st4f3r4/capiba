@@ -80,6 +80,14 @@ pub(crate) async fn init_pg_civic_schema(client: &impl GenericClient) -> StoreRe
         POSTGRES_SCHEMA_SQL,
     )
     .await?;
+    crate::migrations::run_pg_serialized_migration(
+        client,
+        crate::migrations::PG_CIVIC_MIGRATION_LOCK_KEY,
+        "0003_patch_p0_hardening",
+        "P0 hardening: territory cycle guard, RACI UPDATE triggers, embargo status, rollup data epoch & safe-channel v2",
+        POSTGRES_SCHEMA_SQL,
+    )
+    .await?;
     for &(code, label, loa, sub, prio, desc) in DEFAULT_POLICY_DOMAINS {
         client
             .execute(

@@ -302,6 +302,7 @@
             pending_connectors: 0,
             unavailable_sources: 0,
             not_audited_sources_count: 0,
+            capacity_support_needed: false,
             opacity_alert: false,
             verdict_code: String::from("critical_outcomes"),
             verdict_label: String::from("Crítico"),

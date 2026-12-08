@@ -792,10 +792,10 @@ pub fn compare_municipalities(
         let bundle = compute_official_outcome_bundle(conn, &id)?;
         let active_fac_filter = crate::official_index::sqlite_active_facilities_filter(conn, None)?;
         let counts_sql = format!(
-            "WITH RECURSIVE territory_subtree(id) AS (
-                SELECT id FROM territories WHERE id = ?1
+            "WITH RECURSIVE territory_subtree(id, depth) AS (
+                SELECT id, 0 FROM territories WHERE id = ?1
                 UNION ALL
-                SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+                SELECT t.id, s.depth + 1 FROM territories t JOIN territory_subtree s ON t.parent_id = s.id WHERE s.depth < 16
              )
              SELECT
                 (SELECT COUNT(*) FROM public_contracts WHERE territory_id IN (SELECT id FROM territory_subtree)),

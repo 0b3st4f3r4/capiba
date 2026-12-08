@@ -876,10 +876,10 @@ pub(crate) async fn pg_compute_official_outcome_bundle<C: GenericClient + Sync>(
 
     let fac_row = client
         .query_one(
-            "WITH RECURSIVE territory_subtree(id) AS (
-                SELECT id FROM territories WHERE id = $1
+            "WITH RECURSIVE territory_subtree(id, depth) AS (
+                SELECT id, 0 FROM territories WHERE id = $1
                 UNION ALL
-                SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+                SELECT t.id, s.depth + 1 FROM territories t JOIN territory_subtree s ON t.parent_id = s.id WHERE s.depth < 16
              )
              SELECT
                 COALESCE(SUM(CASE WHEN facility_type IN ('ubs', 'caps', 'hospital_or_upa') THEN 1 ELSE 0 END), 0)::BIGINT,
@@ -903,10 +903,10 @@ pub(crate) async fn pg_compute_official_outcome_bundle<C: GenericClient + Sync>(
 
     let bs_row = client
         .query_one(
-            "WITH RECURSIVE territory_subtree(id) AS (
-                SELECT id FROM territories WHERE id = $1
+            "WITH RECURSIVE territory_subtree(id, depth) AS (
+                SELECT id, 0 FROM territories WHERE id = $1
                 UNION ALL
-                SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+                SELECT t.id, s.depth + 1 FROM territories t JOIN territory_subtree s ON t.parent_id = s.id WHERE s.depth < 16
              )
              SELECT
                 (SELECT COUNT(*)::BIGINT FROM algedonic_signals WHERE territory_id IN (SELECT id FROM territory_subtree)),
@@ -1999,10 +1999,10 @@ impl TerritoryStorePort for PostgresCivicStore {
             if let Some(tid) = territory_id.filter(|s| !s.trim().is_empty()) {
                 bind.push(tid.to_owned());
                 clauses.push(format!(
-                    "territory_id IN (WITH RECURSIVE territory_subtree(id) AS (
-                        SELECT id FROM territories WHERE id = ${}
+                    "territory_id IN (WITH RECURSIVE territory_subtree(id, depth) AS (
+                        SELECT id, 0 FROM territories WHERE id = ${}
                         UNION ALL
-                        SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+                        SELECT t.id, s.depth + 1 FROM territories t JOIN territory_subtree s ON t.parent_id = s.id WHERE s.depth < 16
                     ) SELECT id FROM territory_subtree)",
                     bind.len()
                 ));

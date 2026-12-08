@@ -40,6 +40,35 @@ CREATE INDEX IF NOT EXISTS idx_territories_parent ON territories(parent_id);
 CREATE INDEX IF NOT EXISTS idx_territories_level ON territories(level);
 CREATE INDEX IF NOT EXISTS idx_territories_ibge ON territories(ibge_code);
 CREATE INDEX IF NOT EXISTS idx_territories_level_coords ON territories(level, centroid_lat, centroid_lon);
+DO $$
+BEGIN
+    ALTER TABLE territories
+        DROP CONSTRAINT IF EXISTS territories_level_check;
+    ALTER TABLE territories
+        ADD CONSTRAINT territories_level_check CHECK (
+            level IN (
+                'country',
+                'macroregion',
+                'state',
+                'intermediate_region',
+                'immediate_region',
+                'metropolitan_region',
+                'health_region',
+                'intermunicipal_consortium',
+                'watershed_basin',
+                'biome',
+                'municipality',
+                'judicial_district',
+                'rpa_or_district',
+                'neighborhood',
+                'census_tract',
+                'electoral_zone',
+                'custom_zone'
+            )
+        );
+EXCEPTION
+    WHEN duplicate_object THEN NULL;
+END $$;
 
 -- 2. Macrocampos de Política Pública (Portaria MOG 42/1999)
 CREATE TABLE IF NOT EXISTS policy_domains (
@@ -318,6 +347,15 @@ CREATE TABLE IF NOT EXISTS algedonic_signals (
         )
     ),
     algedonic_score_x100 BIGINT NOT NULL DEFAULT 0,
+    embargo_status TEXT NOT NULL DEFAULT 'none' CHECK (
+        embargo_status IN (
+            'none',
+            'embargoed_pending_guarantor',
+            'guarantor_cleared',
+            'auto_escalated_168h'
+        )
+    ),
+    protective_embargo_until TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     sla_due_at TEXT
@@ -334,6 +372,25 @@ ALTER TABLE algedonic_signals
     ADD COLUMN IF NOT EXISTS author_attest_nullifier TEXT;
 ALTER TABLE algedonic_signals
     ADD COLUMN IF NOT EXISTS reporter_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (reporter_pep_declared IN (0, 1));
+ALTER TABLE algedonic_signals
+    ADD COLUMN IF NOT EXISTS embargo_status TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE algedonic_signals
+    ADD COLUMN IF NOT EXISTS protective_embargo_until TEXT;
+DO $$
+BEGIN
+    ALTER TABLE algedonic_signals
+        DROP CONSTRAINT IF EXISTS algedonic_signals_embargo_status_check;
+    ALTER TABLE algedonic_signals
+        ADD CONSTRAINT algedonic_signals_embargo_status_check
+        CHECK (embargo_status IN (
+            'none',
+            'embargoed_pending_guarantor',
+            'guarantor_cleared',
+            'auto_escalated_168h'
+        ));
+EXCEPTION
+    WHEN duplicate_object THEN NULL;
+END $$;
 DO $$
 BEGIN
     ALTER TABLE algedonic_signals
@@ -1095,8 +1152,25 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 CREATE OR REPLACE FUNCTION capiba_territories_no_self_parent()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
-    IF NEW.parent_id IS NOT NULL AND NEW.parent_id = NEW.id THEN
-        RAISE EXCEPTION 'territories.parent_id cannot reference itself';
+    IF NEW.parent_id IS NOT NULL THEN
+        IF NEW.parent_id = NEW.id THEN
+            RAISE EXCEPTION 'territories.parent_id cannot reference itself';
+        END IF;
+        IF TG_OP = 'UPDATE' AND EXISTS (
+            WITH RECURSIVE ancestors(id, parent_id, depth) AS (
+                SELECT id, parent_id, 1
+                FROM territories
+                WHERE id = NEW.parent_id
+                UNION ALL
+                SELECT t.id, t.parent_id, a.depth + 1
+                FROM territories t
+                JOIN ancestors a ON t.id = a.parent_id
+                WHERE a.parent_id IS NOT NULL AND a.depth < 64
+            )
+            SELECT 1 FROM ancestors WHERE id = NEW.id
+        ) THEN
+            RAISE EXCEPTION 'territories.parent_id cannot create an ancestry cycle';
+        END IF;
     END IF;
     RETURN NEW;
 END;
@@ -1130,9 +1204,19 @@ CREATE TRIGGER trg_signals_federative_only_ins
 BEFORE INSERT ON algedonic_signals
 FOR EACH ROW EXECUTE FUNCTION capiba_enforce_federative_territory();
 
+DROP TRIGGER IF EXISTS trg_signals_federative_only_upd ON algedonic_signals;
+CREATE TRIGGER trg_signals_federative_only_upd
+BEFORE UPDATE OF territory_id ON algedonic_signals
+FOR EACH ROW EXECUTE FUNCTION capiba_enforce_federative_territory();
+
 DROP TRIGGER IF EXISTS trg_authority_territories_federative_only_ins ON authority_territories;
 CREATE TRIGGER trg_authority_territories_federative_only_ins
 BEFORE INSERT ON authority_territories
+FOR EACH ROW EXECUTE FUNCTION capiba_enforce_federative_territory();
+
+DROP TRIGGER IF EXISTS trg_authority_territories_federative_only_upd ON authority_territories;
+CREATE TRIGGER trg_authority_territories_federative_only_upd
+BEFORE UPDATE OF territory_id ON authority_territories
 FOR EACH ROW EXECUTE FUNCTION capiba_enforce_federative_territory();
 
 -- 34. Plano B: Malhas territoriais DAG (exclusivo >= municipality)
@@ -1212,9 +1296,13 @@ CREATE TABLE IF NOT EXISTS territory_rollup_snapshots (
     synced_frost_manifest_sha256 TEXT,
     sync_age_secs BIGINT,
     hysteresis_streak_epochs BIGINT NOT NULL DEFAULT 0,
+    data_epoch_sha256 TEXT NOT NULL DEFAULT '',
     computed_at TEXT NOT NULL,
     PRIMARY KEY (mesh_id, territory_id, valid_year, metric_code)
 );
+
+ALTER TABLE territory_rollup_snapshots
+    ADD COLUMN IF NOT EXISTS data_epoch_sha256 TEXT NOT NULL DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS idx_rollup_snapshots_lookup
     ON territory_rollup_snapshots(mesh_id, territory_level, valid_year, metric_code);
@@ -1223,12 +1311,21 @@ CREATE INDEX IF NOT EXISTS idx_rollup_snapshots_lookup
 CREATE TABLE IF NOT EXISTS protected_signal_dead_drops (
     seq BIGSERIAL PRIMARY KEY,
     super_bucket INTEGER NOT NULL CHECK (super_bucket BETWEEN 0 AND 7),
+    bucket_seq INTEGER NOT NULL DEFAULT 0,
     day_epoch BIGINT NOT NULL,
-    box_id TEXT NOT NULL,
+    box_id TEXT NOT NULL DEFAULT '',
+    box_quota_hmac TEXT NOT NULL DEFAULT '',
     payload_b64 TEXT NOT NULL,
     padded_len INTEGER NOT NULL DEFAULT 128,
     created_at TEXT NOT NULL
 );
 
+ALTER TABLE protected_signal_dead_drops
+    ADD COLUMN IF NOT EXISTS bucket_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE protected_signal_dead_drops
+    ADD COLUMN IF NOT EXISTS box_quota_hmac TEXT NOT NULL DEFAULT '';
+
 CREATE INDEX IF NOT EXISTS idx_dead_drops_bucket_seq
     ON protected_signal_dead_drops(super_bucket, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_dead_drops_super_bucket_seq
+    ON protected_signal_dead_drops(super_bucket, bucket_seq ASC);

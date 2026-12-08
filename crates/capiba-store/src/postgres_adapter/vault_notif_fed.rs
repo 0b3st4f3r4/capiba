@@ -46,8 +46,9 @@ use crate::pqc::{
 };
 use crate::territory_repo::{StoredRehabLogEntry, default_osc_rehab_policy};
 use crate::vault_repo::{
-    SealVaultInput, VaultSealReceiptOut, VaultVerificationOut, temporal_vault_sealing_message,
-    validate_sha256_hex, validate_token_field, vault_receipt_signing_message,
+    SealVaultInput, VaultSealReceiptOut, VaultVerificationOut, compute_territory_commitment_v2,
+    generate_vault_seal_salt_hex, validate_sha256_hex, validate_token_field,
+    vault_receipt_signing_message, verify_vault_sealing_signature,
 };
 
 use super::capital::{
@@ -571,7 +572,7 @@ impl NotificationStorePort for PostgresCivicStore {
                 slots.push(Slot::Str(str_vals.len() - 1));
                 let p = slots.len();
                 base_clauses.push(format!(
-                    "(n.territory_id = ${p} OR n.territory_id IN (WITH RECURSIVE territory_subtree(id) AS (SELECT id FROM territories WHERE id = ${p} UNION ALL SELECT t2.id FROM territories t2 JOIN territory_subtree st ON t2.parent_id = st.id) SELECT id FROM territory_subtree))"
+                    "(n.territory_id = ${p} OR n.territory_id IN (WITH RECURSIVE territory_subtree(id, depth) AS (SELECT id, 0 FROM territories WHERE id = ${p} UNION ALL SELECT t2.id, st.depth + 1 FROM territories t2 JOIN territory_subtree st ON t2.parent_id = st.id WHERE st.depth < 16) SELECT id FROM territory_subtree))"
                 ));
             }
             if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
@@ -708,13 +709,15 @@ impl VaultStorePort for PostgresCivicStore {
 
             let norm_pk = input.sealing_pubkey_hex.trim().to_ascii_lowercase();
             let norm_sig = input.sealing_signature_hex.trim().to_ascii_lowercase();
-            let sealing_msg = temporal_vault_sealing_message(
+            if !verify_vault_sealing_signature(
+                &norm_pk,
+                &norm_sig,
                 &norm_sha,
                 clean_terr.as_deref(),
                 &clean_cat,
                 &clean_nonce,
-            );
-            if !verify_ed25519_strict_hex(&norm_pk, sealing_msg.as_bytes(), &norm_sig) {
+                input.protective_mode,
+            ) {
                 return Err(StoreError::Auth {
                     status: 401,
                     message: String::from("Assinatura Ed25519 de selagem no cofre inválida."),
@@ -728,16 +731,18 @@ impl VaultStorePort for PostgresCivicStore {
                 .map_err(|e| pg_err("seal_vault_tx", e))?;
 
             let mut territory_pop_opt: Option<i64> = None;
+            let mut territory_level_opt: Option<String> = None;
             if let Some(ref tid) = clean_terr {
-                let exists = tx
-                    .query_opt("SELECT id FROM territories WHERE id = $1", &[&tid])
+                let level_row = tx
+                    .query_opt("SELECT level FROM territories WHERE id = $1", &[&tid])
                     .await
                     .map_err(|e| pg_err("seal_vault_terr", e))?;
-                if exists.is_none() {
+                let Some(lrow) = level_row else {
                     return Err(StoreError::NotFound(format!(
                         "Território inexistente: {tid}"
                     )));
-                }
+                };
+                territory_level_opt = Some(lrow.get::<_, String>(0));
                 let pop_row = tx
                     .query_opt(
                         "SELECT metric_value_x10000
@@ -754,16 +759,22 @@ impl VaultStorePort for PostgresCivicStore {
             }
 
             let should_blind = input.protective_mode
-                || capiba_core::privacy::requires_small_cell_suppression(
-                    territory_pop_opt,
-                    capiba_core::privacy::MIN_SIGNAL_DISCLOSURE_K,
-                );
-            let territory_commitment = if should_blind {
-                clean_terr.as_ref().map(|tid| {
-                    sha256_hex(format!("capiba:vault-terr:v1|{tid}|{clean_nonce}").as_bytes())
-                })
+                || (clean_terr.is_some()
+                    && capiba_core::privacy::requires_small_cell_suppression_for_level(
+                        territory_pop_opt,
+                        capiba_core::privacy::MIN_SIGNAL_DISCLOSURE_K,
+                        territory_level_opt.as_deref(),
+                    ));
+            let (territory_commitment, seal_salt_hex) = if should_blind {
+                if let Some(ref tid) = clean_terr {
+                    let salt_hex = generate_vault_seal_salt_hex();
+                    let commitment = compute_territory_commitment_v2(tid, &salt_hex);
+                    (Some(commitment), Some(salt_hex))
+                } else {
+                    (None, None)
+                }
             } else {
-                None
+                (None, None)
             };
             let persisted_terr: Option<String> = if should_blind { None } else { clean_terr };
 
@@ -857,6 +868,7 @@ impl VaultStorePort for PostgresCivicStore {
                 evidence_sha256: norm_sha,
                 territory_id: persisted_terr,
                 territory_commitment,
+                seal_salt_hex,
                 blinded: should_blind,
                 category: clean_cat,
                 sealing_pubkey_hex: norm_pk,

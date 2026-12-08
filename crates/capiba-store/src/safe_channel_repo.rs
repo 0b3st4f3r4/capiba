@@ -1,25 +1,30 @@
 //! Native zero-log dead-drop channel over rotating `super_bucket = 0..7` (2G / shared devices).
 //!
-//! Stores strictly blinded ciphertexts (`payload_b64`, padded `>= 128` bytes) with zero IP,
-//! device, or citizen identifiers.
+//! Stores strictly blinded ciphertexts (`payload_b64`, fixed padded steps `128|512|1024|2048|4096`
+//! bytes) with monotonic per-bucket `bucket_seq`, circular FIFO retention (`<= 64` per bucket),
+//! optional `box_quota_hmac`, and zero `box_id` / second-precision timestamps in feeds.
 
-use capiba_core::sha256::sha256_hex;
+use capiba_core::sha256::{hmac_sha256_hex, sha256};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{StoreError, StoreResult};
-use crate::ledger_repo::utc_now_iso;
 use crate::sql_db::{CivicSqlDb, SqlParam};
 
 pub const SUPER_BUCKET_COUNT: i64 = 8;
 pub const MIN_DEAD_DROP_PADDED_LEN: i64 = 128;
 pub const MAX_DEAD_DROP_PADDED_LEN: i64 = 4096;
+pub const VALID_DEAD_DROP_PADDED_LENS: [i64; 5] = [128, 512, 1024, 2048, 4096];
 pub const MAX_DEAD_DROP_FEED_LIMIT: usize = 64;
+pub const MAX_DEAD_DROP_BUCKET_CAPACITY: i64 = 64;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppendDeadDropInput {
     pub super_bucket: i64,
     pub day_epoch: i64,
-    pub box_id: String,
+    #[serde(default)]
+    pub box_id: Option<String>,
+    #[serde(default)]
+    pub box_quota_hmac: Option<String>,
     pub payload_b64: String,
     pub padded_len: i64,
 }
@@ -27,12 +32,11 @@ pub struct AppendDeadDropInput {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeadDropEntryOut {
     pub seq: i64,
+    pub bucket_seq: i64,
     pub super_bucket: i64,
     pub day_epoch: i64,
-    pub box_id: String,
     pub payload_b64: String,
     pub padded_len: i64,
-    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -48,13 +52,13 @@ pub fn current_day_epoch() -> i64 {
     chrono::Utc::now().timestamp().max(0) / 86_400
 }
 
-/// Rotatively maps `(recipient_seed, day_epoch)` into `super_bucket = 0..7`.
+/// Rotatively maps `(recipient_seed, day_epoch)` into `super_bucket = 0..7`
+/// using `sha256(input)[0] & 0x07` (exact match with JS `digest[0] & 0x07`).
 #[must_use]
 pub fn compute_super_bucket(recipient_seed: &str, day_epoch: i64) -> i64 {
     let input = format!("{}:{day_epoch}", recipient_seed.trim());
-    let hex = sha256_hex(input.as_bytes());
-    let head = u64::from_str_radix(&hex[..16], 16).unwrap_or(0);
-    i64::try_from(head % (SUPER_BUCKET_COUNT as u64)).unwrap_or(0)
+    let digest = sha256(input.as_bytes());
+    i64::from(digest[0] & 0x07)
 }
 
 fn validate_super_bucket(bucket: i64) -> StoreResult<()> {
@@ -66,34 +70,61 @@ fn validate_super_bucket(bucket: i64) -> StoreResult<()> {
     Ok(())
 }
 
-/// Stores an opaque padded ciphertext packet in `protected_signal_dead_drops` without
-/// tracking sender metadata.
+fn resolve_box_quota_hmac(input: &AppendDeadDropInput) -> StoreResult<String> {
+    if let Some(raw_hmac) = input
+        .box_quota_hmac
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if raw_hmac.len() > 128 || !raw_hmac.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(StoreError::BadRequest(String::from(
+                "box_quota_hmac inválido para dead-drop.",
+            )));
+        }
+        return Ok(raw_hmac.to_ascii_lowercase());
+    }
+    if let Some(raw_box) = input
+        .box_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if raw_box.len() > 64
+            || !raw_box
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(StoreError::BadRequest(String::from(
+                "box_id inválido para dead-drop.",
+            )));
+        }
+        return Ok(hmac_sha256_hex(
+            b"capiba:safe-channel:box-quota:v2",
+            format!("{raw_box}:{}", input.day_epoch).as_bytes(),
+        ));
+    }
+    Ok(String::new())
+}
+
+/// Stores an opaque padded ciphertext packet in `protected_signal_dead_drops` with
+/// per-bucket `bucket_seq`, strict fixed padding steps, circular FIFO (`<= 64`), and zero `box_id` exposure.
 pub fn append_dead_drop_db(
     db: &CivicSqlDb,
     input: &AppendDeadDropInput,
 ) -> StoreResult<DeadDropEntryOut> {
     validate_super_bucket(input.super_bucket)?;
-    let box_id = input.box_id.trim();
-    if box_id.is_empty()
-        || box_id.len() > 64
-        || !box_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        return Err(StoreError::BadRequest(String::from(
-            "box_id inválido para dead-drop.",
-        )));
-    }
+    let box_quota_hmac = resolve_box_quota_hmac(input)?;
     let payload = input.payload_b64.trim();
     if payload.is_empty() || payload.len() > 8192 {
         return Err(StoreError::BadRequest(String::from(
             "payload_b64 ausente ou excede teto do canal seguro.",
         )));
     }
-    if !(MIN_DEAD_DROP_PADDED_LEN..=MAX_DEAD_DROP_PADDED_LEN).contains(&input.padded_len) {
+    if !VALID_DEAD_DROP_PADDED_LENS.contains(&input.padded_len) {
         return Err(StoreError::BadRequest(format!(
-            "padded_len ({}) deve estar entre {} e {}.",
-            input.padded_len, MIN_DEAD_DROP_PADDED_LEN, MAX_DEAD_DROP_PADDED_LEN
+            "padded_len ({}) deve ser um degrau fixo ({:?}).",
+            input.padded_len, VALID_DEAD_DROP_PADDED_LENS
         )));
     }
     if input.day_epoch < 0 {
@@ -102,39 +133,67 @@ pub fn append_dead_drop_db(
         )));
     }
 
-    let now = utc_now_iso();
-    let row = db
-        .query_opt(
+    let epoch_marker = format!("epoch:{}", input.day_epoch);
+    let bucket_seq = db.in_transaction(|tx| {
+        let next_row = tx
+            .query_opt(
+                "SELECT COALESCE(MAX(bucket_seq), 0) + 1 AS next_seq
+                 FROM protected_signal_dead_drops
+                 WHERE super_bucket = ?1",
+                &[SqlParam::from(input.super_bucket)],
+            )?
+            .ok_or_else(|| {
+                StoreError::BadRequest(String::from("Falha ao calcular bucket_seq do canal seguro."))
+            })?;
+        let next_seq: i64 = next_row.get_by_name("next_seq")?;
+
+        tx.execute(
             "INSERT INTO protected_signal_dead_drops (
-                super_bucket, day_epoch, box_id, payload_b64, padded_len, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             RETURNING seq",
+                super_bucket, bucket_seq, day_epoch, box_id, box_quota_hmac,
+                payload_b64, padded_len, created_at
+             ) VALUES (?1, ?2, ?3, '', ?4, ?5, ?6, ?7)",
             &[
                 SqlParam::from(input.super_bucket),
+                SqlParam::from(next_seq),
                 SqlParam::from(input.day_epoch),
-                SqlParam::from(box_id),
+                SqlParam::from(box_quota_hmac.as_str()),
                 SqlParam::from(payload),
                 SqlParam::from(input.padded_len),
-                SqlParam::from(now.as_str()),
+                SqlParam::from(epoch_marker.as_str()),
             ],
-        )?
-        .ok_or_else(|| {
-            StoreError::BadRequest(String::from("Falha ao registrar pacote no canal seguro."))
-        })?;
-    let seq: i64 = row.get_by_name("seq")?;
+        )?;
+
+        tx.execute(
+            "DELETE FROM protected_signal_dead_drops
+             WHERE super_bucket = ?1
+               AND bucket_seq NOT IN (
+                   SELECT bucket_seq
+                   FROM protected_signal_dead_drops
+                   WHERE super_bucket = ?1
+                   ORDER BY bucket_seq DESC
+                   LIMIT ?2
+               )",
+            &[
+                SqlParam::from(input.super_bucket),
+                SqlParam::from(MAX_DEAD_DROP_BUCKET_CAPACITY),
+            ],
+        )?;
+
+        Ok(next_seq)
+    })?;
 
     Ok(DeadDropEntryOut {
-        seq,
+        seq: bucket_seq,
+        bucket_seq,
         super_bucket: input.super_bucket,
         day_epoch: input.day_epoch,
-        box_id: box_id.to_owned(),
         payload_b64: payload.to_owned(),
         padded_len: input.padded_len,
-        created_at: now,
     })
 }
 
-/// Reads compact encrypted feed entries from `super_bucket` (`limit <= 64`).
+/// Reads compact encrypted feed entries from `super_bucket` (`limit <= 64`)
+/// without exposing `box_id` or second-precision timestamps.
 pub fn fetch_dead_drop_feed_db(
     db: &CivicSqlDb,
     super_bucket: i64,
@@ -144,10 +203,10 @@ pub fn fetch_dead_drop_feed_db(
     validate_super_bucket(super_bucket)?;
     let clamped_limit = i64::try_from(limit.clamp(1, MAX_DEAD_DROP_FEED_LIMIT)).unwrap_or(64);
     let rows = db.query_rows(
-        "SELECT seq, super_bucket, day_epoch, box_id, payload_b64, padded_len, created_at
+        "SELECT bucket_seq, super_bucket, day_epoch, payload_b64, padded_len
          FROM protected_signal_dead_drops
-         WHERE super_bucket = ?1 AND seq > ?2
-         ORDER BY seq ASC
+         WHERE super_bucket = ?1 AND bucket_seq > ?2
+         ORDER BY bucket_seq ASC
          LIMIT ?3",
         &[
             SqlParam::from(super_bucket),
@@ -158,17 +217,17 @@ pub fn fetch_dead_drop_feed_db(
 
     let mut entries = Vec::with_capacity(rows.len());
     for r in rows {
+        let bucket_seq: i64 = r.get_by_name("bucket_seq")?;
         entries.push(DeadDropEntryOut {
-            seq: r.get_by_name("seq")?,
+            seq: bucket_seq,
+            bucket_seq,
             super_bucket: r.get_by_name("super_bucket")?,
             day_epoch: r.get_by_name("day_epoch")?,
-            box_id: r.get_by_name("box_id")?,
             payload_b64: r.get_by_name("payload_b64")?,
             padded_len: r.get_by_name("padded_len")?,
-            created_at: r.get_by_name("created_at")?,
         });
     }
-    let next_after_seq = entries.last().map_or(after_seq.max(0), |e| e.seq);
+    let next_after_seq = entries.last().map_or(after_seq.max(0), |e| e.bucket_seq);
     Ok(DeadDropFeedOut {
         super_bucket,
         next_after_seq,
@@ -189,23 +248,75 @@ mod tests {
         let b2 = compute_super_bucket("pk_collegiate_a", 20_790);
         assert_eq!(b1, b2);
         assert!((0..8).contains(&b1));
+        // Must match sha256("pk_collegiate_a:20790")[0] & 0x07
+        let expected = i64::from(sha256(b"pk_collegiate_a:20790")[0] & 0x07);
+        assert_eq!(b1, expected);
 
         let saved = append_dead_drop_db(
             &db,
             &AppendDeadDropInput {
                 super_bucket: b1,
                 day_epoch: 20_790,
-                box_id: String::from("box_alpha_01"),
+                box_id: Some(String::from("box_alpha_01")),
+                box_quota_hmac: None,
                 payload_b64: String::from("dGVzdF9jaXBoZXJ0ZXh0X2Jsb2JfMTI4X2J5dGVzX3BhZGRlZA=="),
                 padded_len: 128,
             },
         )
         .expect("append dead drop");
-        assert!(saved.seq >= 1);
+        assert_eq!(saved.bucket_seq, 1);
+        assert_eq!(saved.seq, 1);
 
         let feed = fetch_dead_drop_feed_db(&db, b1, 0, 16).expect("fetch feed");
         assert_eq!(feed.entries.len(), 1);
-        assert_eq!(feed.entries[0].box_id, "box_alpha_01");
-        assert_eq!(feed.next_after_seq, saved.seq);
+        assert_eq!(feed.entries[0].bucket_seq, 1);
+        assert_eq!(feed.next_after_seq, 1);
+        let json = serde_json::to_string(&feed.entries[0]).expect("serialize");
+        assert!(!json.contains("box_id"));
+        assert!(!json.contains("created_at"));
+    }
+
+    #[test]
+    fn dead_drop_enforces_fixed_padded_steps_and_fifo_64_cap() {
+        let db = CivicSqlDb::open_sqlite(std::path::Path::new(":memory:")).expect("open mem db");
+        db.init_schema().expect("init schema");
+
+        // Reject non-step padded_len
+        assert!(
+            append_dead_drop_db(
+                &db,
+                &AppendDeadDropInput {
+                    super_bucket: 2,
+                    day_epoch: 20_790,
+                    box_id: None,
+                    box_quota_hmac: None,
+                    payload_b64: String::from("abc123"),
+                    padded_len: 300,
+                }
+            )
+            .is_err()
+        );
+
+        // Insert 66 items into bucket 2 -> FIFO cap keeps 64 newest (bucket_seq 3..=66)
+        for i in 0..66 {
+            let entry = append_dead_drop_db(
+                &db,
+                &AppendDeadDropInput {
+                    super_bucket: 2,
+                    day_epoch: 20_790,
+                    box_id: None,
+                    box_quota_hmac: None,
+                    payload_b64: format!("cGFja2V0X3tpfQ==_{i}"),
+                    padded_len: 512,
+                },
+            )
+            .expect("append item");
+            assert_eq!(entry.bucket_seq, i + 1);
+        }
+
+        let feed = fetch_dead_drop_feed_db(&db, 2, 0, 64).expect("fetch full bucket");
+        assert_eq!(feed.entries.len(), 64);
+        assert_eq!(feed.entries.first().map(|e| e.bucket_seq), Some(3));
+        assert_eq!(feed.entries.last().map(|e| e.bucket_seq), Some(66));
     }
 }

@@ -6,8 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use capiba_core::regional::{
-    AdaptiveAlgedonicInput, ChildMetricObservation, RegionalScopeKind, SCALE,
-    compute_territorial_aggregate_envelope, evaluate_adaptive_algedonic,
+    AdaptiveAlgedonicInput, ChildMetricObservation, INTERIOR_FLOOR_PPM, MetricAggregationMode,
+    MetricAggregationSpec, RegionalScopeKind, SCALE, compute_territorial_aggregate_envelope,
+    evaluate_adaptive_algedonic, is_pre_emancipation_for_ibge, lookup_metric_aggregation_spec,
 };
 use capiba_core::sha256::sha256_hex;
 use capiba_stoch::disclosure::BindingAxisTag;
@@ -96,6 +97,7 @@ pub struct TerritoryRollupOut {
     pub synced_frost_manifest_sha256: Option<String>,
     pub sync_age_secs: Option<i64>,
     pub hysteresis_streak_epochs: i64,
+    pub data_epoch_sha256: String,
     pub computed_at: String,
 }
 
@@ -106,7 +108,7 @@ pub struct RegionDrilldownChildOut {
     pub ibge_code: Option<String>,
     pub population: Option<i64>,
     pub metric_value_x10000: Option<i64>,
-    pub open_critical_signals: i64,
+    pub open_critical_signals: Option<i64>,
     pub depth: i64,
     pub suppressed_small_cell: bool,
 }
@@ -158,7 +160,10 @@ fn default_macroregion_defs() -> [(&'static str, &'static str, &'static str); 5]
 #[must_use]
 pub fn uf_id_to_macroregion_id(uf_or_id: &str) -> Option<&'static str> {
     let clean = uf_or_id.trim().to_ascii_lowercase();
-    let suffix = clean.strip_prefix("ter_uf_").unwrap_or(&clean);
+    let suffix = clean
+        .strip_prefix("ter_uf_")
+        .or_else(|| clean.strip_prefix("br-"))
+        .unwrap_or(&clean);
     match suffix {
         "ac" | "ap" | "am" | "pa" | "ro" | "rr" | "to" | "11" | "12" | "13" | "14" | "15" | "16"
         | "17" => Some("ter_reg_macro_n"),
@@ -374,8 +379,8 @@ pub fn upsert_regional_mesh_db(
     Ok(edge_count)
 }
 
-/// Seeds the 5 IBGE macroregions (`ter_reg_macro_*`) and populates the `ibge_macro_5` mesh
-/// from states (`ter_uf_*`) and municipalities in `territories`.
+/// Seeds the 5 IBGE macroregions (`ter_reg_macro_*`) with `parent_id = NULL` (Plano B isolation)
+/// and populates the `ibge_macro_5` mesh from states (`br-*` / `ter_uf_*`) and municipalities.
 pub fn seed_macroregions_and_mesh_db(
     db: &CivicSqlDb,
     extra_uf_assignments: Option<&[(&str, &str)]>,
@@ -384,20 +389,26 @@ pub fn seed_macroregions_and_mesh_db(
     let now = utc_now_iso();
     let v_from = valid_from.unwrap_or("2020-01-01");
 
-    let country_exists = db
-        .query_opt("SELECT id FROM territories WHERE id = 'ter_br'", &[])?
-        .is_some();
-    let macro_parent = if country_exists { Some("ter_br") } else { None };
+    let country_id: Option<String> = db
+        .query_opt(
+            "SELECT id FROM territories
+             WHERE level = 'country'
+             ORDER BY CASE WHEN id = 'br' THEN 0 WHEN id = 'ter_br' THEN 1 ELSE 2 END, id ASC
+             LIMIT 1",
+            &[],
+        )?
+        .and_then(|r| r.get_by_name::<String>("id").ok());
 
     db.in_transaction(|tx| {
         for (id, name, ibge) in default_macroregion_defs() {
             tx.execute(
                 "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
-                 VALUES (?1, ?2, 'macroregion', ?3, ?4, '{}', ?5)
-                 ON CONFLICT (id) DO NOTHING",
+                 VALUES (?1, NULL, 'macroregion', ?2, ?3, '{}', ?4)
+                 ON CONFLICT (id) DO UPDATE SET
+                    parent_id = NULL,
+                    name = excluded.name",
                 &[
                     SqlParam::from(id),
-                    SqlParam::from(macro_parent),
                     SqlParam::from(name),
                     SqlParam::from(ibge),
                     SqlParam::from(now.as_str()),
@@ -421,6 +432,7 @@ pub fn seed_macroregions_and_mesh_db(
     )?;
     let mut state_to_macro: BTreeMap<String, String> = BTreeMap::new();
     let mut memberships: Vec<RegionalMembershipSeed> = Vec::new();
+    let mut emitted_country_macro_edges: BTreeSet<String> = BTreeSet::new();
     let mut mun_rows: Vec<(String, Option<String>)> = Vec::new();
 
     for r in rows {
@@ -440,9 +452,11 @@ pub fn seed_macroregions_and_mesh_db(
                 });
             if let Some(mid) = macro_id {
                 state_to_macro.insert(id.clone(), mid.to_owned());
-                if country_exists {
+                if let Some(ref cid) = country_id
+                    && emitted_country_macro_edges.insert(mid.to_owned())
+                {
                     memberships.push(RegionalMembershipSeed {
-                        parent_territory_id: String::from("ter_br"),
+                        parent_territory_id: cid.clone(),
                         child_territory_id: mid.to_owned(),
                         valid_from: v_from.to_owned(),
                         valid_to: None,
@@ -539,79 +553,211 @@ pub fn compute_membership_manifest_sha256_db(
     Ok(sha256_hex(canonical.as_bytes()))
 }
 
+fn level_topo_rank(level: &str) -> u8 {
+    match level {
+        "immediate_region" => 0,
+        "intermediate_region" => 1,
+        "state" => 2,
+        "macroregion" => 3,
+        "country" => 4,
+        _ => 5,
+    }
+}
+
+fn provenance_source_for_extensive_metric(metric_code: &str) -> Option<&'static str> {
+    if metric_code.starts_with("mte_lista_suja") {
+        Some("mte_lista_suja")
+    } else if metric_code.starts_with("emendas_cgu") {
+        Some("emendas_cgu")
+    } else {
+        None
+    }
+}
+
 struct LeafMunicipalityData {
     population: Option<i64>,
+    weight_x10k: Option<i64>,
+    fallback_weight_x10k: Option<i64>,
+    num_x10k: Option<i64>,
+    den_x10k: Option<i64>,
     metric_x10k: Option<i64>,
+    measured_zero_from_ingested_source: bool,
     critical_signals: i64,
     is_pre_emancipation: bool,
+}
+
+fn load_indicator_map_at_or_before_year(
+    db: &CivicSqlDb,
+    metric_key: &str,
+    valid_year: i64,
+    exact_year_only: bool,
+) -> StoreResult<BTreeMap<String, i64>> {
+    let sql = if exact_year_only {
+        "SELECT ti.territory_id, ti.metric_value_x10000
+         FROM territory_indicators ti
+         JOIN territories t ON t.id = ti.territory_id
+         WHERE t.level = 'municipality'
+           AND ti.metric_key = ?1
+           AND ti.reference_year = ?2"
+    } else {
+        "SELECT ti.territory_id, ti.metric_value_x10000
+         FROM territory_indicators ti
+         JOIN territories t ON t.id = ti.territory_id
+         WHERE t.level = 'municipality'
+           AND ti.metric_key = ?1
+           AND ti.reference_year <= ?2
+         ORDER BY ti.reference_year ASC"
+    };
+    let rows = db.query_rows(sql, &[SqlParam::from(metric_key), SqlParam::from(valid_year)])?;
+    let mut map = BTreeMap::new();
+    for r in rows {
+        let tid: String = r.get_by_name("territory_id")?;
+        let val: i64 = r.get_by_name("metric_value_x10000")?;
+        map.insert(tid, val);
+    }
+    Ok(map)
 }
 
 fn load_leaf_data_for_year(
     db: &CivicSqlDb,
     valid_year: i64,
-    metric_code: &str,
+    spec: MetricAggregationSpec,
 ) -> StoreResult<BTreeMap<String, LeafMunicipalityData>> {
     let mun_rows = db.query_rows(
-        "SELECT id, metadata_json FROM territories WHERE level = 'municipality'",
+        "SELECT id, ibge_code, metadata_json FROM territories WHERE level = 'municipality'",
         &[],
     )?;
     let mut out: BTreeMap<String, LeafMunicipalityData> = BTreeMap::new();
     for r in mun_rows {
         let id: String = r.get_by_name("id")?;
+        let ibge_code: Option<String> = r.get_by_name("ibge_code")?;
         let meta: String = r.get_by_name("metadata_json")?;
         let is_pre = meta.contains("\"pre_emancipation\":true")
-            || meta.contains("\"pre_emancipation\": true");
+            || meta.contains("\"pre_emancipation\": true")
+            || ibge_code
+                .as_deref()
+                .is_some_and(|code| is_pre_emancipation_for_ibge(code, valid_year));
         out.insert(
             id,
             LeafMunicipalityData {
                 population: None,
+                weight_x10k: None,
+                fallback_weight_x10k: None,
+                num_x10k: None,
+                den_x10k: None,
                 metric_x10k: None,
+                measured_zero_from_ingested_source: false,
                 critical_signals: 0,
                 is_pre_emancipation: is_pre,
             },
         );
     }
 
-    let pop_rows = db.query_rows(
-        "SELECT ti.territory_id, ti.metric_value_x10000
-         FROM territory_indicators ti
-         JOIN territories t ON t.id = ti.territory_id
-         WHERE t.level = 'municipality'
-           AND ti.metric_key = 'populacao_total'
-           AND ti.reference_year <= ?1
-         ORDER BY ti.reference_year ASC",
-        &[SqlParam::from(valid_year)],
-    )?;
-    for r in pop_rows {
-        let tid: String = r.get_by_name("territory_id")?;
-        let val_x10k: i64 = r.get_by_name("metric_value_x10000")?;
+    let pop_map = load_indicator_map_at_or_before_year(db, "populacao_total", valid_year, false)?;
+    for (tid, val_x10k) in pop_map {
         let pop = (val_x10k / 10_000).max(0);
         if let Some(entry) = out.get_mut(&tid) {
             entry.population = Some(pop);
         }
     }
 
-    let ind_rows = db.query_rows(
-        "SELECT ti.territory_id, ti.metric_value_x10000
-         FROM territory_indicators ti
-         JOIN territories t ON t.id = ti.territory_id
-         WHERE t.level = 'municipality'
-           AND ti.metric_key = ?1
-           AND ti.reference_year = ?2",
-        &[SqlParam::from(metric_code), SqlParam::from(valid_year)],
-    )?;
-    for r in ind_rows {
-        let tid: String = r.get_by_name("territory_id")?;
-        let val_x10k: i64 = r.get_by_name("metric_value_x10000")?;
+    let ind_map = load_indicator_map_at_or_before_year(db, spec.metric_code, valid_year, true)?;
+    for (tid, val_x10k) in ind_map {
         if let Some(entry) = out.get_mut(&tid) {
             entry.metric_x10k = Some(val_x10k);
         }
     }
 
+    match spec.mode {
+        MetricAggregationMode::WeightedIntensiveIndex {
+            weight_key,
+            fallback_weight_key,
+            ..
+        } => {
+            let w_map = load_indicator_map_at_or_before_year(db, weight_key, valid_year, false)?;
+            for (tid, v) in w_map {
+                if let Some(entry) = out.get_mut(&tid) {
+                    entry.weight_x10k = Some(v);
+                }
+            }
+            if fallback_weight_key != weight_key {
+                let fw_map = load_indicator_map_at_or_before_year(
+                    db,
+                    fallback_weight_key,
+                    valid_year,
+                    false,
+                )?;
+                for (tid, v) in fw_map {
+                    if let Some(entry) = out.get_mut(&tid) {
+                        entry.fallback_weight_x10k = Some(v);
+                    }
+                }
+            }
+        }
+        MetricAggregationMode::RatioOfSums {
+            numerator_key,
+            denominator_key,
+            ..
+        } => {
+            let n_map =
+                load_indicator_map_at_or_before_year(db, numerator_key, valid_year, true)?;
+            for (tid, v) in n_map {
+                if let Some(entry) = out.get_mut(&tid) {
+                    entry.num_x10k = Some(v);
+                }
+            }
+            let den_exact = denominator_key != "populacao_total";
+            let d_map = load_indicator_map_at_or_before_year(
+                db,
+                denominator_key,
+                valid_year,
+                den_exact,
+            )?;
+            for (tid, v) in d_map {
+                if let Some(entry) = out.get_mut(&tid) {
+                    entry.den_x10k = Some(v);
+                }
+            }
+        }
+        MetricAggregationMode::ExtensiveSum {
+            missing_is_measured_zero_if_ingested,
+            ..
+        } => {
+            if missing_is_measured_zero_if_ingested
+                && let Some(src_code) = provenance_source_for_extensive_metric(spec.metric_code)
+            {
+                let prov_rows = db.query_rows(
+                    "SELECT territory_id
+                     FROM territory_data_provenance
+                     WHERE source_code = ?1
+                       AND status IN ('ingested', 'measured_zero')
+                       AND (reference_year IS NULL OR reference_year <= ?2)",
+                    &[SqlParam::from(src_code), SqlParam::from(valid_year)],
+                )?;
+                for r in prov_rows {
+                    let tid: String = r.get_by_name("territory_id")?;
+                    if let Some(entry) = out.get_mut(&tid)
+                        && entry.metric_x10k.is_none()
+                    {
+                        entry.measured_zero_from_ingested_source = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Never allow solitary uncorroborated 'logged' reports to trigger macro algedonic collapse.
     let sig_rows = db.query_rows(
         "SELECT territory_id, COUNT(*) AS cnt
          FROM algedonic_signals
-         WHERE trust_tier NOT IN ('resolved_confirmed', 'retracted', 'flagged_anomaly')
+         WHERE trust_tier IN (
+             'corroborated',
+             'alert_ready',
+             'dispatched',
+             'response_under_review',
+             'escalated',
+             'reopened'
+         )
            AND severity >= 4
          GROUP BY territory_id",
         &[],
@@ -627,8 +773,191 @@ fn load_leaf_data_for_year(
     Ok(out)
 }
 
+fn leaf_observation_values(
+    spec: MetricAggregationSpec,
+    leaf_data: Option<&LeafMunicipalityData>,
+) -> (CoddValue, CoddValue, Option<i64>) {
+    let Some(d) = leaf_data else {
+        return (CoddValue::ApplicableUnknown, CoddValue::Known(SCALE), None);
+    };
+    let pop_weight = d.population.unwrap_or(0).max(1);
+    match spec.mode {
+        MetricAggregationMode::WeightedIntensiveIndex {
+            domain_max_x10000,
+            clamp_to_unit,
+            ..
+        } => {
+            let Some(raw_v) = d.metric_x10k else {
+                return (CoddValue::ApplicableUnknown, CoddValue::Known(SCALE), None);
+            };
+            let weight = d
+                .weight_x10k
+                .or(d.fallback_weight_x10k)
+                .map(|w| (w / 10_000).max(1))
+                .unwrap_or(pop_weight);
+            let scaled_i128 = (i128::from(raw_v.max(0)) * i128::from(SCALE))
+                / i128::from(domain_max_x10000.max(1));
+            let norm_ppm = if clamp_to_unit {
+                i64::try_from(scaled_i128).unwrap_or(SCALE).clamp(0, SCALE)
+            } else {
+                i64::try_from(scaled_i128).unwrap_or(i64::MAX).max(0)
+            };
+            (
+                CoddValue::Known(norm_ppm.saturating_mul(weight)),
+                CoddValue::Known(SCALE.saturating_mul(weight)),
+                Some(norm_ppm),
+            )
+        }
+        MetricAggregationMode::RatioOfSums {
+            unit_multiplier_ppm,
+            clamp_to_unit,
+            ..
+        } => {
+            if let (Some(n_raw), Some(d_raw)) = (d.num_x10k, d.den_x10k) {
+                if d_raw <= 0 {
+                    return (CoddValue::Known(0), CoddValue::Known(0), None);
+                }
+                let scaled_num = (i128::from(n_raw.max(0)) * i128::from(unit_multiplier_ppm))
+                    / i128::from(SCALE);
+                let mut num_i64 = i64::try_from(scaled_num).unwrap_or(i64::MAX).max(0);
+                if clamp_to_unit {
+                    num_i64 = num_i64.min(d_raw);
+                }
+                let norm_i128 = (i128::from(num_i64) * i128::from(SCALE)) / i128::from(d_raw);
+                let norm_ppm = if clamp_to_unit {
+                    i64::try_from(norm_i128).unwrap_or(SCALE).clamp(0, SCALE)
+                } else {
+                    i64::try_from(norm_i128).unwrap_or(i64::MAX).max(0)
+                };
+                (
+                    CoddValue::Known(num_i64),
+                    CoddValue::Known(d_raw),
+                    Some(norm_ppm),
+                )
+            } else if let Some(raw_v) = d.metric_x10k {
+                let scaled_i128 = (i128::from(raw_v.max(0)) * i128::from(SCALE))
+                    / i128::from(spec.domain_scale_x10k.max(1));
+                let norm_ppm = if clamp_to_unit {
+                    i64::try_from(scaled_i128).unwrap_or(SCALE).clamp(0, SCALE)
+                } else {
+                    i64::try_from(scaled_i128).unwrap_or(i64::MAX).max(0)
+                };
+                (
+                    CoddValue::Known(norm_ppm.saturating_mul(pop_weight)),
+                    CoddValue::Known(SCALE.saturating_mul(pop_weight)),
+                    Some(norm_ppm),
+                )
+            } else {
+                (CoddValue::ApplicableUnknown, CoddValue::Known(SCALE), None)
+            }
+        }
+        MetricAggregationMode::ExtensiveSum {
+            unit_scale_x10000,
+            missing_is_measured_zero_if_ingested,
+        } => {
+            let unit_val_opt = if let Some(raw_v) = d.metric_x10k {
+                Some((raw_v / unit_scale_x10000.max(1)).max(0))
+            } else if missing_is_measured_zero_if_ingested && d.measured_zero_from_ingested_source
+            {
+                Some(0)
+            } else {
+                None
+            };
+            let Some(unit_val) = unit_val_opt else {
+                return (CoddValue::ApplicableUnknown, CoddValue::Known(1), None);
+            };
+            let norm_ppm = if spec.metric_code.starts_with("mte_lista_suja") {
+                if unit_val == 0 { SCALE } else { 0 }
+            } else if unit_val > 0 {
+                SCALE
+            } else {
+                0
+            };
+            (
+                CoddValue::Known(unit_val),
+                CoddValue::Known(1),
+                Some(norm_ppm),
+            )
+        }
+    }
+}
+
+fn compute_region_data_epoch_sha256(
+    mesh_id: &str,
+    region_id: &str,
+    valid_year: i64,
+    metric_code: &str,
+    local_manifest: &str,
+    leaf_ids: &[String],
+    leaf_map: &BTreeMap<String, LeafMunicipalityData>,
+) -> String {
+    let mut canonical = String::with_capacity(leaf_ids.len() * 48 + 128);
+    canonical.push_str(mesh_id);
+    canonical.push('|');
+    canonical.push_str(region_id);
+    canonical.push('|');
+    canonical.push_str(&valid_year.to_string());
+    canonical.push('|');
+    canonical.push_str(metric_code);
+    canonical.push('|');
+    canonical.push_str(local_manifest);
+    canonical.push('\n');
+    for lid in leaf_ids {
+        canonical.push_str(lid);
+        canonical.push('|');
+        if let Some(d) = leaf_map.get(lid) {
+            canonical.push_str(
+                &d.population
+                    .map_or_else(|| String::from("none"), |v| v.to_string()),
+            );
+            canonical.push('|');
+            canonical.push_str(
+                &d.metric_x10k
+                    .map_or_else(|| String::from("none"), |v| v.to_string()),
+            );
+            canonical.push('|');
+            canonical.push_str(
+                &d.num_x10k
+                    .map_or_else(|| String::from("none"), |v| v.to_string()),
+            );
+            canonical.push('|');
+            canonical.push_str(
+                &d.den_x10k
+                    .map_or_else(|| String::from("none"), |v| v.to_string()),
+            );
+            canonical.push('|');
+            canonical.push_str(if d.measured_zero_from_ingested_source {
+                "mz1"
+            } else {
+                "mz0"
+            });
+            canonical.push('|');
+            canonical.push_str(&d.critical_signals.to_string());
+            canonical.push('|');
+            canonical.push_str(if d.is_pre_emancipation { "pre1" } else { "pre0" });
+        } else {
+            canonical.push_str("missing");
+        }
+        canonical.push('\n');
+    }
+    sha256_hex(canonical.as_bytes())
+}
+
+#[derive(Clone)]
+struct PrevRollupSnapshotState {
+    coverage_ppm: i64,
+    algedonic_global: bool,
+    algedonic_interior: bool,
+    algedonic_rgi_cluster: bool,
+    hysteresis_streak_epochs: i64,
+    is_provisional: bool,
+    local_manifest: String,
+    synced_frost_manifest: Option<String>,
+    data_epoch_sha256: String,
+}
+
 /// Computes and persists zero-float, leaf-direct rollups (`municipality` -> region)
-/// using `territory_closure` and `capiba_core::regional`.
+/// using `territory_closure` and `capiba_core::regional` in topological order.
 pub fn recompute_regional_rollups_from_leaves_db(
     db: &CivicSqlDb,
     mesh_id: &str,
@@ -638,9 +967,14 @@ pub fn recompute_regional_rollups_from_leaves_db(
     synced_frost_manifest_sha256: Option<&str>,
     sync_age_secs: Option<i64>,
 ) -> StoreResult<Vec<TerritoryRollupOut>> {
+    let spec = lookup_metric_aggregation_spec(metric_code).ok_or_else(|| {
+        StoreError::BadRequest(format!(
+            "metric_code desconhecido ou incompatível com agregação cardinal: '{metric_code}'."
+        ))
+    })?;
     let now = utc_now_iso();
     let local_manifest = compute_membership_manifest_sha256_db(db, mesh_id, valid_year)?;
-    let leaf_map = load_leaf_data_for_year(db, valid_year, metric_code)?;
+    let leaf_map = load_leaf_data_for_year(db, valid_year, spec)?;
 
     let closure_rows = db.query_rows(
         "SELECT DISTINCT tc.ancestor_id, anc.level AS ancestor_level, anc.name AS ancestor_name, tc.descendant_id
@@ -667,28 +1001,98 @@ pub fn recompute_regional_rollups_from_leaves_db(
             .push(desc_id);
     }
 
+    // Track immediate_region and state descendants per ancestor (both within mesh_id and across meshes)
+    let sub_closure_rows = db.query_rows(
+        "SELECT DISTINCT tc.ancestor_id, tc.descendant_id, desc_t.level AS desc_level
+         FROM territory_closure tc
+         JOIN territories desc_t ON desc_t.id = tc.descendant_id
+         WHERE tc.depth >= 1
+           AND desc_t.level IN ('immediate_region', 'state')",
+        &[],
+    )?;
+    let mut rgi_descendants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut state_descendants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for r in sub_closure_rows {
+        let anc: String = r.get_by_name("ancestor_id")?;
+        let desc: String = r.get_by_name("descendant_id")?;
+        let lvl: String = r.get_by_name("desc_level")?;
+        if lvl == "immediate_region" {
+            rgi_descendants.entry(anc).or_default().insert(desc);
+        } else if lvl == "state" {
+            state_descendants.entry(anc).or_default().insert(desc);
+        }
+    }
+
+    // Seed pre-existing persisted algedonic RGIs for cross-mesh runs (e.g. ibge_2017 -> ibge_macro_5)
+    let mut algedonic_rgi_ids: BTreeSet<String> = BTreeSet::new();
+    let existing_rgi_rows = db.query_rows(
+        "SELECT territory_id, algedonic_global, algedonic_interior, algedonic_rgi_cluster
+         FROM territory_rollup_snapshots
+         WHERE territory_level = 'immediate_region'
+           AND valid_year = ?1
+           AND metric_code = ?2",
+        &[SqlParam::from(valid_year), SqlParam::from(spec.metric_code)],
+    )?;
+    for r in existing_rgi_rows {
+        let ag: i64 = r.get_by_name("algedonic_global")?;
+        let ai: i64 = r.get_by_name("algedonic_interior")?;
+        let ar: i64 = r.get_by_name("algedonic_rgi_cluster")?;
+        if ag != 0 || ai != 0 || ar != 0 {
+            let tid: String = r.get_by_name("territory_id")?;
+            algedonic_rgi_ids.insert(tid);
+        }
+    }
+
     let prev_rows = db.query_rows(
-        "SELECT territory_id, coverage_ppm, algedonic_global, algedonic_interior, hysteresis_streak_epochs
+        "SELECT territory_id, coverage_ppm, algedonic_global, algedonic_interior,
+                algedonic_rgi_cluster, hysteresis_streak_epochs, is_provisional,
+                local_membership_manifest_sha256, synced_frost_manifest_sha256,
+                data_epoch_sha256
          FROM territory_rollup_snapshots
          WHERE mesh_id = ?1 AND valid_year = ?2 AND metric_code = ?3",
         &[
             SqlParam::from(mesh_id),
             SqlParam::from(valid_year),
-            SqlParam::from(metric_code),
+            SqlParam::from(spec.metric_code),
         ],
     )?;
-    let mut prev_state: BTreeMap<String, (i64, bool, i64)> = BTreeMap::new();
+    let mut prev_state: BTreeMap<String, PrevRollupSnapshotState> = BTreeMap::new();
     for r in prev_rows {
         let tid: String = r.get_by_name("territory_id")?;
         let cov: i64 = r.get_by_name("coverage_ppm")?;
         let ag: i64 = r.get_by_name("algedonic_global")?;
         let ai: i64 = r.get_by_name("algedonic_interior")?;
+        let ar: i64 = r.get_by_name("algedonic_rgi_cluster")?;
         let streak: i64 = r.get_by_name("hysteresis_streak_epochs")?;
-        prev_state.insert(tid, (cov, ag != 0 || ai != 0, streak));
+        let prov_i: i64 = r.get_by_name("is_provisional")?;
+        let local_m: String = r.get_by_name("local_membership_manifest_sha256")?;
+        let frost_m: Option<String> = r.get_by_name("synced_frost_manifest_sha256")?;
+        let epoch_sha: String = r.get_by_name("data_epoch_sha256")?;
+        prev_state.insert(
+            tid,
+            PrevRollupSnapshotState {
+                coverage_ppm: cov,
+                algedonic_global: ag != 0,
+                algedonic_interior: ai != 0,
+                algedonic_rgi_cluster: ar != 0,
+                hysteresis_streak_epochs: streak,
+                is_provisional: prov_i != 0,
+                local_manifest: local_m,
+                synced_frost_manifest: frost_m,
+                data_epoch_sha256: epoch_sha,
+            },
+        );
     }
 
-    let mut snapshots: Vec<TerritoryRollupOut> = Vec::with_capacity(grouped.len());
-    for (region_id, (region_level, region_name, leaf_ids)) in &grouped {
+    // Topological order: immediate_region -> intermediate_region -> state -> macroregion -> country
+    type GroupedRegionEntry<'a> = (&'a String, &'a (String, String, Vec<String>));
+    let mut ordered_regions: Vec<GroupedRegionEntry<'_>> = grouped.iter().collect();
+    ordered_regions.sort_by_key(|(rid, (lvl, _, _))| (level_topo_rank(lvl), rid.as_str()));
+
+    let mut algedonic_state_ids: BTreeSet<String> = BTreeSet::new();
+    let mut snapshots: Vec<TerritoryRollupOut> = Vec::with_capacity(ordered_regions.len());
+
+    for (region_id, (region_level, region_name, leaf_ids)) in ordered_regions {
         let mut children: Vec<ChildMetricObservation> = Vec::with_capacity(leaf_ids.len());
         let mut leaf_refs: Vec<&str> = Vec::with_capacity(leaf_ids.len());
 
@@ -696,28 +1100,31 @@ pub fn recompute_regional_rollups_from_leaves_db(
             leaf_refs.push(lid.as_str());
             let leaf_data = leaf_map.get(lid);
             let pop = leaf_data.and_then(|d| d.population).unwrap_or(0);
-            let weight_pop = pop.max(1);
-            let val_opt = leaf_data.and_then(|d| d.metric_x10k);
-            let (num, den) = match val_opt {
-                Some(v) => {
-                    let clamped_v = v.clamp(0, SCALE);
-                    (
-                        CoddValue::Known(clamped_v.saturating_mul(weight_pop)),
-                        CoddValue::Known(SCALE.saturating_mul(weight_pop)),
-                    )
-                }
-                None => (CoddValue::ApplicableUnknown, CoddValue::Known(SCALE)),
-            };
+            let (num, den, norm_ppm_opt) = leaf_observation_values(spec, leaf_data);
             let critical = leaf_data.map_or(0, |d| d.critical_signals);
             let vital_collapsed = critical > 0;
-            let fde = if vital_collapsed {
+            let fde = if vital_collapsed && norm_ppm_opt.is_some() {
                 FdeState::Both
-            } else if val_opt.is_some() {
+            } else if vital_collapsed {
+                FdeState::False
+            } else if norm_ppm_opt.is_some() {
                 FdeState::True
             } else {
                 FdeState::Neither
             };
             let is_pre = leaf_data.is_some_and(|d| d.is_pre_emancipation);
+            let lpa2v_mu = norm_ppm_opt.map_or(0, |p| p.clamp(0, SCALE));
+            let lpa2v_lambda = if vital_collapsed {
+                SCALE
+            } else if let Some(p) = norm_ppm_opt {
+                if p < INTERIOR_FLOOR_PPM {
+                    (SCALE - p).clamp(0, SCALE)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
 
             children.push(ChildMetricObservation {
                 child_index: idx,
@@ -725,23 +1132,49 @@ pub fn recompute_regional_rollups_from_leaves_db(
                 num,
                 den,
                 vital_collapsed,
-                epistemic_stressed: val_opt.is_none() && !is_pre,
-                leontief_floor_ppm: match val_opt {
-                    Some(v) => CoddValue::Known(v.clamp(0, SCALE)),
+                epistemic_stressed: norm_ppm_opt.is_none() && !is_pre,
+                leontief_floor_ppm: match norm_ppm_opt {
+                    Some(p) => CoddValue::Known(p.clamp(0, SCALE)),
                     None => CoddValue::ApplicableUnknown,
                 },
                 fde,
-                lpa2v_mu: if vital_collapsed { 1_000_000 } else { 0 },
-                lpa2v_lambda: if val_opt.is_some() { 0 } else { 1_000_000 },
+                lpa2v_mu,
+                lpa2v_lambda,
                 is_pre_emancipation: is_pre,
                 external_hub_dependency_ppm: 0,
             });
         }
 
-        let prev_tuple = prev_state.get(region_id).copied();
+        let algedonic_rgi_cluster = rgi_descendants
+            .get(region_id)
+            .is_some_and(|set| set.iter().any(|rgi_id| algedonic_rgi_ids.contains(rgi_id)));
+        let algedonic_uf_count = state_descendants
+            .get(region_id)
+            .map_or(0_i64, |set| {
+                i64::try_from(
+                    set.iter()
+                        .filter(|st_id| algedonic_state_ids.contains(*st_id))
+                        .count(),
+                )
+                .unwrap_or(i64::MAX)
+            });
+
+        let data_epoch_sha256 = compute_region_data_epoch_sha256(
+            mesh_id,
+            region_id,
+            valid_year,
+            spec.metric_code,
+            &local_manifest,
+            leaf_ids,
+            &leaf_map,
+        );
+        let prev_opt = prev_state.get(region_id);
+        let prev_algedonic = prev_opt.is_some_and(|p| {
+            p.algedonic_global || p.algedonic_interior || p.algedonic_rgi_cluster
+        });
         let env = compute_territorial_aggregate_envelope(
             &children,
-            prev_tuple.map(|t| t.0),
+            prev_opt.map(|p| p.coverage_ppm),
         );
         let scope = scope_from_territory_level(region_level);
         let decision = evaluate_adaptive_algedonic(
@@ -750,24 +1183,81 @@ pub fn recompute_regional_rollups_from_leaves_db(
             &AdaptiveAlgedonicInput {
                 scope,
                 p0_ppm: scope.default_p0_ppm(),
-                prev_algedonic: prev_tuple.is_some_and(|t| t.1),
-                hysteresis_streak_epochs: prev_tuple.map_or(0, |t| t.2),
-                algedonic_rgi_cluster: false,
-                algedonic_uf_count: if env.ratio_ppm.known().is_some() && env.gini_intra_ppm.known().unwrap_or(0) > 650_000 {
-                    1
-                } else {
-                    0
-                },
+                prev_algedonic,
+                hysteresis_streak_epochs: prev_opt.map_or(0, |p| p.hysteresis_streak_epochs),
+                algedonic_rgi_cluster,
+                algedonic_uf_count,
                 corporate_contagion_verified: false,
                 overdetermined_units: 0,
                 binding_axis: BindingAxisTag::Vital,
             },
         );
 
+        let same_epoch = prev_opt.is_some_and(|p| {
+            !p.data_epoch_sha256.is_empty() && p.data_epoch_sha256 == data_epoch_sha256
+        });
+        let (eff_ag, eff_ai, eff_ar, eff_streak) = if same_epoch {
+            if let Some(p) = prev_opt {
+                if decision.next_hysteresis_streak_epochs > p.hysteresis_streak_epochs {
+                    (
+                        p.algedonic_global,
+                        p.algedonic_interior,
+                        p.algedonic_rgi_cluster,
+                        p.hysteresis_streak_epochs,
+                    )
+                } else {
+                    (
+                        decision.algedonic_global,
+                        decision.algedonic_interior,
+                        algedonic_rgi_cluster,
+                        p.hysteresis_streak_epochs,
+                    )
+                }
+            } else {
+                (
+                    decision.algedonic_global,
+                    decision.algedonic_interior,
+                    algedonic_rgi_cluster,
+                    decision.next_hysteresis_streak_epochs,
+                )
+            }
+        } else {
+            (
+                decision.algedonic_global,
+                decision.algedonic_interior,
+                algedonic_rgi_cluster,
+                decision.next_hysteresis_streak_epochs,
+            )
+        };
+
+        if region_level == "immediate_region" && (decision.algedonic || eff_ag || eff_ai) {
+            algedonic_rgi_ids.insert(region_id.clone());
+        } else if region_level == "state" && (decision.algedonic || eff_ag || eff_ai || eff_ar) {
+            algedonic_state_ids.insert(region_id.clone());
+        }
+
+        // Preserve sealed FROST snapshot against provisional downgrade on same local manifest
+        let sealed_protected = is_provisional
+            && prev_opt.is_some_and(|p| {
+                !p.is_provisional
+                    && p.synced_frost_manifest.is_some()
+                    && p.local_manifest == local_manifest
+            });
+        let eff_is_provisional = if sealed_protected {
+            false
+        } else {
+            is_provisional
+        };
+        let eff_frost_manifest = if sealed_protected {
+            prev_opt.and_then(|p| p.synced_frost_manifest.clone())
+        } else {
+            synced_frost_manifest_sha256.map(str::to_owned)
+        };
+
         let flags_bitmask: i64 = (if env.tail_mnar_saturated { 1 } else { 0 })
             | (if env.simpson_reversal_alert { 2 } else { 0 })
             | (if env.coverage_regression_alert { 4 } else { 0 })
-            | (if is_provisional { 8 } else { 0 });
+            | (if eff_is_provisional { 8 } else { 0 });
         let packed_byte = i64::from(decision.level1_cue.pack());
 
         snapshots.push(TerritoryRollupOut {
@@ -776,7 +1266,7 @@ pub fn recompute_regional_rollups_from_leaves_db(
             territory_level: region_level.clone(),
             territory_name: region_name.clone(),
             valid_year,
-            metric_code: metric_code.to_owned(),
+            metric_code: spec.metric_code.to_owned(),
             n_total: env.n_total,
             n_known: env.n_known,
             n_applicable_unknown: env.n_applicable_unknown,
@@ -808,14 +1298,15 @@ pub fn recompute_regional_rollups_from_leaves_db(
             lpa2v_lambda: env.lpa2v_lambda,
             flags_bitmask,
             level1_packed_byte: packed_byte,
-            algedonic_global: decision.algedonic_global,
-            algedonic_interior: decision.algedonic_interior,
-            algedonic_rgi_cluster: false,
-            is_provisional,
+            algedonic_global: eff_ag,
+            algedonic_interior: eff_ai,
+            algedonic_rgi_cluster: eff_ar,
+            is_provisional: eff_is_provisional,
             local_membership_manifest_sha256: local_manifest.clone(),
-            synced_frost_manifest_sha256: synced_frost_manifest_sha256.map(str::to_owned),
+            synced_frost_manifest_sha256: eff_frost_manifest,
             sync_age_secs,
-            hysteresis_streak_epochs: decision.next_hysteresis_streak_epochs,
+            hysteresis_streak_epochs: eff_streak,
+            data_epoch_sha256,
             computed_at: now.clone(),
         });
     }
@@ -832,7 +1323,7 @@ pub fn recompute_regional_rollups_from_leaves_db(
                     kish_deff_ppm, n_eff, fde_u8, lpa2v_mu, lpa2v_lambda, flags_bitmask,
                     level1_packed_byte, algedonic_global, algedonic_interior, algedonic_rgi_cluster,
                     is_provisional, local_membership_manifest_sha256, synced_frost_manifest_sha256,
-                    sync_age_secs, hysteresis_streak_epochs, computed_at
+                    sync_age_secs, hysteresis_streak_epochs, data_epoch_sha256, computed_at
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
                     ?6, ?7, ?8, ?9, ?10,
@@ -842,7 +1333,7 @@ pub fn recompute_regional_rollups_from_leaves_db(
                     ?26, ?27, ?28, ?29, ?30, ?31,
                     ?32, ?33, ?34, ?35,
                     ?36, ?37, ?38,
-                    ?39, ?40, ?41
+                    ?39, ?40, ?41, ?42
                  )
                  ON CONFLICT (mesh_id, territory_id, valid_year, metric_code) DO UPDATE SET
                     territory_level = excluded.territory_level,
@@ -881,7 +1372,14 @@ pub fn recompute_regional_rollups_from_leaves_db(
                     synced_frost_manifest_sha256 = excluded.synced_frost_manifest_sha256,
                     sync_age_secs = excluded.sync_age_secs,
                     hysteresis_streak_epochs = excluded.hysteresis_streak_epochs,
-                    computed_at = excluded.computed_at",
+                    data_epoch_sha256 = excluded.data_epoch_sha256,
+                    computed_at = excluded.computed_at
+                 WHERE NOT (
+                    territory_rollup_snapshots.is_provisional = 0
+                    AND territory_rollup_snapshots.synced_frost_manifest_sha256 IS NOT NULL
+                    AND territory_rollup_snapshots.local_membership_manifest_sha256 = excluded.local_membership_manifest_sha256
+                    AND excluded.is_provisional = 1
+                 )",
                 &[
                     SqlParam::from(snap.mesh_id.as_str()),
                     SqlParam::from(snap.territory_id.as_str()),
@@ -923,6 +1421,7 @@ pub fn recompute_regional_rollups_from_leaves_db(
                     SqlParam::from(snap.synced_frost_manifest_sha256.as_deref()),
                     SqlParam::from(snap.sync_age_secs),
                     SqlParam::from(snap.hysteresis_streak_epochs),
+                    SqlParam::from(snap.data_epoch_sha256.as_str()),
                     SqlParam::from(snap.computed_at.as_str()),
                 ],
             )?;
@@ -1065,11 +1564,12 @@ pub fn get_region_rollup_db(
         synced_frost_manifest_sha256: r.get_by_name("synced_frost_manifest_sha256")?,
         sync_age_secs: r.get_by_name("sync_age_secs")?,
         hysteresis_streak_epochs: r.get_by_name("hysteresis_streak_epochs")?,
+        data_epoch_sha256: r.get_by_name("data_epoch_sha256")?,
         computed_at: r.get_by_name("computed_at")?,
     }))
 }
 
-/// Returns region rollup metadata plus leaf municipality drilldown rows (`< 5k` pop flagged).
+/// Returns region rollup metadata plus leaf municipality drilldown rows (`< 5k` pop or `k < 5` suppressed).
 pub fn get_region_drilldown_db(
     db: &CivicSqlDb,
     mesh_id: &str,
@@ -1077,6 +1577,11 @@ pub fn get_region_drilldown_db(
     valid_year: i64,
     metric_code: &str,
 ) -> StoreResult<Option<RegionDrilldownOut>> {
+    let spec = lookup_metric_aggregation_spec(metric_code).ok_or_else(|| {
+        StoreError::BadRequest(format!(
+            "metric_code desconhecido ou incompatível com agregação cardinal: '{metric_code}'."
+        ))
+    })?;
     let reg = db.query_opt(
         "SELECT id, level, name FROM territories WHERE id = ?1",
         &[SqlParam::from(region_id)],
@@ -1087,8 +1592,8 @@ pub fn get_region_drilldown_db(
     let region_level: String = reg_row.get_by_name("level")?;
     let region_name: String = reg_row.get_by_name("name")?;
 
-    let rollup = get_region_rollup_db(db, mesh_id, region_id, valid_year, metric_code)?;
-    let leaf_map = load_leaf_data_for_year(db, valid_year, metric_code)?;
+    let rollup = get_region_rollup_db(db, mesh_id, region_id, valid_year, spec.metric_code)?;
+    let leaf_map = load_leaf_data_for_year(db, valid_year, spec)?;
 
     let leaf_rows = db.query_rows(
         "SELECT leaf.id, leaf.name, leaf.ibge_code, MIN(tc.depth) AS depth
@@ -1107,9 +1612,11 @@ pub fn get_region_drilldown_db(
         let mid: String = r.get_by_name("id")?;
         let d = leaf_map.get(&mid);
         let pop = d.and_then(|x| x.population);
-        let suppressed_small_cell = capiba_core::privacy::requires_small_cell_suppression(
+        let crit = d.map_or(0, |x| x.critical_signals);
+        let suppressed_small_cell = capiba_core::privacy::requires_small_cell_suppression_for_level(
             pop,
-            capiba_core::privacy::MIN_SIGNAL_DISCLOSURE_K,
+            crit,
+            Some("municipality"),
         );
         children.push(RegionDrilldownChildOut {
             municipality_id: mid,
@@ -1117,7 +1624,11 @@ pub fn get_region_drilldown_db(
             ibge_code: r.get_by_name("ibge_code")?,
             population: pop,
             metric_value_x10000: d.and_then(|x| x.metric_x10k),
-            open_critical_signals: d.map_or(0, |x| x.critical_signals),
+            open_critical_signals: if suppressed_small_cell {
+                None
+            } else {
+                Some(crit)
+            },
             depth: r.get_by_name("depth")?,
             suppressed_small_cell,
         });
@@ -1129,7 +1640,7 @@ pub fn get_region_drilldown_db(
         region_name,
         region_level,
         valid_year,
-        metric_code: metric_code.to_owned(),
+        metric_code: spec.metric_code.to_owned(),
         rollup,
         children,
     }))
@@ -1183,12 +1694,12 @@ mod tests {
             )?;
             tx.execute(
                 "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
-                 VALUES ('ter_mun_a', 'cobertura_esgotamento', 600000, 'ppm', 2025, 'snis', ?1)",
+                 VALUES ('ter_mun_a', 'saneamento_adequado_pct', 600000, '%', 2025, 'snis', ?1)",
                 &[SqlParam::from(now)],
             )?;
             tx.execute(
                 "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
-                 VALUES ('ter_mun_b', 'cobertura_esgotamento', 200000, 'ppm', 2025, 'snis', ?1)",
+                 VALUES ('ter_mun_b', 'saneamento_adequado_pct', 200000, '%', 2025, 'snis', ?1)",
                 &[SqlParam::from(now)],
             )?;
             Ok(())
@@ -1222,11 +1733,36 @@ mod tests {
             .expect("seed ibge_macro_5");
         assert!(inserted >= 4);
 
+        // Plan B macroregions must have parent_id = NULL in territories
+        let macro_parent: Option<String> = db
+            .query_opt(
+                "SELECT parent_id FROM territories WHERE id = 'ter_reg_macro_ne'",
+                &[],
+            )
+            .expect("query macro parent")
+            .and_then(|r| r.get_by_name::<Option<String>>("parent_id").ok())
+            .flatten();
+        assert_eq!(macro_parent, None);
+
+        // Reject unknown / ordinal metrics
+        assert!(
+            recompute_regional_rollups_from_leaves_db(
+                &db,
+                DEFAULT_MACROREGION_MESH_ID,
+                2025,
+                "capag_nota_score",
+                true,
+                None,
+                Some(0),
+            )
+            .is_err()
+        );
+
         let snaps = recompute_regional_rollups_from_leaves_db(
             &db,
             DEFAULT_MACROREGION_MESH_ID,
             2025,
-            "cobertura_esgotamento",
+            "saneamento_adequado_pct",
             true,
             None,
             Some(0),
@@ -1239,13 +1775,14 @@ mod tests {
         assert_eq!(ne_snap.n_known, 2);
         assert!(ne_snap.is_provisional);
         assert!(ne_snap.ratio_ppm.is_some());
+        assert!(!ne_snap.data_epoch_sha256.is_empty());
 
         let drill = get_region_drilldown_db(
             &db,
             DEFAULT_MACROREGION_MESH_ID,
             "ter_reg_macro_ne",
             2025,
-            "cobertura_esgotamento",
+            "saneamento_adequado_pct",
         )
         .expect("drilldown")
         .expect("some drilldown");
@@ -1256,5 +1793,244 @@ mod tests {
             .find(|c| c.municipality_id == "ter_mun_b")
             .expect("Exu");
         assert!(exu.suppressed_small_cell);
+        assert_eq!(exu.open_critical_signals, None);
+        let recife = drill
+            .children
+            .iter()
+            .find(|c| c.municipality_id == "ter_mun_a")
+            .expect("Recife");
+        assert!(recife.suppressed_small_cell); // k = 0 < 5 fails closed
+        assert_eq!(recife.open_critical_signals, None);
+    }
+
+    #[test]
+    fn p0_regional_scales_lpa2v_logged_filter_frost_protection_and_topo_algedonia() {
+        let db = CivicSqlDb::open_sqlite(std::path::Path::new(":memory:")).expect("open mem db");
+        db.init_schema().expect("init schema");
+        let now = "2026-01-01T00:00:00Z";
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                 ('br', NULL, 'country', 'Brasil', '0', '{}', ?1),
+                 ('br-pe', 'br', 'state', 'Pernambuco', '26', '{}', ?1),
+                 ('br-ba', 'br', 'state', 'Bahia', '29', '{}', ?1),
+                 ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '{}', ?1),
+                 ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', '{}', ?1),
+                 ('br-ba-salvador', 'br-ba', 'municipality', 'Salvador', '2927408', '{}', ?1),
+                 ('br-mt-boa-esperanca-do-norte', 'br-pe', 'municipality', 'Boa Esperança do Norte', '5101837', '{}', ?1),
+                 ('ter_rgi_ime_260001', NULL, 'immediate_region', 'RGI Recife', '260001', '{}', ?1)",
+                &[SqlParam::from(now)],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, active, can_receive_direct_dispatch, sla_days, created_at)
+                 VALUES ('au-pe', 'Gov PE', 'executive', 'executive_head', 'state', 1, 1, 15, ?1)",
+                &[SqlParam::from(now)],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                 ('br-pe-recife', 'populacao_total', 15000000000, 'hab', 2024, 'ibge', ?1),
+                 ('br-pe-olinda', 'populacao_total', 4000000000, 'hab', 2024, 'ibge', ?1),
+                 ('br-ba-salvador', 'populacao_total', 25000000000, 'hab', 2024, 'ibge', ?1),
+                 ('br-mt-boa-esperanca-do-norte', 'populacao_total', 60000000, 'hab', 2024, 'ibge', ?1),
+                 ('br-pe-recife', 'idhm', 8000, 'indice_0_1', 2024, 'pnud', ?1),
+                 ('br-pe-olinda', 'idhm', 7500, 'indice_0_1', 2024, 'pnud', ?1),
+                 ('br-ba-salvador', 'idhm', 7600, 'indice_0_1', 2024, 'pnud', ?1),
+                 ('br-mt-boa-esperanca-do-norte', 'idhm', 6000, 'indice_0_1', 2024, 'pnud', ?1)",
+                &[SqlParam::from(now)],
+            )?;
+            // Solitary 'logged' report in Recife MUST NOT trigger vital collapse
+            tx.execute(
+                "INSERT INTO algedonic_signals (
+                    id, protocol_code, territory_id, policy_domain_code, demand_nature,
+                    federative_sphere, primary_authority_unit_id, severity, summary,
+                    reporter_pseudonym_hash, trust_tier, created_at, updated_at
+                 ) VALUES (
+                    'sig-logged-1', 'CAP-2026-LOG1', 'br-pe-recife', 'saude', 'service_or_infrastructure_gap',
+                    'municipal', 'au-pe', 5, 'Relato solitário logged', 'h1', 'logged', ?1, ?1
+                 )",
+                &[SqlParam::from(now)],
+            )?;
+            // Corroborated severity>=4 signals in Olinda (pop >= 5k, k >= 5 -> visible in drilldown!)
+            for i in 0..5 {
+                tx.execute(
+                    "INSERT INTO algedonic_signals (
+                        id, protocol_code, territory_id, policy_domain_code, demand_nature,
+                        federative_sphere, primary_authority_unit_id, severity, summary,
+                        reporter_pseudonym_hash, trust_tier, created_at, updated_at
+                     ) VALUES (?1, ?2, 'br-pe-olinda', 'saude', 'service_or_infrastructure_gap',
+                        'municipal', 'au-pe', 4, 'Crise confirmada', ?3, 'corroborated', ?4, ?4)",
+                    &[
+                        SqlParam::from(format!("sig-corr-{i}")),
+                        SqlParam::from(format!("CAP-2026-COR{i}")),
+                        SqlParam::from(format!("hc-{i}")),
+                        SqlParam::from(now),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed");
+
+        assert_eq!(uf_id_to_macroregion_id("br-pe"), Some("ter_reg_macro_ne"));
+        let macro_edges = seed_macroregions_and_mesh_db(&db, None, Some("2020-01-01"))
+            .expect("seed macro with br / br-*");
+        assert!(macro_edges >= 4);
+
+        // Add RGI Recife -> Recife & Olinda inside ibge_2017 mesh
+        upsert_regional_mesh_db(
+            &db,
+            &RegionalMeshSeed {
+                mesh_id: String::from("ibge_2017"),
+                mesh_kind: String::from("ibge_regional_division"),
+                vintage_year: 2017,
+                valid_from: String::from("2020-01-01"),
+                valid_to: None,
+                is_exact_partition: true,
+                source_name: String::from("test"),
+            },
+            &[
+                RegionalMembershipSeed {
+                    parent_territory_id: String::from("br-pe"),
+                    child_territory_id: String::from("ter_rgi_ime_260001"),
+                    valid_from: String::from("2020-01-01"),
+                    valid_to: None,
+                    source_sha256: String::new(),
+                },
+                RegionalMembershipSeed {
+                    parent_territory_id: String::from("ter_rgi_ime_260001"),
+                    child_territory_id: String::from("br-pe-recife"),
+                    valid_from: String::from("2020-01-01"),
+                    valid_to: None,
+                    source_sha256: String::new(),
+                },
+                RegionalMembershipSeed {
+                    parent_territory_id: String::from("ter_rgi_ime_260001"),
+                    child_territory_id: String::from("br-pe-olinda"),
+                    valid_from: String::from("2020-01-01"),
+                    valid_to: None,
+                    source_sha256: String::new(),
+                },
+            ],
+        )
+        .expect("seed ibge_2017");
+
+        // Compute RGI rollup first, then ibge_macro_5 in topological order
+        let rgi_snaps = recompute_regional_rollups_from_leaves_db(
+            &db,
+            "ibge_2017",
+            2024,
+            "idhm",
+            false,
+            Some("frost-manifest-rgi"),
+            Some(10),
+        )
+        .expect("recompute ibge_2017 idhm");
+        let rgi_snap = rgi_snaps
+            .iter()
+            .find(|s| s.territory_id == "ter_rgi_ime_260001")
+            .expect("RGI snap");
+        // idhm 0.800 (Recife) + 0.750 (Olinda) -> scaled by 10_000 -> ~789_473 ppm (NOT 0.78%!)
+        let ratio = rgi_snap.ratio_ppm.expect("idhm ratio");
+        assert!(ratio > 750_000 && ratio < 810_000, "unexpected idhm ratio_ppm: {ratio}");
+        // Olinda corroborated signals triggered algedonic_global on RGI; Recife's solitary 'logged' did NOT
+        assert!(rgi_snap.algedonic_global);
+        // LPA2v: mu > 0 (favorable from known IDHM) and lambda > 0 (collapse in Olinda)
+        assert!(rgi_snap.lpa2v_mu > 500_000);
+        assert!(rgi_snap.lpa2v_lambda > 0);
+
+        // Provisional recompute MUST NOT downgrade sealed FROST snapshot on same manifest
+        let rgi_prov_retry = recompute_regional_rollups_from_leaves_db(
+            &db,
+            "ibge_2017",
+            2024,
+            "idhm",
+            true,
+            None,
+            Some(0),
+        )
+        .expect("retry provisional");
+        let rgi_after = rgi_prov_retry
+            .iter()
+            .find(|s| s.territory_id == "ter_rgi_ime_260001")
+            .expect("RGI after retry");
+        assert!(!rgi_after.is_provisional, "sealed FROST snapshot must not downgrade");
+        assert_eq!(
+            rgi_after.synced_frost_manifest_sha256.as_deref(),
+            Some("frost-manifest-rgi")
+        );
+
+        // ibge_macro_5 sees Boa Esperança do Norte (5101837) as pre-emancipation in 2024 (< 2025)
+        // and propagates algedonic_rgi_cluster to Pernambuco
+        let macro_snaps = recompute_regional_rollups_from_leaves_db(
+            &db,
+            DEFAULT_MACROREGION_MESH_ID,
+            2024,
+            "idhm",
+            true,
+            None,
+            Some(0),
+        )
+        .expect("recompute macro_5 idhm");
+        let pe_snap = macro_snaps
+            .iter()
+            .find(|s| s.territory_id == "br-pe")
+            .expect("PE snap");
+        assert_eq!(pe_snap.n_not_askable, 1, "5101837 must be pre-emancipation in 2024");
+        assert!(pe_snap.algedonic_rgi_cluster, "PE must observe RGI algedonic cluster");
+
+        // Drilldown exposes exact count when pop >= 5k and k >= 5 (Olinda=5), suppresses when k < 5 (Recife=0)
+        let drill = get_region_drilldown_db(&db, "ibge_2017", "ter_rgi_ime_260001", 2024, "idhm")
+            .expect("drill")
+            .expect("some");
+        let olinda = drill
+            .children
+            .iter()
+            .find(|c| c.municipality_id == "br-pe-olinda")
+            .expect("olinda");
+        assert!(!olinda.suppressed_small_cell);
+        assert_eq!(olinda.open_critical_signals, Some(5));
+        let recife = drill
+            .children
+            .iter()
+            .find(|c| c.municipality_id == "br-pe-recife")
+            .expect("recife");
+        assert!(recife.suppressed_small_cell);
+        assert_eq!(recife.open_critical_signals, None);
+
+        // MTE Lista Suja with provenance 'measured_zero' yields Known(0) instead of ApplicableUnknown
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territory_data_provenance (
+                    territory_id, axis_code, source_code, source_label, status,
+                    reference_year, records_count, checked_at
+                 ) VALUES
+                    ('br-pe-recife', 'E', 'mte_lista_suja', 'MTE', 'measured_zero', 2024, 0, ?1),
+                    ('br-pe-olinda', 'E', 'mte_lista_suja', 'MTE', 'ingested', 2024, 2, ?1)",
+                &[SqlParam::from(now)],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+                 VALUES ('br-pe-olinda', 'mte_lista_suja_empregadores_total', 20000, 'count', 2024, 'mte', ?1)",
+                &[SqlParam::from(now)],
+            )?;
+            Ok(())
+        })
+        .expect("seed mte");
+        let mte_snaps = recompute_regional_rollups_from_leaves_db(
+            &db,
+            "ibge_2017",
+            2024,
+            "mte_lista_suja_empregadores_total",
+            true,
+            None,
+            Some(0),
+        )
+        .expect("mte rollup");
+        let mte_rgi = mte_snaps
+            .iter()
+            .find(|s| s.territory_id == "ter_rgi_ime_260001")
+            .expect("mte rgi");
+        assert_eq!(mte_rgi.n_known, 2);
+        assert_eq!(mte_rgi.num_sum_text, "2");
     }
 }

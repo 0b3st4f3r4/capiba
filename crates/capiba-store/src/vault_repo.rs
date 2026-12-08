@@ -4,6 +4,7 @@
 
 use capiba_core::sha256::sha256_hex;
 use chrono::{Duration, Utc};
+use rand::RngCore;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,6 +38,8 @@ pub struct VaultSealReceiptOut {
     pub evidence_sha256: String,
     pub territory_id: Option<String>,
     pub territory_commitment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_salt_hex: Option<String>,
     pub blinded: bool,
     pub category: String,
     pub sealing_pubkey_hex: String,
@@ -83,6 +86,62 @@ pub fn temporal_vault_sealing_message(
         category,
         nonce
     )
+}
+
+/// Canonical v2 sealing message binding `protective_mode` into the citizen Ed25519 signature
+/// to prevent MITM downgrade of `protective_mode: true -> false`.
+pub fn temporal_vault_sealing_message_v2(
+    evidence_sha256: &str,
+    territory_id: Option<&str>,
+    category: &str,
+    nonce: &str,
+    protective_mode: bool,
+) -> String {
+    format!(
+        "capiba:vault:v2|{}|{}|{}|{}|{}",
+        evidence_sha256,
+        territory_id.unwrap_or(""),
+        category,
+        nonce,
+        if protective_mode { 1 } else { 0 }
+    )
+}
+
+pub(crate) fn verify_vault_sealing_signature(
+    norm_pk: &str,
+    norm_sig: &str,
+    norm_sha: &str,
+    clean_terr: Option<&str>,
+    clean_cat: &str,
+    clean_nonce: &str,
+    protective_mode: bool,
+) -> bool {
+    let v2_msg = temporal_vault_sealing_message_v2(
+        norm_sha,
+        clean_terr,
+        clean_cat,
+        clean_nonce,
+        protective_mode,
+    );
+    if verify_ed25519_strict_hex(norm_pk, v2_msg.as_bytes(), norm_sig) {
+        return true;
+    }
+    if !protective_mode {
+        let v1_msg =
+            temporal_vault_sealing_message(norm_sha, clean_terr, clean_cat, clean_nonce);
+        return verify_ed25519_strict_hex(norm_pk, v1_msg.as_bytes(), norm_sig);
+    }
+    false
+}
+
+pub(crate) fn generate_vault_seal_salt_hex() -> String {
+    let mut salt = [0_u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    hex::encode(salt)
+}
+
+pub(crate) fn compute_territory_commitment_v2(tid: &str, seal_salt_hex: &str) -> String {
+    sha256_hex(format!("capiba:vault-terr:v2|{tid}|{seal_salt_hex}").as_bytes())
 }
 
 pub(crate) fn validate_sha256_hex(raw: &str) -> StoreResult<String> {
@@ -134,14 +193,15 @@ pub fn seal_temporal_vault_evidence(
 
     let norm_pk = input.sealing_pubkey_hex.trim().to_ascii_lowercase();
     let norm_sig = input.sealing_signature_hex.trim().to_ascii_lowercase();
-    let sealing_msg = temporal_vault_sealing_message(
+    if !verify_vault_sealing_signature(
+        &norm_pk,
+        &norm_sig,
         &norm_sha,
         clean_terr.as_deref(),
         &clean_cat,
         &clean_nonce,
-    );
-
-    if !verify_ed25519_strict_hex(&norm_pk, sealing_msg.as_bytes(), &norm_sig) {
+        input.protective_mode,
+    ) {
         return Err(StoreError::Auth {
             status: 401,
             message: String::from("Assinatura Ed25519 de selagem no cofre inválida."),
@@ -151,15 +211,17 @@ pub fn seal_temporal_vault_evidence(
     let tx = conn.transaction()?;
 
     let mut territory_pop_opt: Option<i64> = None;
+    let mut territory_level_opt: Option<String> = None;
     if let Some(ref tid) = clean_terr {
-        let exists: Option<String> = tx
-            .query_row("SELECT id FROM territories WHERE id = ?1", [tid], |r| r.get(0))
+        let level_opt: Option<String> = tx
+            .query_row("SELECT level FROM territories WHERE id = ?1", [tid], |r| r.get(0))
             .optional()?;
-        if exists.is_none() {
+        let Some(level) = level_opt else {
             return Err(StoreError::NotFound(format!(
                 "Território inexistente: {tid}"
             )));
-        }
+        };
+        territory_level_opt = Some(level);
         let pop_x10k: Option<i64> = tx
             .query_row(
                 "SELECT ti.metric_value_x10000
@@ -175,16 +237,22 @@ pub fn seal_temporal_vault_evidence(
     }
 
     let should_blind = input.protective_mode
-        || capiba_core::privacy::requires_small_cell_suppression(
-            territory_pop_opt,
-            capiba_core::privacy::MIN_SIGNAL_DISCLOSURE_K,
-        );
-    let territory_commitment = if should_blind {
-        clean_terr.as_ref().map(|tid| {
-            sha256_hex(format!("capiba:vault-terr:v1|{tid}|{clean_nonce}").as_bytes())
-        })
+        || (clean_terr.is_some()
+            && capiba_core::privacy::requires_small_cell_suppression_for_level(
+                territory_pop_opt,
+                capiba_core::privacy::MIN_SIGNAL_DISCLOSURE_K,
+                territory_level_opt.as_deref(),
+            ));
+    let (territory_commitment, seal_salt_hex) = if should_blind {
+        if let Some(ref tid) = clean_terr {
+            let salt_hex = generate_vault_seal_salt_hex();
+            let commitment = compute_territory_commitment_v2(tid, &salt_hex);
+            (Some(commitment), Some(salt_hex))
+        } else {
+            (None, None)
+        }
     } else {
-        None
+        (None, None)
     };
     let persisted_terr: Option<String> = if should_blind { None } else { clean_terr };
 
@@ -272,6 +340,7 @@ pub fn seal_temporal_vault_evidence(
         evidence_sha256: norm_sha,
         territory_id: persisted_terr,
         territory_commitment,
+        seal_salt_hex,
         blinded: should_blind,
         category: clean_cat,
         sealing_pubkey_hex: norm_pk,
@@ -586,5 +655,139 @@ mod tests {
         assert!(ver.valid);
         assert!(ver.fields_consistent);
         assert!(ver.ledger_present);
+    }
+
+    #[test]
+    fn vault_v2_blocks_protective_mode_downgrade_blinds_submunicipal_and_uses_csprng_salt() {
+        let mut conn = crate::db::open_connection(std::path::Path::new(":memory:")).expect("mem");
+        crate::db::init_schema(&conn).expect("schema");
+        let now = "2026-01-01T00:00:00Z";
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                ('br-pe-recife', NULL, 'municipality', 'Recife', '2611606', '{}', '2026-01-01T00:00:00Z'),
+                ('br-pe-recife-ibura', 'br-pe-recife', 'neighborhood', 'Ibura', NULL, '{}', '2026-01-01T00:00:00Z');
+             INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+             VALUES ('br-pe-recife', 'populacao_total', 15000000000, 'hab', 2025, 'ibge', '2026-01-01T00:00:00Z');",
+        )
+        .expect("seed");
+        let _ = now;
+
+        let kp = HybridKeypair::from_seed_material("test-vault-v2-seed").expect("kp");
+        let sk = SigningKey::from_bytes(&[88_u8; 32]);
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let ev_sha = "e".repeat(64);
+
+        // 1. v2 signature signed with protective_mode = true
+        let msg_v2_prot = temporal_vault_sealing_message_v2(
+            &ev_sha,
+            Some("br-pe-recife"),
+            "retaliacao_ameaca",
+            "nonce-v2-1",
+            true,
+        );
+        let sig_prot = hex::encode(sk.sign(msg_v2_prot.as_bytes()).to_bytes());
+
+        // MITM flips protective_mode -> false: MUST FAIL 401
+        let err_mitm = seal_temporal_vault_evidence(
+            &mut conn,
+            &kp,
+            &SealVaultInput {
+                evidence_sha256: ev_sha.clone(),
+                territory_id: Some(String::from("br-pe-recife")),
+                category: String::from("retaliacao_ameaca"),
+                sealing_pubkey_hex: pk_hex.clone(),
+                sealing_signature_hex: sig_prot.clone(),
+                nonce: String::from("nonce-v2-1"),
+                protective_mode: false,
+            },
+        );
+        assert!(err_mitm.is_err(), "MITM downgrade protective_mode true->false must fail");
+
+        // Legacy v1 signature with protective_mode = true MUST FAIL
+        let msg_v1 = temporal_vault_sealing_message(
+            &ev_sha,
+            Some("br-pe-recife"),
+            "retaliacao_ameaca",
+            "nonce-v2-1",
+        );
+        let sig_v1 = hex::encode(sk.sign(msg_v1.as_bytes()).to_bytes());
+        assert!(
+            seal_temporal_vault_evidence(
+                &mut conn,
+                &kp,
+                &SealVaultInput {
+                    evidence_sha256: ev_sha.clone(),
+                    territory_id: Some(String::from("br-pe-recife")),
+                    category: String::from("retaliacao_ameaca"),
+                    sealing_pubkey_hex: pk_hex.clone(),
+                    sealing_signature_hex: sig_v1,
+                    nonce: String::from("nonce-v2-1"),
+                    protective_mode: true,
+                },
+            )
+            .is_err(),
+            "legacy v1 must be rejected when protective_mode == true"
+        );
+
+        // Valid protective_mode = true with v2 signature succeeds, returns CSPRNG seal_salt_hex,
+        // and NEVER persists seal_salt_hex in audit_ledger or receipt_json
+        let receipt = seal_temporal_vault_evidence(
+            &mut conn,
+            &kp,
+            &SealVaultInput {
+                evidence_sha256: ev_sha.clone(),
+                territory_id: Some(String::from("br-pe-recife")),
+                category: String::from("retaliacao_ameaca"),
+                sealing_pubkey_hex: pk_hex.clone(),
+                sealing_signature_hex: sig_prot,
+                nonce: String::from("nonce-v2-1"),
+                protective_mode: true,
+            },
+        )
+        .expect("v2 protective seal succeeds");
+        assert!(receipt.blinded);
+        assert!(receipt.territory_id.is_none());
+        let salt_hex = receipt.seal_salt_hex.as_ref().expect("seal_salt_hex returned");
+        assert_eq!(salt_hex.len(), 64);
+        assert_eq!(
+            receipt.territory_commitment.as_deref(),
+            Some(compute_territory_commitment_v2("br-pe-recife", salt_hex).as_str())
+        );
+        assert!(!receipt.receipt_json.contains(salt_hex));
+        let ledger_payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM audit_ledger WHERE entity_id = ?1",
+                [&receipt.seal_id],
+                |r| r.get(0),
+            )
+            .expect("ledger row");
+        assert!(!ledger_payload.contains(salt_hex));
+
+        // 2. Submunicipal neighborhood forces should_blind = true even when protective_mode = false
+        let msg_v2_sub = temporal_vault_sealing_message_v2(
+            &ev_sha,
+            Some("br-pe-recife-ibura"),
+            "saneamento",
+            "nonce-v2-2",
+            false,
+        );
+        let sig_sub = hex::encode(sk.sign(msg_v2_sub.as_bytes()).to_bytes());
+        let sub_receipt = seal_temporal_vault_evidence(
+            &mut conn,
+            &kp,
+            &SealVaultInput {
+                evidence_sha256: ev_sha,
+                territory_id: Some(String::from("br-pe-recife-ibura")),
+                category: String::from("saneamento"),
+                sealing_pubkey_hex: pk_hex,
+                sealing_signature_hex: sig_sub,
+                nonce: String::from("nonce-v2-2"),
+                protective_mode: false,
+            },
+        )
+        .expect("submunicipal seal");
+        assert!(sub_receipt.blinded);
+        assert!(sub_receipt.territory_id.is_none());
+        assert!(sub_receipt.seal_salt_hex.is_some());
     }
 }

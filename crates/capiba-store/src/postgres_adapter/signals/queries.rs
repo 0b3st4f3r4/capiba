@@ -69,10 +69,10 @@ pub(crate) async fn pg_list_signals_page_filtered<C: GenericClient + Sync>(
         owned_str.push(tid.to_owned());
         slots.push(BindSlot::Str(owned_str.len() - 1));
         clauses.push(format!(
-            "s.territory_id IN (WITH RECURSIVE territory_subtree(id) AS (
-                SELECT id FROM territories WHERE id = ${idx}
+            "s.territory_id IN (WITH RECURSIVE territory_subtree(id, depth) AS (
+                SELECT id, 0 FROM territories WHERE id = ${idx}
                 UNION ALL
-                SELECT t2.id FROM territories t2 JOIN territory_subtree st ON t2.parent_id = st.id
+                SELECT t2.id, st.depth + 1 FROM territories t2 JOIN territory_subtree st ON t2.parent_id = st.id WHERE st.depth < 16
             ) SELECT id FROM territory_subtree)"
         ));
     }
@@ -305,6 +305,7 @@ pub(super) async fn pg_resolve_municipality_id<C: GenericClient + Sync>(
                 UNION ALL
                 SELECT t.id, t.parent_id, t.level, a.depth + 1
                 FROM territories t JOIN ancestry a ON t.id = a.parent_id
+                WHERE a.depth < 16
              )
              SELECT id FROM ancestry WHERE level = 'municipality' ORDER BY depth ASC LIMIT 1",
             &[&territory_id],
@@ -353,6 +354,9 @@ pub(super) async fn pg_get_mediated_entity_profile<C: GenericClient + Sync>(
         let contact_json: Value = serde_json::from_str(&contact_raw).unwrap_or_else(|_| json!({}));
         let pubkeys_hex = extract_entity_pubkeys_hex(pem_opt.as_deref(), &contact_json);
         let kind = classify_institutional_kind(Some(&org_type), &id, &name);
+        if kind == MediatedEntityKind::RegulatoryBody {
+            return Ok(None);
+        }
         let municipality_id = pg_resolve_municipality_id(client, &tid).await?;
         return Ok(Some(MediatedEntityProfileOut {
             entity_id: id,
@@ -380,12 +384,18 @@ pub(super) async fn pg_get_mediated_entity_profile<C: GenericClient + Sync>(
         let unit_kind: String = row.get(2);
         let active_i: i32 = row.get(3);
         let channels_raw: String = row.get(4);
-        let kind = classify_institutional_kind(Some(&unit_kind), &id, &name);
+        let hint = if unit_kind == "rights_or_policy_council" {
+            "policy_council"
+        } else {
+            unit_kind.as_str()
+        };
+        let kind = classify_institutional_kind(Some(hint), &id, &name);
         if !matches!(
             kind,
             MediatedEntityKind::Suas
                 | MediatedEntityKind::ConselhoTutelar
                 | MediatedEntityKind::ExternalGuarantor
+                | MediatedEntityKind::PolicyCouncil
         ) {
             return Ok(None);
         }
@@ -749,11 +759,11 @@ pub(super) async fn pg_find_similar_open_signals(store: &PostgresCivicStore, ter
         slots.push(ParamSlot::Str(str_vals.len() - 1));
         let p_fid = slots.len();
         clauses.push(format!(
-            "(s.facility_id = ${p_fid} OR s.territory_id IN (WITH RECURSIVE territory_subtree(id) AS (SELECT id FROM territories WHERE id = ${p_terr} UNION ALL SELECT t2.id FROM territories t2 JOIN territory_subtree st ON t2.parent_id = st.id) SELECT id FROM territory_subtree) OR s.territory_id = ANY(${p_anc}))"
+            "(s.facility_id = ${p_fid} OR s.territory_id IN (WITH RECURSIVE territory_subtree(id, depth) AS (SELECT id, 0 FROM territories WHERE id = ${p_terr} UNION ALL SELECT t2.id, st.depth + 1 FROM territories t2 JOIN territory_subtree st ON t2.parent_id = st.id WHERE st.depth < 16) SELECT id FROM territory_subtree) OR s.territory_id = ANY(${p_anc}))"
         ));
     } else {
         clauses.push(format!(
-            "(s.territory_id IN (WITH RECURSIVE territory_subtree(id) AS (SELECT id FROM territories WHERE id = ${p_terr} UNION ALL SELECT t2.id FROM territories t2 JOIN territory_subtree st ON t2.parent_id = st.id) SELECT id FROM territory_subtree) OR s.territory_id = ANY(${p_anc}))"
+            "(s.territory_id IN (WITH RECURSIVE territory_subtree(id, depth) AS (SELECT id, 0 FROM territories WHERE id = ${p_terr} UNION ALL SELECT t2.id, st.depth + 1 FROM territories t2 JOIN territory_subtree st ON t2.parent_id = st.id WHERE st.depth < 16) SELECT id FROM territory_subtree) OR s.territory_id = ANY(${p_anc}))"
         ));
     }
 

@@ -201,10 +201,10 @@ pub(super) async fn pg_compare_municipalities_port(store: &PostgresCivicStore, t
         let bundle = pg_compute_official_outcome_bundle(&client, &id).await?;
         let cnt_row = client
             .query_one(
-                "WITH RECURSIVE territory_subtree(id) AS (
-                    SELECT id FROM territories WHERE id = $1
+                "WITH RECURSIVE territory_subtree(id, depth) AS (
+                    SELECT id, 0 FROM territories WHERE id = $1
                     UNION ALL
-                    SELECT t.id FROM territories t JOIN territory_subtree s ON t.parent_id = s.id
+                    SELECT t.id, s.depth + 1 FROM territories t JOIN territory_subtree s ON t.parent_id = s.id WHERE s.depth < 16
                  )
                  SELECT
                     (SELECT COUNT(*)::BIGINT FROM public_contracts WHERE territory_id IN (SELECT id FROM territory_subtree)),
@@ -548,7 +548,7 @@ pub(super) async fn pg_list_reputation_rankings_port(store: &PostgresCivicStore,
                 let p = bind.len();
                 sql.push_str(&format!(
                     " AND EXISTS (SELECT 1 FROM authority_territories at2 WHERE at2.authority_unit_id = u.id AND (
-                        at2.territory_id IN (WITH RECURSIVE ts(id) AS (SELECT id FROM territories WHERE id = ${p} UNION ALL SELECT t.id FROM territories t JOIN ts s ON t.parent_id = s.id) SELECT id FROM ts)
+                        at2.territory_id IN (WITH RECURSIVE ts(id, depth) AS (SELECT id, 0 FROM territories WHERE id = ${p} UNION ALL SELECT t.id, s.depth + 1 FROM territories t JOIN ts s ON t.parent_id = s.id WHERE s.depth < 16) SELECT id FROM ts)
                         OR at2.territory_id IN (WITH RECURSIVE ta(id, parent_id, depth) AS (SELECT id, parent_id, 0 FROM territories WHERE id = ${p} UNION ALL SELECT t.id, t.parent_id, a.depth + 1 FROM territories t JOIN ta a ON t.id = a.parent_id WHERE a.depth < 16) SELECT id FROM ta)
                     ))"
                 ));
@@ -621,7 +621,7 @@ pub(super) async fn pg_list_reputation_rankings_port(store: &PostgresCivicStore,
                 bind.push(scope_id.to_owned());
                 let p = bind.len();
                 clauses.push(format!(
-                    "f.territory_id IN (WITH RECURSIVE ts(id) AS (SELECT id FROM territories WHERE id = ${p} UNION ALL SELECT t2.id FROM territories t2 JOIN ts s ON t2.parent_id = s.id) SELECT id FROM ts)"
+                    "f.territory_id IN (WITH RECURSIVE ts(id, depth) AS (SELECT id, 0 FROM territories WHERE id = ${p} UNION ALL SELECT t2.id, s.depth + 1 FROM territories t2 JOIN ts s ON t2.parent_id = s.id WHERE s.depth < 16) SELECT id FROM ts)"
                 ));
             }
             if let Some(ref ql) = q_like {
@@ -686,7 +686,7 @@ pub(super) async fn pg_list_reputation_rankings_port(store: &PostgresCivicStore,
                 snap_bind.push(scope_id.to_owned());
                 let p = snap_bind.len();
                 snap_sql.push_str(&format!(
-                    " AND territory_id IN (WITH RECURSIVE ts(id) AS (SELECT id FROM territories WHERE id = ${p} UNION ALL SELECT t.id FROM territories t JOIN ts s ON t.parent_id = s.id) SELECT id FROM ts)"
+                    " AND territory_id IN (WITH RECURSIVE ts(id, depth) AS (SELECT id, 0 FROM territories WHERE id = ${p} UNION ALL SELECT t.id, s.depth + 1 FROM territories t JOIN ts s ON t.parent_id = s.id WHERE s.depth < 16) SELECT id FROM ts)"
                 ));
             }
             if let Some(ref ql) = q_like {
@@ -733,7 +733,7 @@ pub(super) async fn pg_list_reputation_rankings_port(store: &PostgresCivicStore,
                     bind.push(scope_id.to_owned());
                     let p = bind.len();
                     sql.push_str(&format!(
-                        " AND id IN (WITH RECURSIVE ts(id) AS (SELECT id FROM territories WHERE id = ${p} UNION ALL SELECT t.id FROM territories t JOIN ts s ON t.parent_id = s.id) SELECT id FROM ts)"
+                        " AND id IN (WITH RECURSIVE ts(id, depth) AS (SELECT id, 0 FROM territories WHERE id = ${p} UNION ALL SELECT t.id, s.depth + 1 FROM territories t JOIN ts s ON t.parent_id = s.id WHERE s.depth < 16) SELECT id FROM ts)"
                     ));
                 } else {
                     sql.push_str(

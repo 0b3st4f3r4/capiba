@@ -1465,7 +1465,10 @@ fn temporal_vault_seal_verify_tamper_detection_and_nonce_replay() {
     )
     .expect("seal vault");
     assert_eq!(receipt.evidence_sha256, evidence_sha256);
-    assert_eq!(receipt.territory_id.as_deref(), Some("recife-bairro-ibura"));
+    assert!(receipt.blinded);
+    assert_eq!(receipt.territory_id, None);
+    assert!(receipt.territory_commitment.is_some());
+    assert!(receipt.seal_salt_hex.is_some());
     assert!(verify_chain(&conn).expect("chain").valid);
 
     let verified = verify_temporal_vault_seal(&conn, &kp, &receipt.seal_id).expect("verify");
