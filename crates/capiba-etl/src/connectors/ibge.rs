@@ -23,6 +23,8 @@ use crate::common::http::{build_http_client, get_bytes_with_retry};
 use crate::common::provenance::OfficialFetchOutcome;
 
 pub const IBGE_DIVISIONS_FILE: &str = "ibge_divisions.json";
+pub const IBGE_REGIONS_2017_FILE: &str = "ibge_regions_2017.json";
+pub const DEFAULT_REGIONAL_ROLLUP_METRIC: &str = "saneamento_adequado_pct";
 pub const IBGE_9514_ALL_URL: &str = "https://servicodados.ibge.gov.br/api/v3/agregados/9514/periodos/2022/variaveis/93?localidades=N6[all]&classificacao=2[6794]|287[93070,93084,93085,6572,6573,6574,6557,6558,6559,6560]|286[113635]";
 pub const IBGE_9514_SENIOR_URL: &str = "https://servicodados.ibge.gov.br/api/v3/agregados/9514/periodos/2022/variaveis/93?localidades=N6[all]&classificacao=2[6794]|287[100362,93096,93097,93098,49108,49109,60040,60041,6653]|286[113635]";
 const IBGE_BAIRROS_ZIP_URL: &str = "https://ftp.ibge.gov.br/Censos/Censo_Demografico_2022/Agregados_por_Setores_Censitarios/Agregados_por_Bairro_csv/Agregados_por_bairros_basico_BR_20260520.zip";
@@ -1078,12 +1080,18 @@ mod tests {
                         ('br-pe-olinda', 'ter_uf_pe', 'municipality', 'Olinda', '2609600', '2026-01-01T00:00:00Z')",
                 &[],
             )?;
+            // Seed a legacy polluted Plan B node to ensure re-sync heals parent_id back to NULL.
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
+                 VALUES ('ter_rgi_int_2601', 'ter_uf_pe', 'intermediate_region', 'Recife (Legacy)', '2601', '{}', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
             tx.execute(
                 "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
-                 VALUES ('br-pe-recife', 'populacao_total', 15000000000, 'hab', 2025, 'ibge', '2026-01-01T00:00:00Z'),
-                        ('br-pe-olinda', 'populacao_total', 3800000000, 'hab', 2025, 'ibge', '2026-01-01T00:00:00Z'),
-                        ('br-pe-recife', 'cobertura_esgotamento', 700000, 'ppm', 2025, 'snis', '2026-01-01T00:00:00Z'),
-                        ('br-pe-olinda', 'cobertura_esgotamento', 500000, 'ppm', 2025, 'snis', '2026-01-01T00:00:00Z')",
+                 VALUES ('br-pe-recife', 'populacao_total', 15000000000, 'hab', 2022, 'ibge', '2026-01-01T00:00:00Z'),
+                        ('br-pe-olinda', 'populacao_total', 3800000000, 'hab', 2022, 'ibge', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'saneamento_adequado_pct', 700000, '%', 2022, 'ibge_censo', '2026-01-01T00:00:00Z'),
+                        ('br-pe-olinda', 'saneamento_adequado_pct', 500000, '%', 2022, 'ibge_censo', '2026-01-01T00:00:00Z')",
                 &[],
             )?;
             Ok(())
@@ -1106,14 +1114,242 @@ mod tests {
                 intermediate_name: String::from("Recife (Intermediária)"),
             },
         ];
-        let rep = sync_ibge_regional_meshes_db(&db, Some(&rgi), 2025).expect("sync meshes");
+        // valid_year = 0 automatically resolves MAX(reference_year) = 2022 for saneamento_adequado_pct
+        let rep = sync_ibge_regional_meshes_db(&db, Some(&rgi), 0).expect("sync meshes");
         assert!(rep.macro_edges >= 4);
-        assert!(rep.ibge_2017_edges >= 3);
+        assert_eq!(rep.ibge_2017_edges, 3);
         assert!(rep.rollups_computed >= 2);
+
+        // Plan A x Plan B isolation: intermediate_region & immediate_region MUST have parent_id IS NULL in territories
+        let int_parent = db
+            .query_opt(
+                "SELECT parent_id, name FROM territories WHERE id = 'ter_rgi_int_2601' AND level = 'intermediate_region'",
+                &[],
+            )
+            .expect("query int")
+            .expect("int row");
+        assert_eq!(int_parent.get_opt_string(0).expect("opt"), None);
+        assert_eq!(
+            int_parent.get_string(1).expect("name"),
+            "Recife (Intermediária)"
+        );
+
+        let ime_parent = db
+            .query_opt(
+                "SELECT parent_id FROM territories WHERE id = 'ter_rgi_ime_260001' AND level = 'immediate_region'",
+                &[],
+            )
+            .expect("query ime")
+            .expect("ime row");
+        assert_eq!(ime_parent.get_opt_string(0).expect("opt"), None);
+
+        // Analytical hierarchy lives strictly in territory_memberships & territory_closure under mesh_id = 'ibge_2017'
+        let mem_count = db
+            .query_opt(
+                "SELECT COUNT(*) FROM territory_memberships WHERE mesh_id = 'ibge_2017'",
+                &[],
+            )
+            .expect("mem count")
+            .expect("row")
+            .get_i64(0)
+            .expect("i64");
+        assert_eq!(mem_count, 3);
+
+        let closure_depth_2 = db
+            .query_opt(
+                "SELECT depth FROM territory_closure
+                 WHERE mesh_id = 'ibge_2017'
+                   AND ancestor_id = 'ter_rgi_int_2601'
+                   AND descendant_id = 'br-pe-recife'",
+                &[],
+            )
+            .expect("closure")
+            .expect("closure row")
+            .get_i64(0)
+            .expect("depth");
+        assert_eq!(closure_depth_2, 2);
+
+        // Default metric is saneamento_adequado_pct with resolved year 2022 (never cobertura_esgotamento)
+        let san_rollups = db
+            .query_opt(
+                "SELECT COUNT(*) FROM territory_rollup_snapshots
+                 WHERE metric_code = 'saneamento_adequado_pct' AND valid_year = 2022",
+                &[],
+            )
+            .expect("san rollups")
+            .expect("row")
+            .get_i64(0)
+            .expect("i64");
+        assert!(san_rollups >= 2);
+
+        let legacy_rollups = db
+            .query_opt(
+                "SELECT COUNT(*) FROM territory_rollup_snapshots
+                 WHERE metric_code = 'cobertura_esgotamento'",
+                &[],
+            )
+            .expect("legacy rollups")
+            .expect("row")
+            .get_i64(0)
+            .expect("i64");
+        assert_eq!(legacy_rollups, 0);
+    }
+
+    #[test]
+    fn loads_ibge_regions_2017_snapshot_normalized_and_raw_api_formats() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_ibge_regions_2017_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+        // Missing file -> None
+        assert!(load_ibge_regions_2017_snapshot(&tmp).is_none());
+
+        // 1) Raw IBGE_ALL_MUNICIPALITIES_URL JSON format
+        let raw_api_fixture = r#"[
+            {
+                "id": 2611606,
+                "nome": "Recife",
+                "regiao-imediata": {
+                    "id": 260001,
+                    "nome": "Recife",
+                    "regiao-intermediaria": {
+                        "id": 2601,
+                        "nome": "Recife"
+                    }
+                }
+            },
+            {
+                "id": "5101837",
+                "nome": "Boa Esperança do Norte",
+                "regiao-imediata": {
+                    "id": "510008",
+                    "nome": "Sorriso",
+                    "regiao-intermediaria": {
+                        "id": "5103",
+                        "nome": "Sinop"
+                    }
+                }
+            }
+        ]"#;
+        std::fs::write(tmp.join(IBGE_REGIONS_2017_FILE), raw_api_fixture).expect("write raw");
+        let parsed_raw = load_ibge_regions_2017_snapshot(&tmp).expect("load raw");
+        assert_eq!(parsed_raw.len(), 2);
+        assert_eq!(parsed_raw[0].municipality_ibge, "2611606");
+        assert_eq!(parsed_raw[0].immediate_ibge, "260001");
+        assert_eq!(parsed_raw[0].intermediate_ibge, "2601");
+        assert_eq!(parsed_raw[1].municipality_ibge, "5101837");
+        assert_eq!(parsed_raw[1].immediate_name, "Sorriso");
+        assert_eq!(parsed_raw[1].intermediate_name, "Sinop");
+
+        // 2) Normalized snapshot JSON roundtrip
+        save_ibge_regions_2017_snapshot(&tmp, &parsed_raw).expect("save normalized");
+        let parsed_norm = load_ibge_regions_2017_snapshot(&tmp).expect("load normalized");
+        assert_eq!(parsed_norm, parsed_raw);
+
+        // 3) Offline sync via static_dir
+        let db = CivicSqlDb::open_sqlite(std::path::Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', '0', '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'PE', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+        let rep = sync_ibge_regional_meshes_from_static_dir_db(&db, &tmp, 0)
+            .expect("sync from static_dir");
+        assert_eq!(rep.ibge_2017_edges, 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn loads_committed_official_ibge_regions_2017_snapshot() {
+        let static_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/static");
+        let entries = load_ibge_regions_2017_snapshot(&static_dir)
+            .expect("committed data/static/ibge_regions_2017.json must load");
+        assert_eq!(entries.len(), 5_571);
+        let immediate_ids: HashSet<&str> = entries
+            .iter()
+            .map(|e| e.immediate_ibge.as_str())
+            .collect();
+        let intermediate_ids: HashSet<&str> = entries
+            .iter()
+            .map(|e| e.intermediate_ibge.as_str())
+            .collect();
+        assert_eq!(immediate_ids.len(), 510);
+        assert_eq!(intermediate_ids.len(), 133);
+
+        let recife = entries
+            .iter()
+            .find(|e| e.municipality_ibge == "2611606")
+            .expect("Recife present");
+        assert_eq!(recife.immediate_ibge, "260001");
+        assert_eq!(recife.intermediate_ibge, "2601");
+
+        let boa_esperanca = entries
+            .iter()
+            .find(|e| e.municipality_ibge == "5101837")
+            .expect("Boa Esperança do Norte present");
+        assert_eq!(boa_esperanca.immediate_ibge, "510008");
+        assert_eq!(boa_esperanca.intermediate_ibge, "5103");
+    }
+
+    #[test]
+    fn resolves_default_rollup_year_from_territory_indicators() {
+        let db = CivicSqlDb::open_sqlite(std::path::Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+
+        // Empty DB falls back to 2022
+        assert_eq!(
+            resolve_default_rollup_year_db(&db, DEFAULT_REGIONAL_ROLLUP_METRIC, 0).expect("empty"),
+            2022
+        );
+        // Explicit positive year is honored
+        assert_eq!(
+            resolve_default_rollup_year_db(&db, DEFAULT_REGIONAL_ROLLUP_METRIC, 2025)
+                .expect("explicit"),
+            2025
+        );
+
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', '0', '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'PE', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+                 VALUES ('br-pe-recife', 'saneamento_adequado_pct', 680000, '%', 2022, 'ibge', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'populacao_total', 14889200000, 'hab', 2024, 'ibge', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        assert_eq!(
+            resolve_default_rollup_year_db(&db, DEFAULT_REGIONAL_ROLLUP_METRIC, 0)
+                .expect("metric max"),
+            2022
+        );
+        assert_eq!(
+            resolve_default_rollup_year_db(&db, "metrica_sem_linhas", -1).expect("fallback max"),
+            2024
+        );
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IbgeRegionalDivisionEntry {
     pub municipality_ibge: String,
     pub immediate_ibge: String,
@@ -1129,8 +1365,187 @@ pub struct RegionalMeshSyncReport {
     pub rollups_computed: usize,
 }
 
+fn json_id_to_string(v: Option<&Value>) -> Option<String> {
+    match v {
+        Some(Value::Number(n)) => Some(n.to_string()),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extracts `(municipality -> immediate_region -> intermediate_region)` mappings
+/// from the raw JSON payload returned by `IBGE_ALL_MUNICIPALITIES_URL`.
+pub fn parse_ibge_all_municipalities_regions_payload(
+    raw_bytes: &[u8],
+) -> Option<Vec<IbgeRegionalDivisionEntry>> {
+    let Value::Array(items) = serde_json::from_slice::<Value>(raw_bytes).ok()? else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in &items {
+        let Some(municipality_ibge) = json_id_to_string(item.get("id")) else {
+            continue;
+        };
+        let Some(immediate_ibge) = json_id_to_string(item.pointer("/regiao-imediata/id")) else {
+            continue;
+        };
+        let Some(immediate_name) = item
+            .pointer("/regiao-imediata/nome")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(intermediate_ibge) =
+            json_id_to_string(item.pointer("/regiao-imediata/regiao-intermediaria/id"))
+        else {
+            continue;
+        };
+        let Some(intermediate_name) = item
+            .pointer("/regiao-imediata/regiao-intermediaria/nome")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        out.push(IbgeRegionalDivisionEntry {
+            municipality_ibge,
+            immediate_ibge,
+            immediate_name: immediate_name.to_owned(),
+            intermediate_ibge,
+            intermediate_name: intermediate_name.to_owned(),
+        });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Parses either the normalized `ibge_regions_2017.json` snapshot array
+/// (`Vec<IbgeRegionalDivisionEntry>`) or the raw JSON returned by
+/// `IBGE_ALL_MUNICIPALITIES_URL` (`/api/v1/localidades/municipios`).
+pub fn parse_ibge_regions_2017_json(raw: &str) -> Option<Vec<IbgeRegionalDivisionEntry>> {
+    if let Ok(entries) = serde_json::from_str::<Vec<IbgeRegionalDivisionEntry>>(raw) {
+        let normalized: Vec<IbgeRegionalDivisionEntry> = entries
+            .into_iter()
+            .filter_map(|e| {
+                let municipality_ibge = e.municipality_ibge.trim().to_owned();
+                let immediate_ibge = e.immediate_ibge.trim().to_owned();
+                let immediate_name = e.immediate_name.trim().to_owned();
+                let intermediate_ibge = e.intermediate_ibge.trim().to_owned();
+                let intermediate_name = e.intermediate_name.trim().to_owned();
+                if municipality_ibge.is_empty()
+                    || immediate_ibge.is_empty()
+                    || immediate_name.is_empty()
+                    || intermediate_ibge.is_empty()
+                    || intermediate_name.is_empty()
+                {
+                    None
+                } else {
+                    Some(IbgeRegionalDivisionEntry {
+                        municipality_ibge,
+                        immediate_ibge,
+                        immediate_name,
+                        intermediate_ibge,
+                        intermediate_name,
+                    })
+                }
+            })
+            .collect();
+        if !normalized.is_empty() {
+            return Some(normalized);
+        }
+    }
+
+    parse_ibge_all_municipalities_regions_payload(raw.as_bytes())
+}
+
+/// Loads the offline IBGE 2017 regional divisions snapshot (`ibge_regions_2017.json`)
+/// from `static_dir`. Supports both the compact normalized snapshot array and
+/// raw JSON from `IBGE_ALL_MUNICIPALITIES_URL`.
+pub fn load_ibge_regions_2017_snapshot(
+    static_dir: &Path,
+) -> Option<Vec<IbgeRegionalDivisionEntry>> {
+    let path = static_dir.join(IBGE_REGIONS_2017_FILE);
+    let raw = std::fs::read_to_string(path).ok()?;
+    parse_ibge_regions_2017_json(&raw)
+}
+
+/// Saves the normalized IBGE 2017 regional divisions snapshot to
+/// `<static_dir>/ibge_regions_2017.json`.
+pub fn save_ibge_regions_2017_snapshot(
+    static_dir: &Path,
+    entries: &[IbgeRegionalDivisionEntry],
+) -> StoreResult<()> {
+    let path = static_dir.join(IBGE_REGIONS_2017_FILE);
+    let text = serde_json::to_string(entries)
+        .map_err(|e| StoreError::BadRequest(format!("Erro JSON regiões IBGE 2017: {e}")))?;
+    std::fs::write(&path, text)
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao salvar {}: {e}", path.display())))
+}
+
+/// Resolves the reference year to use for regional rollup recomputation:
+/// returns `requested_year` when `> 0`, otherwise selects `MAX(reference_year)`
+/// available in `territory_indicators` for `metric_key` (falling back to the latest
+/// indicator year in the database or `2022`).
+pub fn resolve_default_rollup_year_db(
+    db: &CivicSqlDb,
+    metric_key: &str,
+    requested_year: i64,
+) -> StoreResult<i64> {
+    if requested_year > 0 {
+        return Ok(requested_year);
+    }
+    let metric_max = db
+        .query_opt(
+            "SELECT MAX(reference_year) FROM territory_indicators WHERE metric_key = ?1",
+            &[SqlParam::from(metric_key)],
+        )?
+        .map(|r| r.get_opt_i64(0))
+        .transpose()?
+        .flatten()
+        .filter(|&y| y > 0);
+    if let Some(y) = metric_max {
+        return Ok(y);
+    }
+    let any_max = db
+        .query_opt("SELECT MAX(reference_year) FROM territory_indicators", &[])?
+        .map(|r| r.get_opt_i64(0))
+        .transpose()?
+        .flatten()
+        .filter(|&y| y > 0);
+    Ok(any_max.unwrap_or(2022))
+}
+
+/// Seeds offline `ibge_macro_5` macroregions and loads `ibge_regions_2017.json`
+/// from `static_dir` (when present) to populate `ibge_2017` without network access.
+pub fn sync_ibge_regional_meshes_from_static_dir_db(
+    db: &CivicSqlDb,
+    static_dir: &Path,
+    valid_year: i64,
+) -> StoreResult<RegionalMeshSyncReport> {
+    let entries = load_ibge_regions_2017_snapshot(static_dir);
+    sync_ibge_regional_meshes_db(db, Some(entries.as_deref().unwrap_or(&[])), valid_year)
+}
+
 /// Seeds offline `ibge_macro_5` macroregions and optionally syncs IBGE 2017
 /// intermediate/immediate regional divisions, recomputing provisional leaf-direct rollups.
+///
+/// When `regional_entries` is `None`, attempts to load `data/static/ibge_regions_2017.json`
+/// offline if present. Pass `Some(&[])` to explicitly skip `ibge_2017`.
+/// Pass `valid_year <= 0` to automatically resolve `MAX(reference_year)` available in
+/// `territory_indicators` for `DEFAULT_REGIONAL_ROLLUP_METRIC` (`saneamento_adequado_pct`).
 pub fn sync_ibge_regional_meshes_db(
     db: &CivicSqlDb,
     regional_entries: Option<&[IbgeRegionalDivisionEntry]>,
@@ -1139,37 +1554,48 @@ pub fn sync_ibge_regional_meshes_db(
     let macro_edges = seed_macroregions_and_mesh_db(db, None, Some("2020-01-01"))?;
     let mut ibge_2017_edges = 0_usize;
 
-    if let Some(entries) = regional_entries.filter(|s| !s.is_empty()) {
+    let offline_snapshot = if regional_entries.is_none() {
+        load_ibge_regions_2017_snapshot(Path::new("data/static"))
+    } else {
+        None
+    };
+    let effective_entries = regional_entries.or(offline_snapshot.as_deref());
+
+    if let Some(entries) = effective_entries.filter(|s| !s.is_empty()) {
         let now = utc_now_iso();
         let mun_rows = db.query_rows(
-            "SELECT id, parent_id, ibge_code FROM territories WHERE level = 'municipality' AND ibge_code IS NOT NULL",
+            "SELECT id, ibge_code FROM territories WHERE level = 'municipality' AND ibge_code IS NOT NULL",
             &[],
         )?;
-        let mut by_ibge: HashMap<String, (String, Option<String>)> = HashMap::new();
+        let mut by_ibge: HashMap<String, String> = HashMap::new();
         for r in mun_rows {
             let id: String = r.get(0)?;
-            let parent_id: Option<String> = r.get(1)?;
-            let code: String = r.get(2)?;
-            by_ibge.insert(code.trim().to_owned(), (id, parent_id));
+            let code: String = r.get(1)?;
+            by_ibge.insert(code.trim().to_owned(), id);
         }
 
-        let mut int_nodes: HashMap<String, (String, Option<String>)> = HashMap::new();
-        let mut ime_nodes: HashMap<String, (String, String, Option<String>)> = HashMap::new();
+        let mut int_nodes: HashMap<String, String> = HashMap::new();
+        let mut ime_nodes: HashMap<String, String> = HashMap::new();
         let mut memberships: Vec<RegionalMembershipSeed> = Vec::new();
         let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
 
         for e in entries {
-            let Some((mun_id, parent_state)) = by_ibge.get(e.municipality_ibge.trim()) else {
+            let Some(mun_id) = by_ibge.get(e.municipality_ibge.trim()) else {
                 continue;
             };
-            let int_id = format!("ter_rgi_int_{}", e.intermediate_ibge.trim());
-            let ime_id = format!("ter_rgi_ime_{}", e.immediate_ibge.trim());
+            let int_code = e.intermediate_ibge.trim();
+            let ime_code = e.immediate_ibge.trim();
+            if int_code.is_empty() || ime_code.is_empty() {
+                continue;
+            }
+            let int_id = format!("ter_rgi_int_{int_code}");
+            let ime_id = format!("ter_rgi_ime_{ime_code}");
             int_nodes
                 .entry(int_id.clone())
-                .or_insert_with(|| (e.intermediate_name.trim().to_owned(), parent_state.clone()));
+                .or_insert_with(|| e.intermediate_name.trim().to_owned());
             ime_nodes
                 .entry(ime_id.clone())
-                .or_insert_with(|| (e.immediate_name.trim().to_owned(), int_id.clone(), parent_state.clone()));
+                .or_insert_with(|| e.immediate_name.trim().to_owned());
 
             if seen_pairs.insert((int_id.clone(), ime_id.clone())) {
                 memberships.push(RegionalMembershipSeed {
@@ -1192,29 +1618,31 @@ pub fn sync_ibge_regional_meshes_db(
         }
 
         if !memberships.is_empty() {
+            // Plan A x Plan B isolation: intermediate_region and immediate_region nodes
+            // MUST always be inserted with parent_id = NULL in `territories`. Their
+            // analytical hierarchy lives exclusively in `territory_memberships` /
+            // `territory_closure`.
             db.in_transaction(|tx| {
-                for (id, (name, parent_state)) in &int_nodes {
+                for (id, name) in &int_nodes {
                     tx.execute(
                         "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
-                         VALUES (?1, ?2, 'intermediate_region', ?3, ?4, '{}', ?5)
-                         ON CONFLICT (id) DO NOTHING",
+                         VALUES (?1, NULL, 'intermediate_region', ?2, ?3, '{}', ?4)
+                         ON CONFLICT (id) DO UPDATE SET parent_id = NULL, name = excluded.name",
                         &[
                             SqlParam::from(id.as_str()),
-                            SqlParam::from(parent_state.as_deref()),
                             SqlParam::from(name.as_str()),
                             SqlParam::from(id.strip_prefix("ter_rgi_int_").unwrap_or("")),
                             SqlParam::from(now.as_str()),
                         ],
                     )?;
                 }
-                for (id, (name, int_id, _)) in &ime_nodes {
+                for (id, name) in &ime_nodes {
                     tx.execute(
                         "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
-                         VALUES (?1, ?2, 'immediate_region', ?3, ?4, '{}', ?5)
-                         ON CONFLICT (id) DO NOTHING",
+                         VALUES (?1, NULL, 'immediate_region', ?2, ?3, '{}', ?4)
+                         ON CONFLICT (id) DO UPDATE SET parent_id = NULL, name = excluded.name",
                         &[
                             SqlParam::from(id.as_str()),
-                            SqlParam::from(int_id.as_str()),
                             SqlParam::from(name.as_str()),
                             SqlParam::from(id.strip_prefix("ter_rgi_ime_").unwrap_or("")),
                             SqlParam::from(now.as_str()),
@@ -1240,11 +1668,13 @@ pub fn sync_ibge_regional_meshes_db(
         }
     }
 
+    let rollup_year =
+        resolve_default_rollup_year_db(db, DEFAULT_REGIONAL_ROLLUP_METRIC, valid_year)?;
     let mut rollups_computed = recompute_regional_rollups_from_leaves_db(
         db,
         DEFAULT_MACROREGION_MESH_ID,
-        valid_year,
-        "cobertura_esgotamento",
+        rollup_year,
+        DEFAULT_REGIONAL_ROLLUP_METRIC,
         true,
         None,
         Some(0),
@@ -1254,8 +1684,8 @@ pub fn sync_ibge_regional_meshes_db(
         rollups_computed += recompute_regional_rollups_from_leaves_db(
             db,
             "ibge_2017",
-            valid_year,
-            "cobertura_esgotamento",
+            rollup_year,
+            DEFAULT_REGIONAL_ROLLUP_METRIC,
             true,
             None,
             Some(0),
