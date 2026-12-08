@@ -20,6 +20,7 @@ use capiba_core::capital::{
     effective_high_value_silence_cents, evaluate_contract_audit_with_disbursement,
 };
 use capiba_core::privacy::sanitize_signal_text;
+use capiba_core::regional::is_pre_emancipation_for_ibge;
 use capiba_core::reputation::{
     LoaFunctionExecution, OfficialOutcomeInput, PNE_IDEB_EARLY_YEARS_TARGET_X10,
     PNE_IDEB_LATE_YEARS_TARGET_X10, compute_loa_material_floor, compute_official_outcome_index,
@@ -34,6 +35,9 @@ use capiba_lakehouse::geo::GeoTerritoryFeature;
 use capiba_lakehouse::graph::{
     CivicGraphPort, CsrCivicGraph, extract_multi_issuer_sanctions_as_of, has_active_sanction_as_of,
 };
+use capiba_lakehouse::iceberg::historical_ibge::{
+    Ibge1989To2017BridgeEntry, IbgeHistoricalBridgeTable,
+};
 use capiba_lakehouse::iceberg::{CoddMetricCell, GoldRegionalRollup, SilverRow, SilverTable};
 use capiba_lakehouse::iceberg_parquet::{
     ParquetVectorStore, SilverAmendmentRow, SilverTerritoryMetricRow,
@@ -45,6 +49,7 @@ use capiba_lakehouse::vector::{
     HttpEmbeddingDialect, HybridVectorLakehousePort, SanitizedVectorChunk, VectorCollection,
     resolve_local_embedding_profile,
 };
+use capiba_core::civic_stoch::CoddValue;
 #[cfg(feature = "postgres")]
 use capiba_store::ports::TerritoryStorePort;
 #[cfg(feature = "postgres")]
@@ -57,6 +62,14 @@ use capiba_store::reputation_repo::{
 use capiba_store::sql_db::CivicSqlDb;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::common::csv::digits_only;
+use crate::connectors::contextual_point_layers::evaluate_contextual_point_layers_for_lakehouse_async;
+use crate::connectors::ibge::load_ibge_regions_2017_snapshot;
+use crate::connectors::ombudsman_transparency::{
+    collect_qd_gazette_chunks_from_bronze, collect_qd_indicator_fallback_chunks_from_db,
+    load_mun_ibge_uf_map_async,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LakehouseSyncReport {
@@ -79,6 +92,14 @@ pub struct LakehouseSyncReport {
     pub splitting_clusters_count: usize,
     #[serde(default)]
     pub spot_checks_count: usize,
+    #[serde(default)]
+    pub contextual_points_extracted: usize,
+    #[serde(default)]
+    pub contextual_layers_evaluated: usize,
+    #[serde(default)]
+    pub historical_ibge_bridge_entries: usize,
+    #[serde(default)]
+    pub qd_gazettes_indexed: usize,
     pub manifest_sha256_hex: String,
 }
 
@@ -422,6 +443,334 @@ fn scan_geojson_dir(
         };
         collect_features_from_geojson_value(&val, stem_id, terr_meta, out, seen_ids);
     }
+}
+
+fn json_str_or_num(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_ibge_localidades_bridge_entries(
+    raw: &str,
+    tid_by_ibge: &HashMap<String, (String, String, String)>,
+) -> Vec<Ibge1989To2017BridgeEntry> {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(ibge7) = json_str_or_num(item.get("id")).map(|s| digits_only(&s)) else {
+            continue;
+        };
+        if ibge7.len() != 7 {
+            continue;
+        }
+        let Some(micro_code) = json_str_or_num(item.pointer("/microrregiao/id")) else {
+            continue;
+        };
+        let micro_name = json_str_or_num(item.pointer("/microrregiao/nome")).unwrap_or_default();
+        let meso_code = json_str_or_num(item.pointer("/microrregiao/mesorregiao/id"))
+            .unwrap_or_default();
+        let meso_name = json_str_or_num(item.pointer("/microrregiao/mesorregiao/nome"))
+            .unwrap_or_default();
+        let Some(rgi_code) = json_str_or_num(item.pointer("/regiao-imediata/id")) else {
+            continue;
+        };
+        let rgi_name =
+            json_str_or_num(item.pointer("/regiao-imediata/nome")).unwrap_or_default();
+        let rgint_code =
+            json_str_or_num(item.pointer("/regiao-imediata/regiao-intermediaria/id"))
+                .unwrap_or_default();
+        let rgint_name =
+            json_str_or_num(item.pointer("/regiao-imediata/regiao-intermediaria/nome"))
+                .unwrap_or_default();
+        let (tid, mun_name, uf) = tid_by_ibge.get(&ibge7).cloned().unwrap_or_else(|| {
+            let name = json_str_or_num(item.get("nome")).unwrap_or_else(|| ibge7.clone());
+            let uf = json_str_or_num(item.pointer("/microrregiao/mesorregiao/UF/sigla"))
+                .or_else(|| {
+                    json_str_or_num(
+                        item.pointer("/regiao-imediata/regiao-intermediaria/UF/sigla"),
+                    )
+                })
+                .unwrap_or_else(|| String::from("BR"));
+            (format!("br-{}-{ibge7}", uf.to_ascii_lowercase()), name, uf)
+        });
+        if let Ok(entry) = Ibge1989To2017BridgeEntry::new(
+            ibge7,
+            tid,
+            mun_name,
+            uf,
+            micro_code,
+            micro_name,
+            meso_code,
+            meso_name,
+            rgi_code,
+            rgi_name,
+            rgint_code,
+            rgint_name,
+            false,
+        ) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+fn parse_explicit_bridge_entries(
+    raw: &str,
+    tid_by_ibge: &HashMap<String, (String, String, String)>,
+) -> Vec<Ibge1989To2017BridgeEntry> {
+    let parsed: Vec<Ibge1989To2017BridgeEntry> =
+        if let Ok(entries) = serde_json::from_str::<Vec<Ibge1989To2017BridgeEntry>>(raw) {
+            entries
+        } else if let Ok(table) = serde_json::from_str::<IbgeHistoricalBridgeTable>(raw) {
+            table.entries
+        } else {
+            let mut jsonl = Vec::new();
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Ok(entry) = serde_json::from_str::<Ibge1989To2017BridgeEntry>(t) {
+                    jsonl.push(entry);
+                }
+            }
+            jsonl
+        };
+    parsed
+        .into_iter()
+        .filter_map(|e| {
+            let (tid, mname, uf) = tid_by_ibge
+                .get(&e.ibge7)
+                .cloned()
+                .unwrap_or((e.territory_id, e.municipality_name, e.uf));
+            Ibge1989To2017BridgeEntry::new(
+                e.ibge7,
+                tid,
+                mname,
+                uf,
+                e.microregion_1989_code,
+                e.microregion_1989_name,
+                e.mesoregion_1989_code,
+                e.mesoregion_1989_name,
+                e.rgi_2017_code,
+                e.rgi_2017_name,
+                e.rgint_2017_code,
+                e.rgint_2017_name,
+                e.is_exact_1989_to_2017_partition,
+            )
+            .ok()
+        })
+        .collect()
+}
+
+/// Builds and materializes the static `IBGE 1989 -> 2017` bridge table under
+/// `warehouse/capiba/historical_ibge_1989_2017/` without ever writing `IBGE 1989` to SQL OLTP.
+async fn build_and_materialize_historical_ibge_bridge(
+    db: &CivicSqlDb,
+    static_dir: &Path,
+    iceberg: &capiba_lakehouse::iceberg::FileIcebergCatalog,
+) -> StoreResult<usize> {
+    // Strictly read-only SQL queries on `territories` and `territory_closure` (`ibge_2017`).
+    let mun_rows = db
+        .query_rows_async(
+            "SELECT id, name, ibge_code, parent_id, metadata_json
+             FROM territories
+             WHERE level = 'municipality' AND ibge_code IS NOT NULL
+             ORDER BY id ASC",
+            &[],
+        )
+        .await?;
+
+    let mut tid_by_ibge: HashMap<String, (String, String, String)> =
+        HashMap::with_capacity(mun_rows.len());
+    let mut mun_meta_rows: Vec<(String, String, String, String, String)> = Vec::new();
+    for r in &mun_rows {
+        let tid = r.get_string(0)?;
+        let name = r.get_string(1)?;
+        let ibge7 = digits_only(&r.get_string(2)?);
+        if ibge7.len() != 7 {
+            continue;
+        }
+        let pid = r.get_opt_string(3)?;
+        let meta = r.get_opt_string(4)?.unwrap_or_default();
+        let uf = extract_uf(&tid, pid.as_deref(), None, Some(&meta));
+        tid_by_ibge.insert(ibge7.clone(), (tid.clone(), name.clone(), uf.clone()));
+        mun_meta_rows.push((ibge7, tid, name, uf, meta));
+    }
+
+    let closure_rows = db
+        .query_rows_async(
+            "SELECT tc.descendant_id, t.level, COALESCE(t.ibge_code, ''), t.name
+             FROM territory_closure tc
+             JOIN territories t ON t.id = tc.ancestor_id
+             WHERE tc.mesh_id = 'ibge_2017'
+               AND tc.ancestor_id != tc.descendant_id",
+            &[],
+        )
+        .await
+        .unwrap_or_default();
+    let mut rgi_by_tid: HashMap<String, (String, String)> = HashMap::new();
+    let mut rgint_by_tid: HashMap<String, (String, String)> = HashMap::new();
+    for r in &closure_rows {
+        let desc = r.get_string(0)?;
+        let lvl = r.get_string(1)?;
+        let code = r.get_string(2)?;
+        let name = r.get_string(3)?;
+        if !code.trim().is_empty() {
+            if lvl == "immediate_region" {
+                rgi_by_tid.insert(desc, (code.trim().to_owned(), name));
+            } else if lvl == "intermediate_region" {
+                rgint_by_tid.insert(desc, (code.trim().to_owned(), name));
+            }
+        }
+    }
+
+    let mut rgi_2017_by_ibge: HashMap<String, (String, String, String, String)> = HashMap::new();
+    if let Some(entries_2017) = load_ibge_regions_2017_snapshot(static_dir) {
+        for e in entries_2017 {
+            rgi_2017_by_ibge.insert(
+                e.municipality_ibge,
+                (
+                    e.immediate_ibge,
+                    e.immediate_name,
+                    e.intermediate_ibge,
+                    e.intermediate_name,
+                ),
+            );
+        }
+    }
+
+    let mut entries_by_ibge: BTreeMap<String, Ibge1989To2017BridgeEntry> = BTreeMap::new();
+
+    for fname in ["ibge_1989_2017_bridge.json", "ibge_1989_2017_bridge.jsonl"] {
+        let path = static_dir.join(fname);
+        if path.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&path)
+        {
+            for entry in parse_explicit_bridge_entries(&raw, &tid_by_ibge) {
+                entries_by_ibge.entry(entry.ibge7.clone()).or_insert(entry);
+            }
+        }
+    }
+
+    for fname in ["ibge_localidades_municipios.json", "ibge_municipios.json"] {
+        let path = static_dir.join(fname);
+        if path.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&path)
+        {
+            for entry in parse_ibge_localidades_bridge_entries(&raw, &tid_by_ibge) {
+                entries_by_ibge.entry(entry.ibge7.clone()).or_insert(entry);
+            }
+        }
+    }
+
+    // Read-only fallback from municipal `metadata_json` + SQL `ibge_2017` closure / `ibge_regions_2017.json`.
+    for (ibge7, tid, name, uf, meta_raw) in mun_meta_rows {
+        if entries_by_ibge.contains_key(&ibge7) {
+            continue;
+        }
+        let Ok(meta_val) = serde_json::from_str::<Value>(&meta_raw) else {
+            continue;
+        };
+        let Some(micro_code) = json_str_or_num(
+            meta_val
+                .get("microregion_1989_code")
+                .or_else(|| meta_val.get("microrregiao_1989_code"))
+                .or_else(|| meta_val.pointer("/microrregiao/id")),
+        ) else {
+            continue;
+        };
+        let micro_name = json_str_or_num(
+            meta_val
+                .get("microregion_1989_name")
+                .or_else(|| meta_val.get("microrregiao_1989_name"))
+                .or_else(|| meta_val.pointer("/microrregiao/nome")),
+        )
+        .unwrap_or_default();
+        let meso_code = json_str_or_num(
+            meta_val
+                .get("mesoregion_1989_code")
+                .or_else(|| meta_val.get("mesorregiao_1989_code"))
+                .or_else(|| meta_val.pointer("/microrregiao/mesorregiao/id")),
+        )
+        .unwrap_or_default();
+        let meso_name = json_str_or_num(
+            meta_val
+                .get("mesoregion_1989_name")
+                .or_else(|| meta_val.get("mesorregiao_1989_name"))
+                .or_else(|| meta_val.pointer("/microrregiao/mesorregiao/nome")),
+        )
+        .unwrap_or_default();
+
+        let (rgi_code, rgi_name, rgint_code, rgint_name) =
+            if let Some(rc) = json_str_or_num(
+                meta_val
+                    .get("rgi_2017_code")
+                    .or_else(|| meta_val.pointer("/regiao-imediata/id")),
+            ) {
+                let rn = json_str_or_num(
+                    meta_val
+                        .get("rgi_2017_name")
+                        .or_else(|| meta_val.pointer("/regiao-imediata/nome")),
+                )
+                .unwrap_or_default();
+                let ic = json_str_or_num(
+                    meta_val
+                        .get("rgint_2017_code")
+                        .or_else(|| meta_val.pointer("/regiao-imediata/regiao-intermediaria/id")),
+                )
+                .unwrap_or_default();
+                let iname = json_str_or_num(
+                    meta_val
+                        .get("rgint_2017_name")
+                        .or_else(|| meta_val.pointer("/regiao-imediata/regiao-intermediaria/nome")),
+                )
+                .unwrap_or_default();
+                (rc, rn, ic, iname)
+            } else if let Some((rc, rn)) = rgi_by_tid.get(&tid) {
+                let (ic, iname) = rgint_by_tid.get(&tid).cloned().unwrap_or_default();
+                (rc.clone(), rn.clone(), ic, iname)
+            } else if let Some((rc, rn, ic, iname)) = rgi_2017_by_ibge.get(&ibge7) {
+                (rc.clone(), rn.clone(), ic.clone(), iname.clone())
+            } else {
+                continue;
+            };
+
+        if let Ok(entry) = Ibge1989To2017BridgeEntry::new(
+            ibge7.clone(),
+            tid,
+            name,
+            uf,
+            micro_code,
+            micro_name,
+            meso_code,
+            meso_name,
+            rgi_code,
+            rgi_name,
+            rgint_code,
+            rgint_name,
+            false,
+        ) {
+            entries_by_ibge.insert(ibge7, entry);
+        }
+    }
+
+    let entries: Vec<Ibge1989To2017BridgeEntry> = entries_by_ibge.into_values().collect();
+    let table = IbgeHistoricalBridgeTable::from_entries_reconciling_partitions(entries)
+        .map_err(map_lk_err)?;
+    let prov_sha = sha256_hex(table.table_sha256_hex.as_bytes());
+    let manifest = iceberg
+        .materialize_historical_ibge_bridge_sync(&table, &prov_sha)
+        .map_err(map_lk_err)?;
+    Ok(manifest.record_count)
 }
 
 // 5.570 municípios brasileiros (IBGE) + margem operacional; clamp [1, 10_000] protege contra OOM em cargas nacionais.
@@ -880,7 +1229,8 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                             (SELECT MAX(p.reference_year) FROM territory_data_provenance p WHERE p.territory_id = t.id),
                             2025
                         ) AS ref_year,
-                        s.territory_id IS NOT NULL AS has_snapshot
+                        s.territory_id IS NOT NULL AS has_snapshot,
+                        t.ibge_code
                  FROM territories t
                  LEFT JOIN territory_stoch_snapshots s ON s.territory_id = t.id
                  WHERE s.territory_id IS NOT NULL
@@ -1253,6 +1603,11 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             let recorded_at = r.get_string(8)?;
             let default_latest_yr = r.get_i32(9)?;
             let has_snapshot = r.get_i64(10)? != 0;
+            let ibge_opt = r.get_opt_string(11)?;
+            let ibge7_clean = ibge_opt
+                .as_deref()
+                .map(digits_only)
+                .filter(|s| s.len() == 7);
 
             let uf = extract_uf(
                 &tid,
@@ -1287,6 +1642,32 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             };
 
             for yr in years {
+                let is_pre_emanc = ibge7_clean
+                    .as_deref()
+                    .is_some_and(|ibge7| is_pre_emancipation_for_ibge(ibge7, i64::from(yr)));
+                if is_pre_emanc {
+                    let not_askable = CoddMetricCell::from_codd(CoddValue::NotAskable);
+                    out.push(SilverRow::OfficialIndicator {
+                        territory_id: tid.clone(),
+                        uf: uf.clone(),
+                        valid_year: yr,
+                        recorded_at: ensure_recorded_at(&recorded_at, yr),
+                        s_epi_ppm: not_askable,
+                        s_vital_ppm: not_askable,
+                        s_gov_ppm: not_askable,
+                        theta_basin_ppm: not_askable,
+                        reserve_i64: 0,
+                        reserve_known: false,
+                        is_provisional: false,
+                        reference_period: None,
+                        population_n: None,
+                        n_obs: 0,
+                        absorbed: false,
+                        theta_basin_source: None,
+                        source_payload_sha256: snap_bronze_sha.clone(),
+                    });
+                    continue;
+                }
                 let (h_epi, h_vital, h_gov, is_prov, ref_per, pop_n, n_obs, dca_reserve_brl) =
                     compute_year_axes(&tid, yr);
                 let (s_epi, s_vital, s_gov) = if yr == latest_yr && has_snapshot {
@@ -1914,6 +2295,10 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         }
     }
 
+    // 2i. Ponte histórica estática IBGE 1989 -> 2017 (nunca gravada no SQL OLTP)
+    let historical_ibge_bridge_entries =
+        build_and_materialize_historical_ibge_bridge(db, static_dir, &lakehouse.iceberg).await?;
+
     // -------------------------------------------------------------------------
     // 3. Camada Geoespacial (PMTiles v3 em geo/ e alias em tiles/br.pmtiles)
     // -------------------------------------------------------------------------
@@ -2018,6 +2403,11 @@ pub async fn sync_lakehouse_from_db_with_embedder(
     let tiles_alias_path = tiles_dir.join("br.pmtiles");
     std::fs::copy(&primary_pmtiles_path, &tiles_alias_path)
         .map_err(|e| StoreError::BadRequest(format!("Erro ao copiar br.pmtiles: {e}")))?;
+
+    // 3b. Camadas Vetoriais Contextuais Ponto-em-Polígono (Classe ii, ZERO rateio por área)
+    let contextual_eval =
+        evaluate_contextual_point_layers_for_lakehouse_async(db, lakehouse_dir, static_dir)
+            .await?;
 
     // -------------------------------------------------------------------------
     // 4. Camada Vetorial Híbrida (chunks obrigatoriamente via SanitizedSummary)
@@ -2125,6 +2515,31 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             }
         }
     }
+
+    // 4a-qd. Gazetas Querido Diário (Bronze CAS `bronze/F/querido_diario_gazettes/` + fallback `territory_indicators`)
+    // obrigatoriamente sanitizadas por `sanitize_prompt_text` + `sanitize_signal_text` -> `PublicDocuments`
+    let qd_gazettes_indexed = {
+        let mun_by_ibge = load_mun_ibge_uf_map_async(db).await?;
+        let mut qd_chunks =
+            collect_qd_gazette_chunks_from_bronze(lakehouse.bronze.as_ref(), &mun_by_ibge)
+                .await?;
+        let covered_tids: HashSet<String> = qd_chunks
+            .iter()
+            .filter_map(|c| c.territory_id.clone())
+            .collect();
+        let fallback_chunks =
+            collect_qd_indicator_fallback_chunks_from_db(db, &mun_by_ibge, &covered_tids)
+                .await?;
+        qd_chunks.extend(fallback_chunks);
+        let cnt = qd_chunks.len();
+        if cnt > 0 {
+            chunks_by_col
+                .entry(VectorCollection::PublicDocuments)
+                .or_default()
+                .extend(qd_chunks);
+        }
+        cnt
+    };
 
     // 4b. PncpContracts: contratos públicos com objeto e empresa sanitizados
     {
@@ -2882,6 +3297,10 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         graph_nodes_count: graph_stats.node_count,
         splitting_clusters_count: diag_report.splitting_clusters.len(),
         spot_checks_count: diag_report.spot_checks.len(),
+        contextual_points_extracted: contextual_eval.points_extracted,
+        contextual_layers_evaluated: contextual_eval.layers_evaluated,
+        historical_ibge_bridge_entries,
+        qd_gazettes_indexed,
         manifest_sha256_hex: manifest.manifest_sha256_hex,
     })
 }
@@ -3939,6 +4358,282 @@ mod tests {
                 .any(|r| r.territory_id == "br-cir-petrolina" && r.mesh_id == "sus_cir"),
             "sus_cir sem rollup precomputado deve ser derivado via build_gold_regional_rollups_from_snapshots"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn phase3_sync_materializes_contextual_points_ibge_bridge_and_qd_public_documents() {
+        use capiba_lakehouse::bronze::LocalFsBronzeCas;
+        use capiba_lakehouse::contextual_layers::{
+            CivicPointKind, ContextualLayerKind, ContextualPolygonFeature,
+            LocalContextualLayersStore,
+        };
+        use capiba_lakehouse::vector::{HybridRetrievalOutcome, VectorScopeFilter};
+        use capiba_core::civic_stoch::CoddStatusTag;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_phase3_lk_sync_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let stat = tmp.join("static");
+        let lk_dir = tmp.join("lakehouse");
+        std::fs::create_dir_all(&stat).unwrap();
+        let db_path = tmp.join("phase3.sqlite");
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        db.init_schema_async().await.expect("init schema");
+
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
+                 VALUES
+                    ('br', NULL, 'country', 'Brasil', '0', '{}', '2025-01-01T00:00:00Z'),
+                    ('br-pe', 'br', 'state', 'Pernambuco', '26', '{\"uf\":\"PE\"}', '2025-01-01T00:00:00Z'),
+                    ('br-pa', 'br', 'state', 'Pará', '15', '{\"uf\":\"PA\"}', '2025-01-01T00:00:00Z'),
+                    ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '{\"uf\":\"PE\"}', '2025-01-01T00:00:00Z'),
+                    ('br-pa-mojui-dos-campos', 'br-pa', 'municipality', 'Mojuí dos Campos', '1504752', '{\"uf\":\"PA\"}', '2025-01-01T00:00:00Z')",
+                &[],
+            )?;
+            // Pre-emancipation 2012 indicator for Mojuí dos Campos (emancipated 2013) + 2022 indicator
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+                 VALUES
+                    ('br-pe-recife', 'saneamento_adequado_pct', 820000, '%', 2022, 'SNIS', '2023-01-01T00:00:00Z'),
+                    ('br-pa-mojui-dos-campos', 'saneamento_adequado_pct', 450000, '%', 2012, 'SNIS', '2013-01-01T00:00:00Z'),
+                    ('br-pa-mojui-dos-campos', 'saneamento_adequado_pct', 550000, '%', 2022, 'SNIS', '2023-01-01T00:00:00Z')",
+                &[],
+            )?;
+            // Real facilities with lat/lon + 1 missing coords (never synthesized)
+            tx.execute(
+                "INSERT INTO public_facilities (id, territory_id, facility_type, managing_sphere, name, lat, lon, source_name, metadata_json, updated_at)
+                 VALUES
+                    ('fac-cnes-rec-1', 'br-pe-recife', 'ubs', 'municipal', 'UBS Recife Centro', -8.0578, -34.8858, 'CNES / DataSUS', '{}', '2025-01-01T00:00:00Z'),
+                    ('fac-inep-rec-1', 'br-pe-recife', 'school', 'municipal', 'Escola Recife', -8.0600, -34.8870, 'INEP Censo Escolar', '{}', '2025-01-01T00:00:00Z'),
+                    ('fac-suas-rec-1', 'br-pe-recife', 'cras', 'municipal', 'CRAS Recife', -8.0615, -34.8885, 'CadSUAS / MDS', '{}', '2025-01-01T00:00:00Z'),
+                    ('fac-inep-null-1', 'br-pe-recife', 'school', 'municipal', 'Escola Sem Coordenada', NULL, NULL, 'INEP Censo Escolar', '{}', '2025-01-01T00:00:00Z'),
+                    ('fac-snisb-rec-1', 'br-pe-recife', 'other', 'state', 'Barragem Dois Irmãos', -8.0120, -34.9440, 'ANA / SNIRH — SNISB Barragens', '{}', '2025-01-01T00:00:00Z'),
+                    ('fac-senappen-rec-1', 'br-pe-recife', 'security_unit', 'state', 'Unidade Custodia Recife', -8.0810, -34.9610, 'SENAPPEN SISDEPEN', '{}', '2025-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed phase3");
+
+        // Static IBGE 1989 -> 2017 bridge fixture (never written to SQL OLTP)
+        let bridge_json = serde_json::json!([
+            {
+                "ibge7": "2611606",
+                "territory_id": "br-pe-recife",
+                "municipality_name": "Recife",
+                "uf": "PE",
+                "microregion_1989_code": "26017",
+                "microregion_1989_name": "Recife (1989)",
+                "mesoregion_1989_code": "2605",
+                "mesoregion_1989_name": "Metropolitana do Recife",
+                "rgi_2017_code": "260001",
+                "rgi_2017_name": "Recife",
+                "rgint_2017_code": "2601",
+                "rgint_2017_name": "Recife",
+                "binary_link": 1,
+                "emancipation_year": null,
+                "is_exact_1989_to_2017_partition": true,
+                "continuity_break_year": null
+            },
+            {
+                "ibge7": "1504752",
+                "territory_id": "br-pa-mojui-dos-campos",
+                "municipality_name": "Mojuí dos Campos",
+                "uf": "PA",
+                "microregion_1989_code": "15002",
+                "microregion_1989_name": "Santarém (1989)",
+                "mesoregion_1989_code": "1501",
+                "mesoregion_1989_name": "Baixo Amazonas",
+                "rgi_2017_code": "150011",
+                "rgi_2017_name": "Santarém",
+                "rgint_2017_code": "1505",
+                "rgint_2017_name": "Santarém",
+                "binary_link": 1,
+                "emancipation_year": 2013,
+                "is_exact_1989_to_2017_partition": false,
+                "continuity_break_year": 2017
+            }
+        ]);
+        std::fs::write(
+            stat.join("ibge_1989_2017_bridge.json"),
+            serde_json::to_vec_pretty(&bridge_json).unwrap(),
+        )
+        .unwrap();
+
+        // Class (ii) contextual polygon layer (WatershedBasin) under geo/contextual_layers/
+        let ctx_store = LocalContextualLayersStore::new(lk_dir.clone());
+        let capibaribe_basin = ContextualPolygonFeature::from_ring(
+            "basin-capibaribe",
+            ContextualLayerKind::WatershedBasin,
+            "Bacia do Capibaribe",
+            "ANA-OTTO-391",
+            vec![
+                (-8_070_000, -34_900_000),
+                (-8_070_000, -34_870_000),
+                (-8_050_000, -34_870_000),
+                (-8_050_000, -34_900_000),
+            ],
+        );
+        ctx_store
+            .save_layer_features(ContextualLayerKind::WatershedBasin, &[capibaribe_basin])
+            .unwrap();
+
+        // Archive Querido Diário gazettes in bronze/F/querido_diario_gazettes/ (1 clean, 1 PII)
+        let cas = LocalFsBronzeCas::new(lk_dir.clone());
+        let qd_payload = serde_json::json!({
+            "total_gazettes": 2,
+            "gazettes": [
+                {
+                    "territory_id": "2611606",
+                    "date": "2025-06-15",
+                    "edition": "112",
+                    "url": "https://data.queridodiario.ok.org.br/2611606/2025-06-15/ed112.pdf",
+                    "excerpts": [
+                        "Diario Oficial do Recife decreta licitacao para saneamento basico e drenagem urbana."
+                    ]
+                },
+                {
+                    "territory_id": "2611606",
+                    "date": "2025-06-16",
+                    "edition": "113",
+                    "url": "https://data.queridodiario.ok.org.br/2611606/2025-06-16/ed113.pdf",
+                    "excerpts": [
+                        "Portaria pessoal CPF 123.456.789-00 telefone (81) 98888-7777."
+                    ]
+                }
+            ]
+        });
+        crate::connectors::ombudsman_transparency::archive_querido_diario_gazettes_to_bronze(
+            &cas,
+            "2611606",
+            &serde_json::to_vec(&qd_payload).unwrap(),
+        )
+        .unwrap();
+
+        let emb = DeterministicHashEmbedder::default();
+        let rep = sync_lakehouse_from_db_with_embedder(&db, &stat, &lk_dir, None, &emb)
+            .await
+            .expect("sync phase3");
+
+        // 1. Contextual point layers assertions
+        assert_eq!(rep.contextual_points_extracted, 5);
+        assert_eq!(rep.contextual_layers_evaluated, 1);
+        let ctx_report = ctx_store
+            .load_persisted_report(ContextualLayerKind::WatershedBasin)
+            .expect("persisted contextual report");
+        assert!(ctx_report.area_proration_prohibited);
+        assert_eq!(ctx_report.points_evaluated, 5);
+        assert_eq!(ctx_report.matched_points_total, 3);
+        assert_eq!(
+            ctx_report
+                .counts_by_point_kind
+                .get(&CivicPointKind::PublicFacilityCnes),
+            Some(&1)
+        );
+        assert_eq!(
+            ctx_report
+                .counts_by_point_kind
+                .get(&CivicPointKind::PublicFacilityInep),
+            Some(&1)
+        );
+        assert_eq!(
+            ctx_report
+                .counts_by_point_kind
+                .get(&CivicPointKind::PublicFacilitySuas),
+            Some(&1)
+        );
+
+        // 2. IBGE 1989 -> 2017 materialization assertions + zero 1989 in SQL OLTP
+        assert_eq!(rep.historical_ibge_bridge_entries, 2);
+        let lk = CapibaLakehouse::open_local(lk_dir.clone());
+        let bridge = lk
+            .iceberg
+            .load_historical_ibge_bridge_sync()
+            .expect("load historical ibge bridge");
+        assert_eq!(bridge.entries.len(), 2);
+        assert!(bridge.zero_float_policy);
+        assert!(bridge.zero_area_proration);
+        let mojui_series = bridge
+            .evaluate_municipality_series(
+                "1504752",
+                "saneamento_adequado_pct",
+                &[
+                    (2012, CoddValue::Known(450_000)),
+                    (2013, CoddValue::Known(500_000)),
+                ],
+            )
+            .unwrap();
+        assert_eq!(mojui_series.points[0].codd_status, CoddStatusTag::NotAskable);
+        assert_eq!(mojui_series.points[0].value_i64, None);
+        assert_eq!(mojui_series.points[1].codd_status, CoddStatusTag::Known);
+        assert_eq!(mojui_series.points[1].value_i64, Some(500_000));
+
+        // Silver OfficialIndicators also marks pre-emancipation 2012 as NotAskable (codd_tag = 3)
+        let silver_rows = capiba_lakehouse::iceberg_parquet::read_silver_indicators_parquet(
+            &lk_dir.join("warehouse/capiba/silver_official_indicators/latest.parquet"),
+        )
+        .unwrap();
+        let mojui_2012_vital_tag = silver_rows.iter().find_map(|r| match r {
+            capiba_lakehouse::iceberg::SilverRow::OfficialIndicator {
+                territory_id,
+                valid_year,
+                s_vital_ppm,
+                ..
+            } if territory_id == "br-pa-mojui-dos-campos" && *valid_year == 2012 => {
+                Some(s_vital_ppm.codd_tag)
+            }
+            _ => None,
+        });
+        assert_eq!(mojui_2012_vital_tag, Some(3));
+
+        // Ensure SQL OLTP has zero 1989 bridge tables or meshes
+        let has_1989_sql = db
+            .query_opt_async(
+                "SELECT 1 FROM territory_meshes WHERE mesh_id LIKE '%1989%' LIMIT 1",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(has_1989_sql.is_none());
+
+        // 3. Querido Diário PublicDocuments vector indexing assertions
+        assert_eq!(rep.qd_gazettes_indexed, 1);
+        let qv = emb
+            .embed_batch(&["saneamento basico drenagem urbana"])
+            .await
+            .unwrap();
+        let vec_out = lk
+            .vector
+            .hybrid_search(
+                VectorCollection::PublicDocuments,
+                emb.spec(),
+                "saneamento basico drenagem urbana",
+                &qv[0],
+                &VectorScopeFilter {
+                    territory_id: Some(String::from("br-pe-recife")),
+                    uf: Some(String::from("PE")),
+                    valid_year: Some(2025),
+                    source_ref_prefix: Some(String::from("qd:2611606:2025-06-15:")),
+                    ..Default::default()
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        match vec_out {
+            HybridRetrievalOutcome::Hits { hits, .. } => {
+                assert_eq!(hits.len(), 1);
+                assert!(hits[0].ref_id.starts_with("qd:2611606:2025-06-15:"));
+                assert_eq!(hits[0].territory_id.as_deref(), Some("br-pe-recife"));
+                assert!(!hits[0].excerpt.contains("123.456.789-00"));
+            }
+            other => panic!("expected QD PublicDocuments hit, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

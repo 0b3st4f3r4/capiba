@@ -1,8 +1,18 @@
-//! OKBR Querido Diário `/gazettes` selective Bronze CAS archival connector.
+#![forbid(unsafe_code)]
 
+//! OKBR Querido Diário `/gazettes` selective Bronze CAS archival connector &
+//! privacy-guarded `VectorCollection::PublicDocuments` indexer.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use capiba_lakehouse::bronze::{BronzeObjectRef, LocalFsBronzeCas};
+use capiba_core::privacy::{SanitizedSummary, sanitize_prompt_text, sanitize_signal_text};
+use capiba_lakehouse::bronze::{BronzeCasPort, BronzeObjectRef, LocalFsBronzeCas};
+use capiba_lakehouse::iceberg_parquet::ParquetVectorStore;
+use capiba_lakehouse::vector::{
+    EmbeddingPort, EvidenceProvenanceClass, HybridVectorLakehousePort, LocalHybridVectorStore,
+    SanitizedVectorChunk, VectorCollection,
+};
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
@@ -10,6 +20,7 @@ use capiba_store::territory_repo::ProvenanceMeta;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::common::csv::digits_only;
 use crate::common::hash::sha256_hex;
 use crate::common::http::{build_http_client, get_bytes_with_retry};
 use crate::common::provenance::{OfficialFetchOutcome, record_outcome_provenance_with_meta_db};
@@ -419,4 +430,345 @@ pub async fn sync_querido_diario_gazettes_db(
             "Querido Diário /gazettes: {ingested}/{total_checked} municípios arquivados em Bronze CAS ({bronze_objects_stored} objetos, {bronze_bytes_stored} B)."
         ),
     })
+}
+
+fn uf_from_ibge_prefix(ibge7: &str) -> Option<&'static str> {
+    match ibge7.get(..2)? {
+        "11" => Some("RO"),
+        "12" => Some("AC"),
+        "13" => Some("AM"),
+        "14" => Some("RR"),
+        "15" => Some("PA"),
+        "16" => Some("AP"),
+        "17" => Some("TO"),
+        "21" => Some("MA"),
+        "22" => Some("PI"),
+        "23" => Some("CE"),
+        "24" => Some("RN"),
+        "25" => Some("PB"),
+        "26" => Some("PE"),
+        "27" => Some("AL"),
+        "28" => Some("SE"),
+        "29" => Some("BA"),
+        "31" => Some("MG"),
+        "32" => Some("ES"),
+        "33" => Some("RJ"),
+        "35" => Some("SP"),
+        "41" => Some("PR"),
+        "42" => Some("SC"),
+        "43" => Some("RS"),
+        "50" => Some("MS"),
+        "51" => Some("MT"),
+        "52" => Some("GO"),
+        "53" => Some("DF"),
+        _ => None,
+    }
+}
+
+/// Enforces both [`sanitize_prompt_text`] and [`sanitize_signal_text`] (Zero-PII / ECA guardrail)
+/// before any Querido Diário text can enter [`VectorCollection::PublicDocuments`].
+pub(crate) fn sanitize_qd_public_text(raw: &str) -> Option<SanitizedSummary> {
+    if sanitize_prompt_text(raw).is_err() {
+        return None;
+    }
+    sanitize_signal_text(raw).ok()
+}
+
+fn parse_valid_year(date_raw: &str, scraped_at: Option<&str>) -> Option<i32> {
+    for cand in std::iter::once(date_raw).chain(scraped_at) {
+        if let Some(yr) = cand
+            .trim()
+            .get(..4)
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|y| (1990..=2100).contains(y))
+        {
+            return Some(yr);
+        }
+    }
+    None
+}
+
+/// Converts a single archived Querido Diário gazette JSON payload into a privacy-sanitized
+/// [`SanitizedVectorChunk`] (`source_ref_id = "qd:{ibge7}:{date}:{sha_short}"`) for
+/// [`VectorCollection::PublicDocuments`], rejecting any payload containing PII or ECA violations.
+pub fn build_sanitized_qd_gazette_chunk(
+    raw_bytes: &[u8],
+    bronze_sha256_hex: &str,
+    mun_by_ibge: &HashMap<String, (String, String)>,
+) -> Option<SanitizedVectorChunk> {
+    let val: Value = serde_json::from_slice(raw_bytes).ok()?;
+    let ibge7 = digits_only(val.get("territory_id").and_then(Value::as_str)?);
+    if ibge7.len() != 7 {
+        return None;
+    }
+
+    let date_clean = val
+        .get("date")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("undated");
+    let scraped_at = val
+        .get("scraped_at")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let valid_year = parse_valid_year(date_clean, scraped_at);
+
+    let edition = val
+        .get("edition")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let raw_excerpts: Vec<String> = val
+        .get("excerpts")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_excerpts.is_empty() {
+        return None;
+    }
+
+    // Strict zero-PII guardrail: reject any excerpt triggering ECA/LGPD privacy rules.
+    let clean_excerpts: Vec<String> = raw_excerpts
+        .into_iter()
+        .filter(|ex| sanitize_prompt_text(ex).is_ok())
+        .collect();
+    if clean_excerpts.is_empty() {
+        return None;
+    }
+
+    let (territory_id, uf) = match mun_by_ibge.get(&ibge7) {
+        Some((tid, uf_code)) => (Some(tid.clone()), Some(uf_code.clone())),
+        None => (None, uf_from_ibge_prefix(&ibge7).map(str::to_owned)),
+    };
+    let uf_label = uf.as_deref().unwrap_or("BR");
+    let edition_txt = edition.map(|e| format!(" edicao {e}")).unwrap_or_default();
+    let date_text = date_clean.replace('-', "/");
+    let combined = format!(
+        "Diario Oficial Municipal ({ibge7}, {uf_label}, data {date_text}{edition_txt}): {}",
+        clean_excerpts.join(" | ")
+    );
+    let sanitized = sanitize_qd_public_text(&combined)?;
+
+    let sha_short = &bronze_sha256_hex[..12.min(bronze_sha256_hex.len())];
+    let source_ref_id = format!("qd:{ibge7}:{date_clean}:{sha_short}");
+    let chunk_id = source_ref_id.clone();
+
+    Some(SanitizedVectorChunk::from_sanitized_summary(
+        chunk_id,
+        source_ref_id,
+        bronze_sha256_hex.to_owned(),
+        territory_id,
+        uf,
+        None,
+        valid_year,
+        &sanitized,
+        EvidenceProvenanceClass::OfficialPrimary,
+    ))
+}
+
+/// Loads municipality `(ibge7 -> (territory_id, uf))` lookup from [`CivicSqlDb`] (read-only).
+pub(crate) async fn load_mun_ibge_uf_map_async(
+    db: &CivicSqlDb,
+) -> StoreResult<HashMap<String, (String, String)>> {
+    let rows = db
+        .query_rows_async(
+            "SELECT t.id, t.ibge_code, t.parent_id, t.metadata_json
+             FROM territories t
+             WHERE t.level = 'municipality' AND t.ibge_code IS NOT NULL",
+            &[],
+        )
+        .await?;
+    let mut map = HashMap::with_capacity(rows.len());
+    for r in &rows {
+        let tid = r.get_string(0)?;
+        let ibge = digits_only(&r.get_string(1)?);
+        if ibge.len() != 7 {
+            continue;
+        }
+        let pid = r.get_opt_string(2)?;
+        let meta = r.get_opt_string(3)?;
+        let uf = pid
+            .as_deref()
+            .and_then(|p| p.strip_prefix("br-"))
+            .map(str::trim)
+            .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+            .map(str::to_ascii_uppercase)
+            .or_else(|| {
+                meta.as_deref()
+                    .and_then(|m| serde_json::from_str::<Value>(m).ok())
+                    .and_then(|v| {
+                        v.get("uf")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| s.len() == 2 && s.chars().all(|c| c.is_ascii_alphabetic()))
+                            .map(str::to_ascii_uppercase)
+                    })
+            })
+            .or_else(|| uf_from_ibge_prefix(&ibge).map(str::to_owned))
+            .unwrap_or_else(|| String::from("BR"));
+        map.insert(ibge, (tid, uf));
+    }
+    Ok(map)
+}
+
+/// Reads all archived Querido Diário gazette payloads from `bronze/F/querido_diario_gazettes/`
+/// via [`BronzeCasPort`], enforces the ECA/LGPD privacy guardrail, and returns
+/// [`SanitizedVectorChunk`] records ready for [`VectorCollection::PublicDocuments`].
+pub async fn collect_qd_gazette_chunks_from_bronze(
+    bronze: &dyn BronzeCasPort,
+    mun_by_ibge: &HashMap<String, (String, String)>,
+) -> StoreResult<Vec<SanitizedVectorChunk>> {
+    let objs = bronze
+        .list_objects()
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao listar Bronze Querido Diário: {e}")))?;
+
+    let mut qd_objs: Vec<BronzeObjectRef> = objs
+        .into_iter()
+        .filter(|o| o.axis == "F" && o.source_code == "querido_diario_gazettes")
+        .collect();
+    qd_objs.sort_by(|a, b| a.sha256_hex.cmp(&b.sha256_hex));
+
+    let mut chunks = Vec::new();
+    for obj in qd_objs {
+        let bytes = bronze.get_verified(&obj.sha256_hex).await.map_err(|e| {
+            StoreError::BadRequest(format!(
+                "Erro de integridade Bronze Querido Diário {}: {e}",
+                obj.sha256_hex
+            ))
+        })?;
+        if let Some(chunk) = build_sanitized_qd_gazette_chunk(&bytes, &obj.sha256_hex, mun_by_ibge) {
+            chunks.push(chunk);
+        }
+    }
+    Ok(chunks)
+}
+
+/// Fallback extractor for municipalities with Querido Diário coverage metrics in
+/// `territory_indicators` (`querido_diario_*`) that do not yet have archived Bronze gazettes.
+pub(crate) async fn collect_qd_indicator_fallback_chunks_from_db(
+    db: &CivicSqlDb,
+    mun_by_ibge: &HashMap<String, (String, String)>,
+    covered_tids: &HashSet<String>,
+) -> StoreResult<Vec<SanitizedVectorChunk>> {
+    let mut ibge_by_tid: HashMap<&str, (&str, &str)> = HashMap::with_capacity(mun_by_ibge.len());
+    for (ibge, (tid, uf)) in mun_by_ibge {
+        ibge_by_tid.insert(tid.as_str(), (ibge.as_str(), uf.as_str()));
+    }
+
+    let rows = db
+        .query_rows_async(
+            "SELECT ti.territory_id, t.name, ti.reference_year, ti.metric_key, ti.metric_value_x10000
+             FROM territory_indicators ti
+             JOIN territories t ON t.id = ti.territory_id
+             WHERE ti.metric_key LIKE 'querido_diario_%'
+             ORDER BY ti.territory_id ASC, ti.reference_year ASC, ti.metric_key ASC",
+            &[],
+        )
+        .await?;
+
+    let mut by_tid_yr: BTreeMap<(String, i32), (String, Vec<String>)> = BTreeMap::new();
+    for r in &rows {
+        let tid = r.get_string(0)?;
+        if covered_tids.contains(&tid) {
+            continue;
+        }
+        let tname = r.get_string(1)?;
+        let yr = r.get_i32(2)?;
+        let key = r.get_string(3)?;
+        let val = r.get_i64(4)? / 10_000;
+        let entry = by_tid_yr
+            .entry((tid, yr))
+            .or_insert_with(|| (tname, Vec::new()));
+        entry.1.push(format!("{key}={val}"));
+    }
+
+    let mut out = Vec::new();
+    for ((tid, yr), (tname, metrics)) in by_tid_yr {
+        let Some(&(ibge7, uf)) = ibge_by_tid.get(tid.as_str()) else {
+            continue;
+        };
+        let raw_text = format!(
+            "Cobertura oficial Querido Diario em {tname} ({uf}, IBGE {ibge7}, ano {yr}): {}.",
+            metrics.join(", ")
+        );
+        let Some(sanitized) = sanitize_qd_public_text(&raw_text) else {
+            continue;
+        };
+        let full_sha = sha256_hex(raw_text.as_bytes());
+        let sha_short = &full_sha[..12];
+        let date_label = format!("{yr}-01-01");
+        let source_ref_id = format!("qd:{ibge7}:{date_label}:{sha_short}");
+        out.push(SanitizedVectorChunk::from_sanitized_summary(
+            source_ref_id.clone(),
+            source_ref_id,
+            full_sha,
+            Some(tid),
+            Some(uf.to_owned()),
+            None,
+            Some(yr),
+            &sanitized,
+            EvidenceProvenanceClass::OfficialPrimary,
+        ));
+    }
+    Ok(out)
+}
+
+/// Indexes archived Querido Diário gazettes from `bronze/F/querido_diario_gazettes/` (plus
+/// official `territory_indicators` fallback extracts) into [`VectorCollection::PublicDocuments`]
+/// (both [`LocalHybridVectorStore`] and [`ParquetVectorStore`]) using `embedder`.
+pub async fn index_qd_gazettes_into_public_documents(
+    db: &CivicSqlDb,
+    lakehouse_dir: &Path,
+    embedder: &dyn EmbeddingPort,
+) -> StoreResult<usize> {
+    let bronze = LocalFsBronzeCas::new(lakehouse_dir.to_path_buf());
+    let mun_by_ibge = load_mun_ibge_uf_map_async(db).await?;
+    let mut chunks = collect_qd_gazette_chunks_from_bronze(&bronze, &mun_by_ibge).await?;
+    let covered_tids: HashSet<String> = chunks
+        .iter()
+        .filter_map(|c| c.territory_id.clone())
+        .collect();
+    let fallback_chunks =
+        collect_qd_indicator_fallback_chunks_from_db(db, &mun_by_ibge, &covered_tids).await?;
+    chunks.extend(fallback_chunks);
+
+    if chunks.is_empty() {
+        return Ok(0);
+    }
+
+    let texts: Vec<&str> = chunks.iter().map(SanitizedVectorChunk::text).collect();
+    let vectors = embedder
+        .embed_batch(&texts)
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao gerar embeddings QD: {e}")))?;
+
+    let local_vec = LocalHybridVectorStore::new(lakehouse_dir.to_path_buf());
+    local_vec
+        .upsert_chunks(
+            VectorCollection::PublicDocuments,
+            embedder.spec(),
+            &chunks,
+            &vectors,
+        )
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro upsert PublicDocuments local: {e}")))?;
+
+    let parquet_vec = ParquetVectorStore::new(lakehouse_dir.to_path_buf());
+    parquet_vec
+        .upsert_chunks_sync(
+            VectorCollection::PublicDocuments,
+            embedder.spec(),
+            &chunks,
+            &vectors,
+        )
+        .map_err(|e| StoreError::BadRequest(format!("Erro upsert PublicDocuments Parquet: {e}")))?;
+
+    Ok(chunks.len())
 }

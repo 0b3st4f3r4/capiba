@@ -36,10 +36,14 @@ pub use querido_diario::{QueridoDiarioSyncReport, sync_querido_diario_db};
 pub(crate) use querido_diario::{
     QueridoDiarioCity, parse_querido_diario_cities, persist_querido_diario_db,
 };
-pub use querido_diario_gazettes::{QdGazettesSyncReport, sync_querido_diario_gazettes_db};
+pub use querido_diario_gazettes::{
+    QdGazettesSyncReport, build_sanitized_qd_gazette_chunk, collect_qd_gazette_chunks_from_bronze,
+    index_qd_gazettes_into_public_documents, sync_querido_diario_gazettes_db,
+};
 #[allow(unused_imports)]
 pub(crate) use querido_diario_gazettes::{
     QdGazettesArchiveResult, archive_querido_diario_gazettes_to_bronze,
+    collect_qd_indicator_fallback_chunks_from_db, load_mun_ibge_uf_map_async,
 };
 
 pub const FALABR_OUVIDORIA_ZIP_URL: &str =

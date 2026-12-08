@@ -788,3 +788,101 @@ fn falabr_lai_tracks_open_censura_over_30d_and_p90_only_with_quorum_10() {
     assert_eq!(lai_p90_response_days(&rec.response_days_samples), Some(35.0));
     assert_eq!(lai_p90_response_days(&[1.0, 2.0, 3.0]), None);
 }
+
+#[tokio::test]
+async fn querido_diario_bronze_gazettes_index_into_public_documents_and_block_pii() {
+    use capiba_lakehouse::vector::{
+        DeterministicHashEmbedder, EmbeddingPort, HybridRetrievalOutcome,
+        HybridVectorLakehousePort, LocalHybridVectorStore, VectorCollection, VectorScopeFilter,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "capiba_qd_vec_index_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cas = LocalFsBronzeCas::new(dir.clone());
+    let payload = json!({
+        "total_gazettes": 2,
+        "gazettes": [
+            {
+                "territory_id": "2611606",
+                "date": "2025-04-12",
+                "edition": "045",
+                "is_extra_edition": false,
+                "url": "https://data.queridodiario.ok.org.br/2611606/2025-04-12/ok.pdf",
+                "excerpts": [
+                    "Prefeitura publica edital emergencial para insumos de hemodialise e merenda escolar."
+                ]
+            },
+            {
+                "territory_id": "2611606",
+                "date": "2025-04-13",
+                "edition": "046",
+                "is_extra_edition": false,
+                "url": "https://data.queridodiario.ok.org.br/2611606/2025-04-13/pii.pdf",
+                "excerpts": [
+                    "Nomeacao de servidor portador do CPF 123.456.789-00 e email maria@exemplo.com.br."
+                ]
+            }
+        ]
+    });
+    let raw_bytes = serde_json::to_vec(&payload).unwrap();
+    let arch = archive_querido_diario_gazettes_to_bronze(&cas, "2611606", &raw_bytes)
+        .expect("archive qd");
+    assert_eq!(arch.refs.len(), 2);
+
+    let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+    db.init_schema().expect("schema");
+    let now = utc_now_iso();
+    db.in_transaction(|tx| {
+        tx.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+             ('br', NULL, 'country', 'Brasil', NULL, ?1),
+             ('br-pe', 'br', 'state', 'Pernambuco', '26', ?1),
+             ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', ?1)",
+            &[SqlParam::from(&now)],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let emb = DeterministicHashEmbedder::default();
+    let indexed = index_qd_gazettes_into_public_documents(&db, &dir, &emb)
+        .await
+        .expect("index qd");
+    assert_eq!(indexed, 1, "PII gazette must be blocked and only clean gazette indexed");
+
+    let store = LocalHybridVectorStore::new(dir.clone());
+    let qvecs = emb.embed_batch(&["edital hemodialise merenda"]).await.unwrap();
+    let out = store
+        .hybrid_search(
+            VectorCollection::PublicDocuments,
+            emb.spec(),
+            "edital hemodialise merenda",
+            &qvecs[0],
+            &VectorScopeFilter {
+                territory_id: Some(String::from("br-pe-recife")),
+                uf: Some(String::from("PE")),
+                valid_year: Some(2025),
+                source_ref_prefix: Some(String::from("qd:2611606:2025-04-12:")),
+                ..VectorScopeFilter::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+    match out {
+        HybridRetrievalOutcome::Hits { hits, .. } => {
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].ref_id.starts_with("qd:2611606:2025-04-12:"));
+            assert_eq!(hits[0].territory_id.as_deref(), Some("br-pe-recife"));
+            assert!(!hits[0].excerpt.contains("123.456.789-00"));
+        }
+        other => panic!("expected Hits, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

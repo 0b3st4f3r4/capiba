@@ -14,6 +14,7 @@ pub mod channels;
 pub mod civil_registry;
 pub mod ckan_federated;
 pub mod cnes;
+pub mod contextual_point_layers;
 pub mod contract_links;
 pub mod cultural_maps;
 pub mod datasus_sih_od;
