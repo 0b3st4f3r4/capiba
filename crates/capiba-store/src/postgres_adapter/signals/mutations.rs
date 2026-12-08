@@ -1071,7 +1071,9 @@ pub(super) async fn pg_add_co_responsible_authority(store: &PostgresCivicStore, 
         )));
     };
 
-    let ancestry = super::territory::pg_get_territory_ancestry(&tx, &signal_territory_id).await?;
+    let ancestry =
+        crate::postgres_adapter::territory::pg_get_territory_ancestry(&tx, &signal_territory_id)
+            .await?;
     let covers = tx
         .query_opt(
             "SELECT 1 FROM authority_territories WHERE authority_unit_id = $1 AND territory_id = ANY($2) LIMIT 1",

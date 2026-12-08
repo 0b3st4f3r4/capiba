@@ -614,7 +614,7 @@ mod tests {
 
     #[test]
     fn phase1_anti_cycle_and_federative_only_raci_triggers_and_scope_guard() {
-        let mut conn = crate::db::open_connection(std::path::Path::new(":memory:")).expect("mem");
+        let conn = crate::db::open_connection(std::path::Path::new(":memory:")).expect("mem");
         crate::db::init_schema(&conn).expect("schema");
         let now = "2026-01-01T00:00:00Z";
 
@@ -703,7 +703,7 @@ mod tests {
         )
         .expect("insert org");
         let scope_err = add_co_responsible_authority(
-            &mut conn,
+            &conn,
             "sig_1",
             "au_ba",
             "audit_control",
