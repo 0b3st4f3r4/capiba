@@ -174,19 +174,28 @@ pub fn persist_city_pncp_contracts_db(
             .and_then(|r| r.get_string(0).ok());
 
         let final_cid = if let Some(eid) = existing_cid {
+            if let Some(root8) = crate::common::cnpj_root_8(&c.supplier_cnpj) {
+                tx.execute(
+                    "UPDATE contractors SET cnpj_root_8 = ?1 WHERE id = ?2 AND COALESCE(cnpj_root_8, '') != ?1",
+                    &[SqlParam::from(root8.as_str()), SqlParam::from(eid.as_str())],
+                )?;
+            }
             eid
         } else {
             let cid = format!("pncp-forn-{}", slugify(&c.supplier_cnpj));
+            let root8_opt = crate::common::cnpj_root_8(&c.supplier_cnpj);
             tx.execute(
                 "INSERT INTO contractors (
-                    id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at
-                 ) VALUES (?1, ?2, ?3, ?3, ?4, 'PNCP (API Oficial)', ?5)
+                    id, cnpj, cnpj_root_8, legal_name, trade_name, entity_kind, source_name, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?4, ?5, 'PNCP (API Oficial)', ?6)
                  ON CONFLICT(id) DO UPDATE SET
+                    cnpj_root_8 = COALESCE(excluded.cnpj_root_8, contractors.cnpj_root_8),
                     legal_name = excluded.legal_name,
                     entity_kind = excluded.entity_kind",
                 &[
                     SqlParam::from(&cid),
                     SqlParam::from(&c.supplier_cnpj),
+                    SqlParam::from(root8_opt.as_deref()),
                     SqlParam::from(&c.supplier_name),
                     SqlParam::from(&c.supplier_kind),
                     SqlParam::from(now),

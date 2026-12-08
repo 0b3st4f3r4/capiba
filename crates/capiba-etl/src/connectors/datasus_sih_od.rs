@@ -11,20 +11,28 @@
 //! - Zero-PII: only municipal flow aggregates (`ibge6` -> `ibge7`) are kept; decompressed `.dbc` tables are dropped per file.
 //! - Strictly outside `s_vital_ppm`, `s_epi_ppm`, and `s_gov_ppm`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::regional_repo::{
+    MESH_KIND_SUS_CIR, RegionalMeshSeed, TerritoryFlowInput, TerritoryFlowKind,
+    TransversalMeshGroupSeed, seed_transversal_mesh_db, upsert_territory_flows_db,
+};
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use capiba_store::territory_repo::{ProvenanceMeta, upsert_data_provenance_with_meta_db};
 use serde::Serialize;
 
 use crate::common::checked_scale_metric_x10000;
-use crate::common::csv::digits_only;
+use crate::common::csv::{
+    decode_latin1_or_utf8, detect_csv_delimiter, digits_only, normalize_header_key,
+    parse_delimited_line,
+};
 use crate::common::dbc::{DbcTable, is_valid_dbc_file, read_dbc_file};
 use crate::common::hash::hash_multiple_files;
 use crate::common::http::{list_ftp_dir_curl, source_cache_dir, stream_download_ftp_curl};
+use crate::common::neighborhood_match::slugify;
 use crate::common::privacy::{apply_k_anonymity_count, apply_k_anonymity_rate_pct};
 use crate::connectors::axis_c_common::INDICATOR_UPSERT_SQL;
 
@@ -147,10 +155,37 @@ fn normalize_ibge6(raw: &str) -> Option<String> {
     (d.len() == 6 && d != "000000" && !d.ends_with("0000")).then_some(d)
 }
 
+/// Origin × Destination municipal pair accumulator `(mun_res_ibge6, mun_mov_ibge6)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SihOdPairAccumulator {
+    pub total_aihs: i64,
+    pub icsap_aihs: i64,
+    pub high_complexity_aihs: i64,
+    pub med_complexity_aihs: i64,
+}
+
+/// Official SUS CIR / Região de Saúde membership row parsed from DATASUS/IBGE CSV.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SusCirRecord {
+    pub ibge6: String,
+    pub cir_code: String,
+    pub cir_name: String,
+}
+
 /// Accumulates one decoded DATASUS `.dbc` table into municipal origin/destination buckets.
 pub fn accumulate_sih_dbc_table(
     table: &DbcTable,
     acc: &mut HashMap<String, SihMunAccumulator>,
+) -> Result<(usize, usize, usize, usize), String> {
+    let mut pairs = HashMap::new();
+    accumulate_sih_dbc_table_with_pairs(table, acc, &mut pairs)
+}
+
+/// Accumulates one decoded DATASUS `.dbc` table into municipal totals AND O-D pair flows.
+pub fn accumulate_sih_dbc_table_with_pairs(
+    table: &DbcTable,
+    acc: &mut HashMap<String, SihMunAccumulator>,
+    pairs: &mut HashMap<(String, String), SihOdPairAccumulator>,
 ) -> Result<(usize, usize, usize, usize), String> {
     let f_ident = table
         .field("IDENT")
@@ -194,6 +229,21 @@ pub fn accumulate_sih_dbc_table(
             .map(|f| table.record_field_trimmed(idx, f))
             .unwrap_or_default();
         let cross_mun = mun_res != mun_mov;
+
+        if cross_mun {
+            let p_entry = pairs
+                .entry((mun_res.clone(), mun_mov.clone()))
+                .or_default();
+            p_entry.total_aihs += 1;
+            if is_icsap {
+                p_entry.icsap_aihs += 1;
+            }
+            if complex == "03" {
+                p_entry.high_complexity_aihs += 1;
+            } else if complex == "02" {
+                p_entry.med_complexity_aihs += 1;
+            }
+        }
 
         let res_entry = acc.entry(mun_res).or_default();
         res_entry.resident_total += 1;
@@ -308,7 +358,7 @@ fn load_regic_health_hub_flags(db: &CivicSqlDb) -> StoreResult<HashMap<String, b
     Ok(out)
 }
 
-struct PersistSihOdCtx<'a> {
+pub(crate) struct PersistSihOdCtx<'a> {
     year: i64,
     as_of_comp: &'a str,
     is_provisional: bool,
@@ -482,6 +532,262 @@ fn persist_sih_od_db(
     Ok((muns_ingested, indicators_upserted))
 }
 
+/// Parses an official DATASUS/IBGE CIR / Região de Saúde CSV (`co_cir`/`co_regsaud`, `no_cir`/`no_regsaud`, `ibge6`/`ibge7`).
+pub fn parse_sus_cir_csv(raw_bytes: &[u8]) -> Vec<SusCirRecord> {
+    let text = decode_latin1_or_utf8(raw_bytes);
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else {
+        return Vec::new();
+    };
+    let delim = detect_csv_delimiter(header);
+    let headers: HashMap<String, usize> = parse_delimited_line(header, delim)
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| (normalize_header_key(&h), i))
+        .collect();
+    let find_col = |names: &[&str]| names.iter().find_map(|&n| headers.get(n).copied());
+    let Some(i_ibge) = find_col(&[
+        "co_municipio_ibge",
+        "co_ibge",
+        "cod_ibge",
+        "codigo_ibge",
+        "ibge",
+        "ibge6",
+        "ibge7",
+        "co_mun",
+        "co_munic",
+        "mun_ibge",
+    ]) else {
+        return Vec::new();
+    };
+    let Some(i_code) = find_col(&[
+        "co_cir",
+        "cod_cir",
+        "co_regsaud",
+        "co_regiao_saude",
+        "cod_regiao_saude",
+        "codigo_regiao_saude",
+    ]) else {
+        return Vec::new();
+    };
+    let i_name = find_col(&[
+        "no_cir",
+        "nome_cir",
+        "no_regsaud",
+        "no_regiao_saude",
+        "nome_regiao_saude",
+        "regiao_saude",
+    ]);
+
+    let mut by_ibge6: BTreeMap<String, SusCirRecord> = BTreeMap::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols = parse_delimited_line(line, delim);
+        let ibge_digits = digits_only(cols.get(i_ibge).map(String::as_str).unwrap_or(""));
+        let Some(ibge6) = ibge_digits.get(..6).and_then(normalize_ibge6) else {
+            continue;
+        };
+        let cir_code_raw = cols.get(i_code).map(String::as_str).unwrap_or("").trim();
+        let cir_code = slugify(cir_code_raw);
+        if cir_code.is_empty() {
+            continue;
+        }
+        let cir_name = i_name
+            .and_then(|idx| cols.get(idx))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Região de Saúde / CIR {cir_code_raw}"));
+        by_ibge6.insert(
+            ibge6.clone(),
+            SusCirRecord {
+                ibge6,
+                cir_code,
+                cir_name,
+            },
+        );
+    }
+    by_ibge6.into_values().collect()
+}
+
+/// Seeds the `sus_cir` transversal mesh from parsed official SUS CIR / Região de Saúde records.
+pub fn sync_sus_cir_from_records_db(
+    db: &CivicSqlDb,
+    records: &[SusCirRecord],
+    reference_year: i64,
+    source_name: &str,
+) -> StoreResult<usize> {
+    if records.is_empty() {
+        return Ok(0);
+    }
+    let tid_by_ibge6 = load_mun_maps_by_ibge6(db, None)?;
+    let mut groups: BTreeMap<String, (String, String, BTreeSet<String>)> = BTreeMap::new();
+    for r in records {
+        let Some(tid) = tid_by_ibge6.get(&r.ibge6) else {
+            continue;
+        };
+        let gid = format!("cir-{}", r.cir_code);
+        let entry = groups
+            .entry(gid)
+            .or_insert_with(|| (r.cir_name.clone(), r.cir_code.clone(), BTreeSet::new()));
+        entry.2.insert(tid.clone());
+    }
+    let group_seeds: Vec<TransversalMeshGroupSeed> = groups
+        .into_iter()
+        .filter(|(_, (_, _, m))| !m.is_empty())
+        .map(|(gid, (name, code, members))| TransversalMeshGroupSeed {
+            group_id: gid,
+            name,
+            ibge_code: Some(code),
+            member_municipality_ids: members.into_iter().collect(),
+        })
+        .collect();
+    if group_seeds.is_empty() {
+        return Ok(0);
+    }
+    seed_transversal_mesh_db(
+        db,
+        &RegionalMeshSeed {
+            mesh_id: String::from("sus_cir"),
+            mesh_kind: String::from(MESH_KIND_SUS_CIR),
+            vintage_year: reference_year,
+            valid_from: format!("{reference_year}-01-01"),
+            valid_to: None,
+            is_exact_partition: false,
+            source_name: source_name.to_owned(),
+        },
+        &group_seeds,
+    )
+}
+
+/// Persists DATASUS SIH/SUS indicators, provenance, real O-D flows in `territory_flows`
+/// (with strict `k >= 5` LGPD k-anonymity), and `sus_cir` referral clusters.
+pub(crate) fn persist_sih_od_with_pairs_db(
+    db: &CivicSqlDb,
+    tid_by_ibge6: &HashMap<String, String>,
+    regic_hubs: &HashMap<String, bool>,
+    acc: &HashMap<String, SihMunAccumulator>,
+    pairs: &HashMap<(String, String), SihOdPairAccumulator>,
+    ctx: &PersistSihOdCtx<'_>,
+) -> StoreResult<(usize, usize, usize, usize)> {
+    let (muns_ingested, indicators_upserted) =
+        persist_sih_od_db(db, tid_by_ibge6, regic_hubs, acc, ctx)?;
+
+    if pairs.is_empty() {
+        return Ok((muns_ingested, indicators_upserted, 0, 0));
+    }
+
+    let all_tid_by_ibge6 = load_mun_maps_by_ibge6(db, None)?;
+    let resolve_tid = |ibge6: &str| tid_by_ibge6.get(ibge6).or_else(|| all_tid_by_ibge6.get(ibge6));
+
+    let mut flow_inputs: Vec<TerritoryFlowInput> = Vec::new();
+    let mut dominant_hub_for_origin: BTreeMap<String, (String, i64)> = BTreeMap::new();
+
+    for ((orig_6, dest_6), pair) in pairs {
+        if orig_6 == dest_6 || pair.total_aihs < 5 {
+            continue;
+        }
+        let (Some(orig_tid), Some(dest_tid)) = (resolve_tid(orig_6), resolve_tid(dest_6)) else {
+            continue;
+        };
+        let res_evasion = acc
+            .get(orig_6)
+            .map_or(pair.total_aihs, |m| m.resident_evasion_total.max(pair.total_aihs));
+        let share_ppm = if res_evasion > 0 {
+            i64::try_from((i128::from(pair.total_aihs) * 1_000_000) / i128::from(res_evasion))
+                .unwrap_or(1_000_000)
+                .clamp(0, 1_000_000)
+        } else {
+            0
+        };
+
+        flow_inputs.push(TerritoryFlowInput {
+            flow_kind: TerritoryFlowKind::DatasusSihOd,
+            origin_territory_id: orig_tid.clone(),
+            destination_territory_id: dest_tid.clone(),
+            reference_year: ctx.year,
+            flow_count: pair.total_aihs,
+            flow_value_x10000: pair.high_complexity_aihs.saturating_mul(10_000),
+            flow_share_ppm: share_ppm,
+            policy_domain_code: Some(String::from("saude")),
+            source_name: String::from(SRC_SIH_NAME),
+            metadata_json: Some(
+                serde_json::json!({
+                    "icsap_aihs": pair.icsap_aihs,
+                    "high_complexity_aihs": pair.high_complexity_aihs,
+                    "med_complexity_aihs": pair.med_complexity_aihs,
+                    "as_of_competencia": ctx.as_of_comp,
+                })
+                .to_string(),
+            ),
+        });
+
+        let replace = dominant_hub_for_origin
+            .get(orig_tid)
+            .is_none_or(|(_, best)| pair.total_aihs > *best);
+        if replace {
+            dominant_hub_for_origin.insert(orig_tid.clone(), (dest_tid.clone(), pair.total_aihs));
+        }
+    }
+
+    let flows_upserted = if flow_inputs.is_empty() {
+        0
+    } else {
+        upsert_territory_flows_db(db, &flow_inputs)?
+    };
+
+    // Deriva agrupamento `sus_cir` a partir dos polos hospitalares reais quando não houver tabela CIR oficial prévia
+    let mut cir_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (orig_tid, (hub_tid, _)) in dominant_hub_for_origin {
+        let entry = cir_groups.entry(hub_tid.clone()).or_default();
+        entry.insert(hub_tid);
+        entry.insert(orig_tid);
+    }
+    let has_official_cir = db
+        .query_opt(
+            "SELECT 1 FROM territory_meshes WHERE mesh_id = 'sus_cir' AND source_name NOT LIKE '%DATASUS SIH%' LIMIT 1",
+            &[],
+        )?
+        .is_some();
+    let cir_seeded = if !has_official_cir && !cir_groups.is_empty() {
+        let seeds: Vec<TransversalMeshGroupSeed> = cir_groups
+            .into_iter()
+            .filter(|(_, m)| m.len() >= 2)
+            .map(|(hub_tid, members)| {
+                let slug = slugify(&hub_tid);
+                TransversalMeshGroupSeed {
+                    group_id: format!("cir-sih-{slug}"),
+                    name: format!("Região de Saúde / Polo SIH ({hub_tid})"),
+                    ibge_code: None,
+                    member_municipality_ids: members.into_iter().collect(),
+                }
+            })
+            .collect();
+        if seeds.is_empty() {
+            0
+        } else {
+            seed_transversal_mesh_db(
+                db,
+                &RegionalMeshSeed {
+                    mesh_id: String::from("sus_cir"),
+                    mesh_kind: String::from(MESH_KIND_SUS_CIR),
+                    vintage_year: ctx.year,
+                    valid_from: format!("{}-01-01", ctx.year),
+                    valid_to: None,
+                    is_exact_partition: false,
+                    source_name: String::from(SRC_SIH_NAME),
+                },
+                &seeds,
+            )?
+        }
+    } else {
+        0
+    };
+
+    Ok((muns_ingested, indicators_upserted, flows_upserted, cir_seeded))
+}
+
 fn discover_cached_year_files(
     year_dir: &Path,
     target_year: i64,
@@ -576,6 +882,7 @@ pub async fn sync_datasus_sih_od_db(
         .collect();
 
     let mut acc: HashMap<String, SihMunAccumulator> = HashMap::new();
+    let mut pairs: HashMap<(String, String), SihOdPairAccumulator> = HashMap::new();
     let mut stats = BatchAccumStats::default();
     let mut processed_paths: Vec<PathBuf> = Vec::with_capacity(files_to_sync.len());
     let mut files_processed = 0_usize;
@@ -604,7 +911,9 @@ pub async fn sync_datasus_sih_od_db(
             continue;
         }
 
-        match read_dbc_file(&local_path).and_then(|tbl| accumulate_sih_dbc_table(&tbl, &mut acc)) {
+        match read_dbc_file(&local_path)
+            .and_then(|tbl| accumulate_sih_dbc_table_with_pairs(&tbl, &mut acc, &mut pairs))
+        {
             Ok((r, norm, cont, bad)) => {
                 stats.rows_read += r;
                 stats.normal_aihs += norm;
@@ -649,6 +958,21 @@ pub async fn sync_datasus_sih_od_db(
         });
     }
 
+    let cir_csv_path = source_cache_dir(raw_dir, "sus_cir").join("sus_cir.csv");
+    if cir_csv_path.is_file()
+        && let Ok(raw_cir) = std::fs::read(&cir_csv_path)
+    {
+        let cir_records = parse_sus_cir_csv(&raw_cir);
+        if !cir_records.is_empty() {
+            let _ = sync_sus_cir_from_records_db(
+                db,
+                &cir_records,
+                target_year,
+                "DATASUS / IBGE — Regiões de Saúde (CIR)",
+            )?;
+        }
+    }
+
     let sha = hash_multiple_files(&processed_paths)?;
     let ctx = PersistSihOdCtx {
         year: target_year,
@@ -657,8 +981,8 @@ pub async fn sync_datasus_sih_od_db(
         is_truncated,
         sha256: &sha,
     };
-    let (muns_ingested, indicators_upserted) =
-        persist_sih_od_db(db, &tid_by_ibge6, &regic_hubs, &acc, &ctx)?;
+    let (muns_ingested, indicators_upserted, _flows_upserted, _cir_seeded) =
+        persist_sih_od_with_pairs_db(db, &tid_by_ibge6, &regic_hubs, &acc, &pairs, &ctx)?;
 
     Ok(DatasusSihOdSyncReport {
         status: String::from(if is_truncated { "partial" } else { "ingested" }),
@@ -790,5 +1114,87 @@ mod tests {
             .get_i64(0)
             .unwrap();
         assert_eq!(recife_hub, 10_000);
+    }
+
+    #[test]
+    fn sih_od_persists_k_anonymous_territory_flows_and_sus_cir_transversal_mesh() {
+        let mut data = Vec::new();
+        // 6 admissions Olinda (260960) -> Recife (261160) (passes k >= 5)
+        for _ in 0..4 {
+            data.extend_from_slice(b" 1260960261160C50903");
+        }
+        for _ in 0..2 {
+            data.extend_from_slice(b" 1260960261160J18102");
+        }
+        // 3 admissions Paulista (261070) -> Recife (261160) (suppressed by k < 5!)
+        for _ in 0..3 {
+            data.extend_from_slice(b" 1261070261160C50903");
+        }
+
+        let tbl = DbcTable {
+            record_count: 9,
+            record_len: 20,
+            fields: vec![
+                DbfField { name: String::from("IDENT"), field_type: b'C', offset: 1, len: 1 },
+                DbfField { name: String::from("MUNIC_RES"), field_type: b'C', offset: 2, len: 6 },
+                DbfField { name: String::from("MUNIC_MOV"), field_type: b'C', offset: 8, len: 6 },
+                DbfField { name: String::from("DIAG_PRINC"), field_type: b'C', offset: 14, len: 4 },
+                DbfField { name: String::from("COMPLEX"), field_type: b'C', offset: 18, len: 2 },
+            ],
+            data,
+        };
+
+        let mut acc = HashMap::new();
+        let mut pairs = HashMap::new();
+        accumulate_sih_dbc_table_with_pairs(&tbl, &mut acc, &mut pairs).unwrap();
+
+        let db = seed_test_db();
+        let now = utc_now_iso();
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br-pe-paulista', 'br-pe', 'municipality', 'Paulista', '2610707', ?1)",
+                &[SqlParam::from(now.as_str())],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let tid_map = load_mun_maps_by_ibge6(&db, None).unwrap();
+        let regic = load_regic_health_hub_flags(&db).unwrap();
+        let ctx = PersistSihOdCtx {
+            year: 2025,
+            as_of_comp: "2025-12",
+            is_provisional: false,
+            is_truncated: false,
+            sha256: "sha_sih_pairs",
+        };
+        let (_, _, flows_upserted, cir_seeded) =
+            persist_sih_od_with_pairs_db(&db, &tid_map, &regic, &acc, &pairs, &ctx).unwrap();
+        assert_eq!(flows_upserted, 1, "only Olinda -> Recife (>= 5 AIHs) must persist");
+        assert_eq!(cir_seeded, 2, "sus_cir must link Recife + Olinda");
+
+        let flows = capiba_store::regional_repo::list_territory_flows_db(
+            &db,
+            "br-pe-recife",
+            Some(TerritoryFlowKind::DatasusSihOd),
+            Some(2025),
+        )
+        .unwrap();
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].origin_territory_id, "br-pe-olinda");
+        assert_eq!(flows[0].flow_count, 6);
+        assert_eq!(flows[0].flow_share_ppm, 1_000_000);
+
+        // Official SUS CIR CSV overrides derived SIH cluster cleanly
+        let cir_csv = b"CO_IBGE;CO_CIR;NO_CIR\n2611606;26001;I GERES / CIR Recife\n2609600;26001;I GERES / CIR Recife\n2610707;26001;I GERES / CIR Recife\n";
+        let cir_recs = parse_sus_cir_csv(cir_csv);
+        assert_eq!(cir_recs.len(), 3);
+        let seeded = sync_sus_cir_from_records_db(&db, &cir_recs, 2025, "DATASUS CIR").unwrap();
+        assert_eq!(seeded, 3);
+        let regions = capiba_store::regional_repo::list_regions_db(&db, None, Some("sus_cir")).unwrap();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].id, "cir-26001");
+        assert_eq!(regions[0].leaf_municipality_count, 3);
     }
 }

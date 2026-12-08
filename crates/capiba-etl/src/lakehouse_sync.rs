@@ -34,7 +34,7 @@ use capiba_lakehouse::geo::GeoTerritoryFeature;
 use capiba_lakehouse::graph::{
     CivicGraphPort, CsrCivicGraph, extract_multi_issuer_sanctions_as_of, has_active_sanction_as_of,
 };
-use capiba_lakehouse::iceberg::{CoddMetricCell, SilverRow, SilverTable};
+use capiba_lakehouse::iceberg::{CoddMetricCell, GoldRegionalRollup, SilverRow, SilverTable};
 use capiba_lakehouse::iceberg_parquet::{
     ParquetVectorStore, SilverAmendmentRow, SilverTerritoryMetricRow,
     write_gold_snapshots_parquet, write_silver_amendments_parquet,
@@ -65,6 +65,8 @@ pub struct LakehouseSyncReport {
     pub bronze_objects_total: usize,
     pub silver_rows_written: usize,
     pub gold_snapshots_count: usize,
+    #[serde(default)]
+    pub gold_regional_rollups_count: usize,
     pub parquet_files_written: usize,
     pub pmtiles_features_count: usize,
     pub pmtiles_byte_len: u64,
@@ -1819,6 +1821,96 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 .join("latest.parquet");
             let _ = write_gold_snapshots_parquet(&gold_snapshots, &p).map_err(map_lk_err)?;
             parquet_files_written += 1;
+            let part_paths = lakehouse
+                .iceberg
+                .save_gold_snapshots_partitioned_parquet(&gold_snapshots)
+                .map_err(map_lk_err)?;
+            parquet_files_written += part_paths.len();
+        }
+    }
+
+    let mut regional_rollups: Vec<GoldRegionalRollup> = {
+        let db_reg = db.clone();
+        let lk_iceberg_reg = lakehouse.iceberg.clone();
+        tokio::task::spawn_blocking(move || {
+            lk_iceberg_reg.compute_gold_regional_rollups_from_sql(&db_reg, None, None)
+        })
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao calcular gold_regional_rollups: {e}")))?
+        .map_err(map_lk_err)?
+    };
+    {
+        let mut seen_rollup_keys: std::collections::BTreeSet<(String, String, i32, String)> =
+            regional_rollups
+                .iter()
+                .map(|r| {
+                    (
+                        r.mesh_id.clone(),
+                        r.territory_id.clone(),
+                        r.valid_year,
+                        r.metric_code.clone(),
+                    )
+                })
+                .collect();
+        let closure_rows = db
+            .query_rows_async(
+                "SELECT tc.mesh_id, tc.ancestor_id, COALESCE(t.level, 'region'), tc.descendant_id
+                 FROM territory_closure tc
+                 LEFT JOIN territories t ON t.id = tc.ancestor_id
+                 WHERE tc.ancestor_id != tc.descendant_id
+                 ORDER BY tc.mesh_id ASC, tc.ancestor_id ASC, tc.descendant_id ASC",
+                &[],
+            )
+            .await?;
+        let mut by_mesh: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, (String, Vec<String>)>,
+        > = std::collections::BTreeMap::new();
+        for r in &closure_rows {
+            let mid = r.get_string(0)?;
+            let anc = r.get_string(1)?;
+            let lvl = r.get_string(2)?;
+            let desc = r.get_string(3)?;
+            let entry = by_mesh
+                .entry(mid)
+                .or_default()
+                .entry(anc)
+                .or_insert_with(|| (lvl, Vec::new()));
+            if !entry.1.contains(&desc) {
+                entry.1.push(desc);
+            }
+        }
+        for (mesh_id, reg_map) in by_mesh {
+            let regions: Vec<(String, String, Vec<String>)> = reg_map
+                .into_iter()
+                .map(|(rid, (lvl, leaves))| (rid, lvl, leaves))
+                .collect();
+            for row in lakehouse
+                .iceberg
+                .compute_gold_regional_rollups_from_silver(&mesh_id, &regions, None)
+                .map_err(map_lk_err)?
+            {
+                let key = (
+                    row.mesh_id.clone(),
+                    row.territory_id.clone(),
+                    row.valid_year,
+                    row.metric_code.clone(),
+                );
+                if seen_rollup_keys.insert(key) {
+                    regional_rollups.push(row);
+                }
+            }
+        }
+        if !regional_rollups.is_empty() {
+            let payload = serde_json::to_vec(&regional_rollups).map_err(|e| {
+                StoreError::BadRequest(format!("Erro JSON gold_regional_rollups: {e}"))
+            })?;
+            let prov_sha = sha256_hex(&payload);
+            let receipt = lakehouse
+                .iceberg
+                .materialize_gold_regional_rollups_parquet(&regional_rollups, &prov_sha)
+                .map_err(map_lk_err)?;
+            parquet_files_written += receipt.partitions.len();
         }
     }
 
@@ -2779,6 +2871,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         bronze_objects_total: manifest.bronze_objects_count,
         silver_rows_written,
         gold_snapshots_count: gold_snapshots.len(),
+        gold_regional_rollups_count: regional_rollups.len(),
         parquet_files_written,
         pmtiles_features_count: pmtiles_meta.feature_count,
         pmtiles_byte_len: pmtiles_meta.byte_len,
@@ -3730,6 +3823,122 @@ mod tests {
         assert_eq!(p2025.theta_basin_ppm, Some(700_000));
         assert_eq!(p2025.theta_basin_source.as_deref(), Some("uf_sanitation_proxy_as_of_2023"));
         assert_eq!(traj.theta_basin_source.as_deref(), Some("mixed"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn gold_regional_rollups_export_preserves_transversal_meshes_and_interstate_consortia() {
+        let tmp = std::env::temp_dir().join(format!("capiba_sync_reg_rollup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let stat = tmp.join("static");
+        std::fs::create_dir_all(&stat).unwrap();
+        let db_path = tmp.join("capiba_reg.sqlite");
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        db.init_schema_async().await.expect("init schema");
+
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, name, level, parent_id, metadata_json, created_at)
+                 VALUES ('br-pe', 'Pernambuco', 'state', NULL, '{\"uf\":\"PE\"}', '2025-01-01T00:00:00Z'),
+                        ('br-pb', 'Paraiba', 'state', NULL, '{\"uf\":\"PB\"}', '2025-01-01T00:00:00Z'),
+                        ('br-pe-petrolina', 'Petrolina', 'municipality', 'br-pe', '{\"uf\":\"PE\",\"ibge_code\":\"2611101\"}', '2025-01-01T00:00:00Z'),
+                        ('br-ba-juazeiro', 'Juazeiro', 'municipality', NULL, '{\"uf\":\"BA\",\"ibge_code\":\"2918407\"}', '2025-01-01T00:00:00Z'),
+                        ('br-rm-ride-petrolina-juazeiro', 'RIDE Petrolina-Juazeiro', 'metropolitan_region', NULL, '{\"mesh_id\":\"rm_ride\"}', '2025-01-01T00:00:00Z'),
+                        ('br-cir-petrolina', 'CIR Petrolina', 'health_region', 'br-pe', '{\"uf\":\"PE\",\"mesh_id\":\"sus_cir\"}', '2025-01-01T00:00:00Z'),
+                        ('consortium:c-inter-1', 'Consorcio Intermunicipal Sao Francisco', 'intermunicipal_consortium', NULL, '{\"territory_scope\":\"consortium\",\"ufs\":[\"PE\",\"BA\"]}', '2025-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_meshes (mesh_id, mesh_kind, vintage_year, valid_from, is_exact_partition, source_name, created_at)
+                 VALUES ('rm_ride', 'official_transversal', 2025, '2025-01-01', 1, 'IBGE', '2025-01-01T00:00:00Z'),
+                        ('sus_cir', 'official_transversal', 2025, '2025-01-01', 1, 'DATASUS', '2025-01-01T00:00:00Z'),
+                        ('munic_consortia', 'intermunicipal_consortium', 2025, '2025-01-01', 0, 'IBGE', '2025-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_closure (mesh_id, ancestor_id, descendant_id, depth)
+                 VALUES ('rm_ride', 'br-rm-ride-petrolina-juazeiro', 'br-pe-petrolina', 1),
+                        ('rm_ride', 'br-rm-ride-petrolina-juazeiro', 'br-ba-juazeiro', 1),
+                        ('sus_cir', 'br-cir-petrolina', 'br-pe-petrolina', 1),
+                        ('munic_consortia', 'consortium:c-inter-1', 'br-pe-petrolina', 1),
+                        ('munic_consortia', 'consortium:c-inter-1', 'br-ba-juazeiro', 1)",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+                 VALUES ('br-pe-petrolina', 'saneamento_adequado_pct', 820000, '%', 2025, 'SNIS', '2025-06-01T00:00:00Z'),
+                        ('br-ba-juazeiro', 'saneamento_adequado_pct', 780000, '%', 2025, 'SNIS', '2025-06-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, policy_domain_code, created_at)
+                 VALUES ('c-inter-1', 'Consorcio Intermunicipal SF', 'executive', 'public_consortium', 'intermunicipal', 'saude', '2025-06-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO contractors (id, cnpj, cnpj_root_8, legal_name, source_name, created_at)
+                 VALUES ('ctr-reg-1', '12345678000199', '12345678', 'Empresa Regional LTDA', 'PNCP', '2025-06-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, amendments_value_cents, paid_value_cents, start_date, status, source_name, updated_at)
+                 VALUES ('pc-cons-1', '001/2025', 'ctr-reg-1', 'c-inter-1', 'consortium:c-inter-1', 'saude', 'Compra compartilhada', 15000000, 0, 7500000, '2025-03-01', 'active', 'PNCP', '2025-06-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_rollup_snapshots (mesh_id, territory_id, territory_level, valid_year, metric_code, n_total, n_known, n_applicable_unknown, n_inapplicable, n_not_askable, eligible_universe, coverage_ppm, num_sum_text, den_sum_text, ratio_ppm, ratio_codd_tag, flags_bitmask, level1_packed_byte, computed_at)
+                 VALUES ('rm_ride', 'br-rm-ride-petrolina-juazeiro', 'metropolitan_region', 2025, 'saneamento_adequado_pct', 2, 2, 0, 0, 0, 2, 1000000, '1600000', '2000000', 800000, 0, 0, 2, '2025-06-01T00:00:00Z'),
+                        ('munic_consortia', 'consortium:c-inter-1', 'intermunicipal_consortium', 2025, 'consortium_hub_capture_ratio_ppm', 2, 2, 0, 0, 0, 2, 1000000, '350000', '1000000', 350000, 0, 0, 1, '2025-06-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed regional rollups");
+
+        let rep = sync_lakehouse(&db_path, &stat, None)
+            .await
+            .expect("sync_lakehouse regional");
+        assert!(rep.gold_regional_rollups_count >= 3);
+
+        let lk_dir = PathBuf::from(&rep.lakehouse_dir);
+        assert!(
+            lk_dir
+                .join("warehouse/capiba/gold_regional_rollups/mesh=rm_ride/valid_year=2025/part.parquet")
+                .exists(),
+            "deve materializar particao Parquet rm_ride/valid_year=2025"
+        );
+        assert!(
+            lk_dir
+                .join("warehouse/capiba/gold_regional_rollups/mesh=munic_consortia/valid_year=2025/part.parquet")
+                .exists(),
+            "deve materializar particao Parquet munic_consortia/valid_year=2025"
+        );
+
+        let lk = CapibaLakehouse::open_local(lk_dir);
+        let consortia_rows = lk
+            .iceberg
+            .load_gold_regional_rollups_parquet(Some("munic_consortia"), Some(2025))
+            .expect("load munic_consortia parquet");
+        assert!(
+            consortia_rows
+                .iter()
+                .any(|r| r.territory_id == "consortium:c-inter-1"
+                    && r.territory_scope == "consortium"
+                    && r.uf == "BR"),
+            "consorcio interestadual deve preservar territory_scope='consortium' e uf='BR'"
+        );
+
+        let cir_rows = lk
+            .iceberg
+            .load_gold_regional_rollups_parquet(Some("sus_cir"), None)
+            .expect("load sus_cir parquet");
+        assert!(
+            cir_rows
+                .iter()
+                .any(|r| r.territory_id == "br-cir-petrolina" && r.mesh_id == "sus_cir"),
+            "sus_cir sem rollup precomputado deve ser derivado via build_gold_regional_rollups_from_snapshots"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -567,8 +567,12 @@ pub fn sync_contract_facility_links_db(db: &CivicSqlDb) -> StoreResult<ContractL
             }
             let merged = merge_json_objects(existing_meta, &json!({ "cnpj_root_8": root8 }).to_string());
             tx.execute(
-                "UPDATE contractors SET metadata_json = ?1 WHERE id = ?2",
-                &[SqlParam::from(merged), SqlParam::from(cid)],
+                "UPDATE contractors SET metadata_json = ?1, cnpj_root_8 = ?2 WHERE id = ?3",
+                &[
+                    SqlParam::from(merged),
+                    SqlParam::from(root8.as_str()),
+                    SqlParam::from(cid),
+                ],
             )?;
             contractors_updated += 1;
         }

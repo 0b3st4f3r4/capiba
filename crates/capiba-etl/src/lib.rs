@@ -64,7 +64,23 @@ pub mod fase2 {
         TransfereGovEmenda, fetch_transferegov_emendas_for_city, persist_transferegov_emendas,
         persist_transferegov_emendas_db,
     };
-    pub use crate::connectors::channels::is_official_brazilian_domain;
+    pub use crate::connectors::channels::{
+        AuditedRfbPncpChannelException, ChannelDispatchDecision, ChannelDispatchSyncReport,
+        enforce_channel_dispatch_policy, enforce_channel_dispatch_policy_db,
+        evaluate_channel_dispatch_policy, is_non_gov_institutional_domain,
+        is_official_brazilian_domain, upsert_authority_channel_with_policy_db,
+    };
+    pub use crate::connectors::fiscal_flow::{
+        FiscalFlowSyncReport, backfill_contractors_cnpj_root8_db, sync_fiscal_flow_edges_db,
+    };
+    pub use crate::connectors::ibge_regic_risk_consortia::{
+        MunicConsortiaSyncReport, sync_munic_consortia_and_hub_capture_db,
+    };
+    pub use crate::connectors::jurisdiction_meshes::{
+        ClassIiSyncReport, IntraurbanSanitationSyncReport, OFFICIAL_34_DSEIS,
+        compute_and_persist_intraurban_sanitation_gaps_db, seed_class_ii_federal_authorities_db,
+        sync_class_ii_jurisdiction_meshes_db,
+    };
     pub use crate::connectors::ibge::{
         IbgeBairrosReport, ingest_ibge_official_bairros, ingest_ibge_official_bairros_db,
     };
