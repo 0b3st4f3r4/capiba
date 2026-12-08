@@ -3,6 +3,7 @@
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use capiba_stoch::core::{Constraint, HaltCause, MissingSlot, Regime};
 use capiba_stoch::math::vital::{SurvivalOutcome, survival_outcome};
 
@@ -18,6 +19,12 @@ pub const MEDIATED_RATE_LIMIT_WINDOW_MINUTES: i64 = 60;
 pub const MEDIATED_RATE_LIMIT_MAX_SIGNALS: i64 = 5;
 /// Default deadline (in days) for the community review window in `response_under_review` (`DEC-048`).
 pub const RESPONSE_REVIEW_SLA_DAYS: i64 = 15;
+/// Minimum distinct anti-Sybil nullifiers required by Súmula 227 STJ dual quorum against sabotage.
+pub const CONTRACT_SUBJECT_QUORUM_MIN_NULLIFIERS: i64 = 5;
+/// Minimum distinct neighborhoods/locations required for continuous contracts and concessions.
+pub const CONTRACT_SUBJECT_QUORUM_MIN_LOCATIONS: i64 = 2;
+/// Minimum elapsed window (48 hours) required before lifting pre-quorum suppression.
+pub const CONTRACT_SUBJECT_QUORUM_MIN_WINDOW_SECS: i64 = 48 * 3_600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AlgedoniaConfig {
@@ -533,6 +540,709 @@ pub fn evaluate_next_trust_tier(
     }
 }
 
+/// Target subject kind for `algedonic_signals` (`public_service | public_facility | public_contract | concession_operator`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SignalTargetSubjectKind {
+    PublicService,
+    PublicFacility,
+    PublicContract,
+    ConcessionOperator,
+}
+
+impl SignalTargetSubjectKind {
+    /// Parses canonical snake_case or kebab-case target subject kind.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+        match norm.as_str() {
+            "public_service" => Some(Self::PublicService),
+            "public_facility" => Some(Self::PublicFacility),
+            "public_contract" => Some(Self::PublicContract),
+            "concession_operator" => Some(Self::ConcessionOperator),
+            _ => None,
+        }
+    }
+
+    /// Canonical database/API code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PublicService => "public_service",
+            Self::PublicFacility => "public_facility",
+            Self::PublicContract => "public_contract",
+            Self::ConcessionOperator => "concession_operator",
+        }
+    }
+
+    /// Alias for [`Self::as_str`].
+    #[must_use]
+    pub const fn as_code(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// Returns `true` for private contractors and concession operators subject to Súmula 227 STJ protection.
+    #[must_use]
+    pub const fn is_contract_or_concession(self) -> bool {
+        matches!(self, Self::PublicContract | Self::ConcessionOperator)
+    }
+}
+
+/// Input for the anti-sabotage / Súmula 227 STJ dual quorum evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DualQuorumInput {
+    pub subject_kind: SignalTargetSubjectKind,
+    /// `true` for continuous service contracts or concession operators; `false` for point works/facilities.
+    pub is_continuous_or_concession: bool,
+    pub distinct_nullifiers: i64,
+    pub distinct_locations: i64,
+    pub elapsed_window_secs: i64,
+    pub has_verified_s3star_divergence: bool,
+}
+
+/// Result of the anti-sabotage / Súmula 227 STJ dual quorum check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DualQuorumDecision {
+    pub quorum_met: bool,
+    pub requires_multi_location: bool,
+    pub nullifiers_met: bool,
+    pub locations_met: bool,
+    pub window_met: bool,
+    pub has_verified_s3star_divergence: bool,
+    pub public_exposure_allowed: bool,
+}
+
+impl DualQuorumDecision {
+    /// Returns `true` when a signal against a contract/concession subject must stay suppressed from public listings.
+    #[must_use]
+    pub fn is_suppressed_for(self, subject_kind: SignalTargetSubjectKind, current_tier: &str) -> bool {
+        is_contract_subject_suppressed_pre_quorum(
+            subject_kind,
+            current_tier,
+            self.quorum_met,
+            self.has_verified_s3star_divergence,
+        )
+    }
+}
+
+/// Evaluates anti-sabotage / Súmula 227 STJ dual quorum:
+/// - Point work / facility: `K >= 5` distinct nullifiers AND elapsed window `>= 48h`.
+/// - Continuous contract / concession operator: `K >= 5` distinct nullifiers AND `>= 2` locations AND `>= 48h`.
+#[must_use]
+pub const fn evaluate_anti_sabotage_dual_quorum(input: DualQuorumInput) -> DualQuorumDecision {
+    let requires_multi_location = input.is_continuous_or_concession
+        || matches!(input.subject_kind, SignalTargetSubjectKind::ConcessionOperator);
+    let nullifiers_met = input.distinct_nullifiers >= CONTRACT_SUBJECT_QUORUM_MIN_NULLIFIERS;
+    let locations_met = if requires_multi_location {
+        input.distinct_locations >= CONTRACT_SUBJECT_QUORUM_MIN_LOCATIONS
+    } else {
+        true
+    };
+    let window_met = input.elapsed_window_secs >= CONTRACT_SUBJECT_QUORUM_MIN_WINDOW_SECS;
+    let quorum_met = nullifiers_met && locations_met && window_met;
+    let public_exposure_allowed = quorum_met || input.has_verified_s3star_divergence;
+    DualQuorumDecision {
+        quorum_met,
+        requires_multi_location,
+        nullifiers_met,
+        locations_met,
+        window_met,
+        has_verified_s3star_divergence: input.has_verified_s3star_divergence,
+        public_exposure_allowed,
+    }
+}
+
+/// Returns `true` when a signal targeting `public_contract` or `concession_operator` must be
+/// suppressed from public HTTP listings (anti-Súmula 227 STJ / anti-astroturfing):
+/// - Never suppresses `public_service` or `public_facility`.
+/// - Never suppresses when `has_verified_s3star_divergence == true`.
+/// - Suppresses `logged` / `flagged_anomaly` / `mediated_institutional` or any pre-quorum state.
+#[must_use]
+pub fn is_contract_subject_suppressed_pre_quorum(
+    subject_kind: SignalTargetSubjectKind,
+    current_tier: &str,
+    dual_quorum_met: bool,
+    has_verified_s3star_divergence: bool,
+) -> bool {
+    if !subject_kind.is_contract_or_concession() || has_verified_s3star_divergence {
+        return false;
+    }
+    let tier = current_tier.trim();
+    let pre_promotion = tier.eq_ignore_ascii_case("logged")
+        || tier.eq_ignore_ascii_case("flagged_anomaly")
+        || tier.eq_ignore_ascii_case("mediated_institutional");
+    pre_promotion || !dual_quorum_met
+}
+
+/// Convenience helper computing [`DualQuorumDecision`] and checking public suppression in one call.
+#[must_use]
+pub fn is_contract_subject_suppressed_from_metrics(
+    input: DualQuorumInput,
+    current_tier: &str,
+) -> bool {
+    let decision = evaluate_anti_sabotage_dual_quorum(input);
+    decision.is_suppressed_for(input.subject_kind, current_tier)
+}
+
+/// Corresponding social/institutional collegiate bodies matched to the audited subject kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum CorrespondingCollegiateKind {
+    SchoolAndEducationCouncil,
+    HealthFacilityAndPolicyCouncil,
+    IndigenousHealthAndTerritoryCouncil,
+    SocialAssistanceAndChildRightsCouncil,
+    TraditionalCommunityAssociation,
+    UsersAndTariffCouncil,
+    WatershedCommittee,
+    ConsortiumAssemblyAndControl,
+    LegislativeBudgetCommittee,
+    IndependentObservatory,
+}
+
+impl CorrespondingCollegiateKind {
+    #[must_use]
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::SchoolAndEducationCouncil => "school_and_education_council",
+            Self::HealthFacilityAndPolicyCouncil => "health_facility_and_policy_council",
+            Self::IndigenousHealthAndTerritoryCouncil => "indigenous_health_and_territory_council",
+            Self::SocialAssistanceAndChildRightsCouncil => {
+                "social_assistance_and_child_rights_council"
+            }
+            Self::TraditionalCommunityAssociation => "traditional_community_association",
+            Self::UsersAndTariffCouncil => "users_and_tariff_council",
+            Self::WatershedCommittee => "watershed_committee",
+            Self::ConsortiumAssemblyAndControl => "consortium_assembly_and_control",
+            Self::LegislativeBudgetCommittee => "legislative_budget_committee",
+            Self::IndependentObservatory => "independent_observatory",
+        }
+    }
+
+    #[must_use]
+    pub const fn label_pt(self) -> &'static str {
+        match self {
+            Self::SchoolAndEducationCouncil => "Conselho Escolar / CME / CAE / CACS-FUNDEB",
+            Self::HealthFacilityAndPolicyCouncil => "Conselho Gestor / CMS",
+            Self::IndigenousHealthAndTerritoryCouncil => "CLSI / CONDISI / DSEI",
+            Self::SocialAssistanceAndChildRightsCouncil => {
+                "CMAS / CMDCA / Conselho Tutelar"
+            }
+            Self::TraditionalCommunityAssociation => {
+                "Associação Tradicional / Quilombola / RESEX"
+            }
+            Self::UsersAndTariffCouncil => {
+                "Conselho de Usuários (Lei 13.460/2017) / Tarifário"
+            }
+            Self::WatershedCommittee => "Comitê de Bacia Hidrográfica (CBH)",
+            Self::ConsortiumAssemblyAndControl => {
+                "Assembleia e Conselhos/CGMs/TCEs Consorciados"
+            }
+            Self::LegislativeBudgetCommittee => "Comissão Temática / Orçamentária",
+            Self::IndependentObservatory => "Observatório Independente",
+        }
+    }
+}
+
+/// Resolves the corresponding oversight collegiates for a target subject, domain, and territorial context.
+#[must_use]
+pub fn corresponding_collegiates_for_subject(
+    subject_kind: SignalTargetSubjectKind,
+    domain_code: &str,
+    is_consortium: bool,
+    is_indigenous_or_traditional: bool,
+) -> Vec<CorrespondingCollegiateKind> {
+    let mut out = Vec::new();
+    let dom = domain_code.trim().to_ascii_lowercase();
+
+    match subject_kind {
+        SignalTargetSubjectKind::PublicFacility => {
+            if is_indigenous_or_traditional {
+                out.push(CorrespondingCollegiateKind::IndigenousHealthAndTerritoryCouncil);
+                out.push(CorrespondingCollegiateKind::TraditionalCommunityAssociation);
+            }
+            if dom.contains("educa") || dom.contains("ideb") || dom.contains("escola") {
+                out.push(CorrespondingCollegiateKind::SchoolAndEducationCouncil);
+            }
+            if dom.contains("saude") || dom.contains("health") || dom.contains("sus") {
+                out.push(CorrespondingCollegiateKind::HealthFacilityAndPolicyCouncil);
+            }
+            if dom.contains("assistencia")
+                || dom.contains("infancia")
+                || dom.contains("eca")
+                || dom.contains("suas")
+            {
+                out.push(CorrespondingCollegiateKind::SocialAssistanceAndChildRightsCouncil);
+            }
+            if dom.contains("agua")
+                || dom.contains("saneamento")
+                || dom.contains("meio_ambiente")
+            {
+                out.push(CorrespondingCollegiateKind::WatershedCommittee);
+            }
+            if out.is_empty() {
+                out.push(CorrespondingCollegiateKind::UsersAndTariffCouncil);
+            }
+        }
+        SignalTargetSubjectKind::ConcessionOperator => {
+            out.push(CorrespondingCollegiateKind::UsersAndTariffCouncil);
+            if dom.contains("agua")
+                || dom.contains("saneamento")
+                || dom.contains("meio_ambiente")
+            {
+                out.push(CorrespondingCollegiateKind::WatershedCommittee);
+            }
+            if is_consortium {
+                out.push(CorrespondingCollegiateKind::ConsortiumAssemblyAndControl);
+            }
+        }
+        SignalTargetSubjectKind::PublicContract | SignalTargetSubjectKind::PublicService => {
+            if is_consortium {
+                out.push(CorrespondingCollegiateKind::ConsortiumAssemblyAndControl);
+            }
+            if is_indigenous_or_traditional {
+                out.push(CorrespondingCollegiateKind::IndigenousHealthAndTerritoryCouncil);
+                out.push(CorrespondingCollegiateKind::TraditionalCommunityAssociation);
+            }
+            out.push(CorrespondingCollegiateKind::LegislativeBudgetCommittee);
+            out.push(CorrespondingCollegiateKind::IndependentObservatory);
+            if dom.contains("saude") || dom.contains("health") {
+                out.push(CorrespondingCollegiateKind::HealthFacilityAndPolicyCouncil);
+            } else if dom.contains("educa") {
+                out.push(CorrespondingCollegiateKind::SchoolAndEducationCouncil);
+            } else if dom.contains("assistencia") || dom.contains("infancia") {
+                out.push(CorrespondingCollegiateKind::SocialAssistanceAndChildRightsCouncil);
+            } else if dom.contains("agua") || dom.contains("saneamento") {
+                out.push(CorrespondingCollegiateKind::WatershedCommittee);
+            } else {
+                out.push(CorrespondingCollegiateKind::UsersAndTariffCouncil);
+            }
+        }
+    }
+
+    out
+}
+
+/// Input for evaluating anti-cooptation bypass (`council_veto_prohibited` + `rubber_stamp_divergence`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CooptationBypassInput {
+    /// True when targeting a concession or operating under local risk/coercion.
+    pub high_risk_coercion_or_concession: bool,
+    /// True when a local council/collegiate stamped or archived the matter as regular.
+    pub local_council_endorsed_regular: bool,
+    /// Number of corroborated citizen/OSC contestations against the local endorsement.
+    pub corroborated_contestations: i64,
+    /// Number of S3* field audits finding irregularity or access denied.
+    pub s3star_irregularities: i64,
+}
+
+/// Anti-cooptation bypass decision protecting citizens from captured local councils.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CooptationBypassDecision {
+    /// Local councils can never veto or freeze S1/S2 dispatch.
+    pub council_veto_prohibited: bool,
+    /// Parallel S2 copy is dispatched from `t = 0` under risk/coercion/concession.
+    pub parallel_s2_copy_from_t0: bool,
+    /// Elevated to `true` on the very 1st corroborated contestation or S3* divergence contradicting local endorsement.
+    pub rubber_stamp_divergence: bool,
+    /// Forces immediate escalation to State Sphere / Public Prosecutor (MPE/MPF/TCE/TCM).
+    pub escalate_to_state_and_mp: bool,
+}
+
+/// Evaluates anti-cooptation bypass rules:
+/// - `council_veto_prohibited`: always `true`, with parallel S2 copy from `t = 0` under risk/coercion/concession.
+/// - `rubber_stamp_divergence`: elevates to state sphere / MP on the very 1st contestation or S3* divergence.
+#[must_use]
+pub const fn evaluate_cooptation_bypass(input: CooptationBypassInput) -> CooptationBypassDecision {
+    let rubber_stamp_divergence = input.local_council_endorsed_regular
+        && (input.corroborated_contestations >= 1 || input.s3star_irregularities >= 1);
+    CooptationBypassDecision {
+        council_veto_prohibited: true,
+        parallel_s2_copy_from_t0: input.high_risk_coercion_or_concession,
+        rubber_stamp_divergence,
+        escalate_to_state_and_mp: rubber_stamp_divergence,
+    }
+}
+
+/// Classification of the competent municipal external audit court (`TCE` vs `TCM` vs `TCDF`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuditCourtKind {
+    Tce,
+    Tcm,
+    Tcdf,
+}
+
+/// Deterministic resolution of the competent audit court for a Brazilian UF / IBGE-7 municipality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MunicipalAuditCourt {
+    pub uf: &'static str,
+    pub court_code: &'static str,
+    pub authority_unit_id: &'static str,
+    pub kind: AuditCourtKind,
+    pub scope_level: &'static str,
+    pub is_tcm: bool,
+}
+
+const fn normalize_uf_from_ibge_prefix(prefix: &[u8]) -> Option<&'static str> {
+    if prefix.len() < 2 {
+        return None;
+    }
+    match (prefix[0], prefix[1]) {
+        (b'1', b'1') => Some("RO"),
+        (b'1', b'2') => Some("AC"),
+        (b'1', b'3') => Some("AM"),
+        (b'1', b'4') => Some("RR"),
+        (b'1', b'5') => Some("PA"),
+        (b'1', b'6') => Some("AP"),
+        (b'1', b'7') => Some("TO"),
+        (b'2', b'1') => Some("MA"),
+        (b'2', b'2') => Some("PI"),
+        (b'2', b'3') => Some("CE"),
+        (b'2', b'4') => Some("RN"),
+        (b'2', b'5') => Some("PB"),
+        (b'2', b'6') => Some("PE"),
+        (b'2', b'7') => Some("AL"),
+        (b'2', b'8') => Some("SE"),
+        (b'2', b'9') => Some("BA"),
+        (b'3', b'1') => Some("MG"),
+        (b'3', b'2') => Some("ES"),
+        (b'3', b'3') => Some("RJ"),
+        (b'3', b'5') => Some("SP"),
+        (b'4', b'1') => Some("PR"),
+        (b'4', b'2') => Some("SC"),
+        (b'4', b'3') => Some("RS"),
+        (b'5', b'0') => Some("MS"),
+        (b'5', b'1') => Some("MT"),
+        (b'5', b'2') => Some("GO"),
+        (b'5', b'3') => Some("DF"),
+        _ => None,
+    }
+}
+
+fn normalize_uf_str(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("br-")
+        .or_else(|| trimmed.strip_prefix("BR-"))
+        .unwrap_or(trimmed);
+    if stripped.eq_ignore_ascii_case("RO") {
+        Some("RO")
+    } else if stripped.eq_ignore_ascii_case("AC") {
+        Some("AC")
+    } else if stripped.eq_ignore_ascii_case("AM") {
+        Some("AM")
+    } else if stripped.eq_ignore_ascii_case("RR") {
+        Some("RR")
+    } else if stripped.eq_ignore_ascii_case("PA") {
+        Some("PA")
+    } else if stripped.eq_ignore_ascii_case("AP") {
+        Some("AP")
+    } else if stripped.eq_ignore_ascii_case("TO") {
+        Some("TO")
+    } else if stripped.eq_ignore_ascii_case("MA") {
+        Some("MA")
+    } else if stripped.eq_ignore_ascii_case("PI") {
+        Some("PI")
+    } else if stripped.eq_ignore_ascii_case("CE") {
+        Some("CE")
+    } else if stripped.eq_ignore_ascii_case("RN") {
+        Some("RN")
+    } else if stripped.eq_ignore_ascii_case("PB") {
+        Some("PB")
+    } else if stripped.eq_ignore_ascii_case("PE") {
+        Some("PE")
+    } else if stripped.eq_ignore_ascii_case("AL") {
+        Some("AL")
+    } else if stripped.eq_ignore_ascii_case("SE") {
+        Some("SE")
+    } else if stripped.eq_ignore_ascii_case("BA") {
+        Some("BA")
+    } else if stripped.eq_ignore_ascii_case("MG") {
+        Some("MG")
+    } else if stripped.eq_ignore_ascii_case("ES") {
+        Some("ES")
+    } else if stripped.eq_ignore_ascii_case("RJ") {
+        Some("RJ")
+    } else if stripped.eq_ignore_ascii_case("SP") {
+        Some("SP")
+    } else if stripped.eq_ignore_ascii_case("PR") {
+        Some("PR")
+    } else if stripped.eq_ignore_ascii_case("SC") {
+        Some("SC")
+    } else if stripped.eq_ignore_ascii_case("RS") {
+        Some("RS")
+    } else if stripped.eq_ignore_ascii_case("MS") {
+        Some("MS")
+    } else if stripped.eq_ignore_ascii_case("MT") {
+        Some("MT")
+    } else if stripped.eq_ignore_ascii_case("GO") {
+        Some("GO")
+    } else if stripped.eq_ignore_ascii_case("DF") {
+        Some("DF")
+    } else {
+        None
+    }
+}
+
+/// Deterministic `TCM` vs `TCE` rule:
+/// - `TCM-BA`, `TCM-GO`, `TCM-PA` are statewide municipal audit courts (`scope_level = "state"`).
+/// - `TCM-SP` applies **strictly** to IBGE `3550308` (`São Paulo`); all other SP municipalities resolve to `TCE-SP`.
+/// - `TCM-RJ` applies **strictly** to IBGE `3304557` (`Rio de Janeiro`); all other RJ municipalities resolve to `TCE-RJ`.
+/// - `DF` resolves to `TCDF`; all other UFs resolve to `TCE-<UF>`.
+#[must_use]
+pub fn resolve_municipal_audit_court(
+    uf: Option<&str>,
+    ibge7: Option<&str>,
+) -> Option<MunicipalAuditCourt> {
+    let ibge_clean = ibge7.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(code) = ibge_clean {
+        if code == "3550308" {
+            return Some(MunicipalAuditCourt {
+                uf: "SP",
+                court_code: "TCM-SP",
+                authority_unit_id: "tcm-sp",
+                kind: AuditCourtKind::Tcm,
+                scope_level: "municipal",
+                is_tcm: true,
+            });
+        }
+        if code == "3304557" {
+            return Some(MunicipalAuditCourt {
+                uf: "RJ",
+                court_code: "TCM-RJ",
+                authority_unit_id: "tcm-rj",
+                kind: AuditCourtKind::Tcm,
+                scope_level: "municipal",
+                is_tcm: true,
+            });
+        }
+    }
+
+    let resolved_uf = ibge_clean
+        .filter(|c| c.len() == 7 && c.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|c| normalize_uf_from_ibge_prefix(c.as_bytes()))
+        .or_else(|| uf.and_then(normalize_uf_str))?;
+
+    let court = match resolved_uf {
+        "BA" => MunicipalAuditCourt {
+            uf: "BA",
+            court_code: "TCM-BA",
+            authority_unit_id: "tcm-ba",
+            kind: AuditCourtKind::Tcm,
+            scope_level: "state",
+            is_tcm: true,
+        },
+        "GO" => MunicipalAuditCourt {
+            uf: "GO",
+            court_code: "TCM-GO",
+            authority_unit_id: "tcm-go",
+            kind: AuditCourtKind::Tcm,
+            scope_level: "state",
+            is_tcm: true,
+        },
+        "PA" => MunicipalAuditCourt {
+            uf: "PA",
+            court_code: "TCM-PA",
+            authority_unit_id: "tcm-pa",
+            kind: AuditCourtKind::Tcm,
+            scope_level: "state",
+            is_tcm: true,
+        },
+        "DF" => MunicipalAuditCourt {
+            uf: "DF",
+            court_code: "TCDF",
+            authority_unit_id: "tcdf",
+            kind: AuditCourtKind::Tcdf,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "RO" => MunicipalAuditCourt {
+            uf: "RO",
+            court_code: "TCE-RO",
+            authority_unit_id: "tce-ro",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "AC" => MunicipalAuditCourt {
+            uf: "AC",
+            court_code: "TCE-AC",
+            authority_unit_id: "tce-ac",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "AM" => MunicipalAuditCourt {
+            uf: "AM",
+            court_code: "TCE-AM",
+            authority_unit_id: "tce-am",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "RR" => MunicipalAuditCourt {
+            uf: "RR",
+            court_code: "TCE-RR",
+            authority_unit_id: "tce-rr",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "AP" => MunicipalAuditCourt {
+            uf: "AP",
+            court_code: "TCE-AP",
+            authority_unit_id: "tce-ap",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "TO" => MunicipalAuditCourt {
+            uf: "TO",
+            court_code: "TCE-TO",
+            authority_unit_id: "tce-to",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "MA" => MunicipalAuditCourt {
+            uf: "MA",
+            court_code: "TCE-MA",
+            authority_unit_id: "tce-ma",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "PI" => MunicipalAuditCourt {
+            uf: "PI",
+            court_code: "TCE-PI",
+            authority_unit_id: "tce-pi",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "CE" => MunicipalAuditCourt {
+            uf: "CE",
+            court_code: "TCE-CE",
+            authority_unit_id: "tce-ce",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "RN" => MunicipalAuditCourt {
+            uf: "RN",
+            court_code: "TCE-RN",
+            authority_unit_id: "tce-rn",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "PB" => MunicipalAuditCourt {
+            uf: "PB",
+            court_code: "TCE-PB",
+            authority_unit_id: "tce-pb",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "PE" => MunicipalAuditCourt {
+            uf: "PE",
+            court_code: "TCE-PE",
+            authority_unit_id: "tce-pe",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "AL" => MunicipalAuditCourt {
+            uf: "AL",
+            court_code: "TCE-AL",
+            authority_unit_id: "tce-al",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "SE" => MunicipalAuditCourt {
+            uf: "SE",
+            court_code: "TCE-SE",
+            authority_unit_id: "tce-se",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "MG" => MunicipalAuditCourt {
+            uf: "MG",
+            court_code: "TCE-MG",
+            authority_unit_id: "tce-mg",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "ES" => MunicipalAuditCourt {
+            uf: "ES",
+            court_code: "TCE-ES",
+            authority_unit_id: "tce-es",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "RJ" => MunicipalAuditCourt {
+            uf: "RJ",
+            court_code: "TCE-RJ",
+            authority_unit_id: "tce-rj",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "SP" => MunicipalAuditCourt {
+            uf: "SP",
+            court_code: "TCE-SP",
+            authority_unit_id: "tce-sp",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "PR" => MunicipalAuditCourt {
+            uf: "PR",
+            court_code: "TCE-PR",
+            authority_unit_id: "tce-pr",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "SC" => MunicipalAuditCourt {
+            uf: "SC",
+            court_code: "TCE-SC",
+            authority_unit_id: "tce-sc",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "RS" => MunicipalAuditCourt {
+            uf: "RS",
+            court_code: "TCE-RS",
+            authority_unit_id: "tce-rs",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "MS" => MunicipalAuditCourt {
+            uf: "MS",
+            court_code: "TCE-MS",
+            authority_unit_id: "tce-ms",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        "MT" => MunicipalAuditCourt {
+            uf: "MT",
+            court_code: "TCE-MT",
+            authority_unit_id: "tce-mt",
+            kind: AuditCourtKind::Tce,
+            scope_level: "state",
+            is_tcm: false,
+        },
+        _ => return None,
+    };
+    Some(court)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -897,5 +1607,199 @@ mod tests {
             evaluate_qualified_collective_mediation(&two_distinct_external, 0, 400_500, cfg);
         assert_eq!(tier_ok, "alert_ready");
         assert!(suppressed_ok);
+    }
+
+    #[test]
+    fn sumula_227_dual_quorum_protects_contracts_and_concessions_until_thresholds_or_s3star() {
+        assert_eq!(
+            SignalTargetSubjectKind::parse("concession_operator"),
+            Some(SignalTargetSubjectKind::ConcessionOperator)
+        );
+        assert_eq!(
+            SignalTargetSubjectKind::PublicContract.as_str(),
+            "public_contract"
+        );
+        assert!(!SignalTargetSubjectKind::PublicService.is_contract_or_concession());
+        assert!(!SignalTargetSubjectKind::PublicFacility.is_contract_or_concession());
+        assert!(SignalTargetSubjectKind::PublicContract.is_contract_or_concession());
+        assert!(SignalTargetSubjectKind::ConcessionOperator.is_contract_or_concession());
+
+        // Point work / facility: K >= 5 AND >= 48h, 1 location suffices.
+        let point_ok = evaluate_anti_sabotage_dual_quorum(DualQuorumInput {
+            subject_kind: SignalTargetSubjectKind::PublicContract,
+            is_continuous_or_concession: false,
+            distinct_nullifiers: 5,
+            distinct_locations: 1,
+            elapsed_window_secs: CONTRACT_SUBJECT_QUORUM_MIN_WINDOW_SECS,
+            has_verified_s3star_divergence: false,
+        });
+        assert!(point_ok.quorum_met);
+        assert!(!point_ok.requires_multi_location);
+        assert!(!point_ok.is_suppressed_for(SignalTargetSubjectKind::PublicContract, "alert_ready"));
+
+        // Point work below 48h stays suppressed.
+        let point_burst = DualQuorumInput {
+            subject_kind: SignalTargetSubjectKind::PublicContract,
+            is_continuous_or_concession: false,
+            distinct_nullifiers: 7,
+            distinct_locations: 1,
+            elapsed_window_secs: CONTRACT_SUBJECT_QUORUM_MIN_WINDOW_SECS - 1,
+            has_verified_s3star_divergence: false,
+        };
+        assert!(is_contract_subject_suppressed_from_metrics(point_burst, "alert_ready"));
+
+        // Continuous contract / concession operator requires >= 2 locations in addition to K >= 5 and >= 48h.
+        let concession_one_loc = DualQuorumInput {
+            subject_kind: SignalTargetSubjectKind::ConcessionOperator,
+            is_continuous_or_concession: true,
+            distinct_nullifiers: 6,
+            distinct_locations: 1,
+            elapsed_window_secs: CONTRACT_SUBJECT_QUORUM_MIN_WINDOW_SECS,
+            has_verified_s3star_divergence: false,
+        };
+        assert!(!evaluate_anti_sabotage_dual_quorum(concession_one_loc).quorum_met);
+        assert!(is_contract_subject_suppressed_from_metrics(
+            concession_one_loc,
+            "corroborated"
+        ));
+
+        let concession_two_loc = DualQuorumInput {
+            distinct_locations: 2,
+            ..concession_one_loc
+        };
+        assert!(evaluate_anti_sabotage_dual_quorum(concession_two_loc).quorum_met);
+        assert!(!is_contract_subject_suppressed_from_metrics(
+            concession_two_loc,
+            "alert_ready"
+        ));
+        // Still suppressed if tier remains logged or flagged_anomaly without S3*.
+        assert!(is_contract_subject_suppressed_from_metrics(
+            concession_two_loc,
+            "logged"
+        ));
+        assert!(is_contract_subject_suppressed_from_metrics(
+            concession_two_loc,
+            "flagged_anomaly"
+        ));
+
+        // Verified S3* divergence lifts suppression immediately.
+        assert!(!is_contract_subject_suppressed_pre_quorum(
+            SignalTargetSubjectKind::ConcessionOperator,
+            "logged",
+            false,
+            true,
+        ));
+        // PublicService is never suppressed by contract pre-quorum rule.
+        assert!(!is_contract_subject_suppressed_pre_quorum(
+            SignalTargetSubjectKind::PublicService,
+            "logged",
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn cooptation_bypass_and_corresponding_collegiates_prevent_local_capture() {
+        let bypass = evaluate_cooptation_bypass(CooptationBypassInput {
+            high_risk_coercion_or_concession: true,
+            local_council_endorsed_regular: true,
+            corroborated_contestations: 1,
+            s3star_irregularities: 0,
+        });
+        assert!(bypass.council_veto_prohibited);
+        assert!(bypass.parallel_s2_copy_from_t0);
+        assert!(bypass.rubber_stamp_divergence);
+        assert!(bypass.escalate_to_state_and_mp);
+
+        let no_endorsement = evaluate_cooptation_bypass(CooptationBypassInput {
+            high_risk_coercion_or_concession: true,
+            local_council_endorsed_regular: false,
+            corroborated_contestations: 1,
+            s3star_irregularities: 1,
+        });
+        assert!(no_endorsement.council_veto_prohibited);
+        assert!(no_endorsement.parallel_s2_copy_from_t0);
+        assert!(!no_endorsement.rubber_stamp_divergence);
+
+        let s3_rubber_stamp = evaluate_cooptation_bypass(CooptationBypassInput {
+            high_risk_coercion_or_concession: false,
+            local_council_endorsed_regular: true,
+            corroborated_contestations: 0,
+            s3star_irregularities: 1,
+        });
+        assert!(s3_rubber_stamp.rubber_stamp_divergence);
+        assert!(s3_rubber_stamp.escalate_to_state_and_mp);
+
+        let concession_cols = corresponding_collegiates_for_subject(
+            SignalTargetSubjectKind::ConcessionOperator,
+            "saneamento",
+            true,
+            false,
+        );
+        assert!(concession_cols.contains(&CorrespondingCollegiateKind::UsersAndTariffCouncil));
+        assert!(concession_cols.contains(&CorrespondingCollegiateKind::WatershedCommittee));
+        assert!(concession_cols.contains(&CorrespondingCollegiateKind::ConsortiumAssemblyAndControl));
+    }
+
+    #[test]
+    fn tcm_vs_tce_rule_enforces_ba_go_pa_statewide_and_sp_rj_capital_only() {
+        // BA, GO, PA are statewide TCMs regardless of municipality.
+        for (uf, ibge, expected_code, expected_id) in [
+            ("BA", "2927408", "TCM-BA", "tcm-ba"),
+            ("BA", "2910800", "TCM-BA", "tcm-ba"),
+            ("GO", "5208707", "TCM-GO", "tcm-go"),
+            ("PA", "1501402", "TCM-PA", "tcm-pa"),
+        ] {
+            let court = resolve_municipal_audit_court(Some(uf), Some(ibge)).expect("valid");
+            assert_eq!(court.court_code, expected_code);
+            assert_eq!(court.authority_unit_id, expected_id);
+            assert!(court.is_tcm);
+            assert_eq!(court.scope_level, "state");
+        }
+
+        // SP: TCM-SP ONLY for 3550308; Campinas (3509502) and unspecified SP -> TCE-SP.
+        let sp_cap = resolve_municipal_audit_court(Some("SP"), Some("3550308")).expect("sp cap");
+        assert_eq!(sp_cap.court_code, "TCM-SP");
+        assert_eq!(sp_cap.authority_unit_id, "tcm-sp");
+        assert_eq!(sp_cap.scope_level, "municipal");
+        assert!(sp_cap.is_tcm);
+
+        let sp_campinas =
+            resolve_municipal_audit_court(Some("SP"), Some("3509502")).expect("sp campinas");
+        assert_eq!(sp_campinas.court_code, "TCE-SP");
+        assert_eq!(sp_campinas.authority_unit_id, "tce-sp");
+        assert_eq!(sp_campinas.scope_level, "state");
+        assert!(!sp_campinas.is_tcm);
+
+        let sp_state = resolve_municipal_audit_court(Some("br-sp"), None).expect("sp state");
+        assert_eq!(sp_state.court_code, "TCE-SP");
+        assert!(!sp_state.is_tcm);
+
+        // RJ: TCM-RJ ONLY for 3304557; Niterói (3303302) and unspecified RJ -> TCE-RJ.
+        let rj_cap = resolve_municipal_audit_court(None, Some("3304557")).expect("rj cap");
+        assert_eq!(rj_cap.court_code, "TCM-RJ");
+        assert_eq!(rj_cap.authority_unit_id, "tcm-rj");
+        assert_eq!(rj_cap.scope_level, "municipal");
+        assert!(rj_cap.is_tcm);
+
+        let rj_niteroi =
+            resolve_municipal_audit_court(Some("RJ"), Some("3303302")).expect("rj niteroi");
+        assert_eq!(rj_niteroi.court_code, "TCE-RJ");
+        assert_eq!(rj_niteroi.authority_unit_id, "tce-rj");
+        assert!(!rj_niteroi.is_tcm);
+
+        // CE abolished TCM-CE -> TCE-CE; DF -> TCDF; PE -> TCE-PE.
+        assert_eq!(
+            resolve_municipal_audit_court(Some("CE"), Some("2304400")).unwrap().court_code,
+            "TCE-CE"
+        );
+        assert_eq!(
+            resolve_municipal_audit_court(Some("DF"), Some("5300108")).unwrap().court_code,
+            "TCDF"
+        );
+        assert_eq!(
+            resolve_municipal_audit_court(Some("PE"), Some("2611606")).unwrap().court_code,
+            "TCE-PE"
+        );
     }
 }

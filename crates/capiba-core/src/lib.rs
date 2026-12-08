@@ -38,6 +38,34 @@ pub mod regional;
 pub mod reputation;
 pub mod sha256;
 
+pub use algedonia::{
+    AuditCourtKind, CONTRACT_SUBJECT_QUORUM_MIN_LOCATIONS,
+    CONTRACT_SUBJECT_QUORUM_MIN_NULLIFIERS, CONTRACT_SUBJECT_QUORUM_MIN_WINDOW_SECS,
+    CooptationBypassDecision, CooptationBypassInput, CorrespondingCollegiateKind,
+    DualQuorumDecision, DualQuorumInput, MunicipalAuditCourt, SignalTargetSubjectKind,
+    corresponding_collegiates_for_subject, evaluate_anti_sabotage_dual_quorum,
+    evaluate_cooptation_bypass, is_contract_subject_suppressed_from_metrics,
+    is_contract_subject_suppressed_pre_quorum, resolve_municipal_audit_court,
+};
+pub use capital::{
+    ClientelismRiskAssessment, ClientelismRiskInput, ConsortiumHubCapture,
+    DisbursementConnectorPending, FiscalEdgeKind, HIGH_DISCRETIONARY_AMENDMENT_RCL_PPM,
+    HIGH_ELECTORAL_HHI_10000, HUB_CAPTURE_ALERT_PPM, REGULATOR_PARALLEL_GATE_MIN_S3_DIVERGENCES,
+    REGULATOR_PARALLEL_GATE_SLA_DAYS, RegulatoryInertiaInput, RegulatoryInertiaMetrics,
+    clientelism_risk_alert, compute_regulatory_inertia_metrics, evaluate_clientelism_risk,
+    evaluate_clientelism_risk_with_thresholds, evaluate_consortium_hub_capture,
+    evaluate_contract_audit_with_connector, hub_capture_ratio_ppm, resolve_disbursement_state,
+    should_trigger_regulator_parallel_gate,
+};
+pub use regional::{
+    DidComparisonLevel, DidLevelResult, DidStratumKey, DidUnitObservation,
+    INTERSECTIONAL_MIN_EVENTS, INTERSECTIONAL_MIN_POPULATION, IntersectionalEquitySummary,
+    IntersectionalGroupPool, IntersectionalScaleLevel, IntersectionalStratumInput,
+    PopulationSizeTier, RCL_TIER_3K_CENTS, RCL_TIER_5K_CENTS, RCL_TIER_8K_CENTS, RclPerCapitaTier,
+    ThreeLevelDidResult, compute_intersectional_equity_summary, compute_level_stratified_did,
+    compute_sanitation_gap_ppm, compute_three_level_stratified_did, resolve_intersectional_pool,
+};
+
 /// Thin compatibility shim re-exporting [`civic_stoch`] / [`capiba_stoch::core`] /
 /// [`capiba_stoch::math::paraconsistent`] for downstream callers (`capiba-api`).
 pub mod harness {

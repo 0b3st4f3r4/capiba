@@ -23,6 +23,14 @@ pub const BOUNDARY_FLOOR_PPM: i64 = 450_000;
 pub const INTERIOR_FLOOR_PPM: i64 = 750_000;
 pub const SIMPSON_THRESHOLD_PPM: i64 = 500_000;
 pub const PROVISIONAL_MANIFEST_MARGIN_PPM: i64 = 50_000;
+/// Minimum population floor before intersectional rates automatically escalate to RGI/RGInt.
+pub const INTERSECTIONAL_MIN_POPULATION: i64 = 5_000;
+/// Minimum event count floor before intersectional rates automatically escalate to RGI/RGInt.
+pub const INTERSECTIONAL_MIN_EVENTS: i64 = 5;
+/// RCL per-capita tier cutoffs in cents/inhabitant (`R$ 3k`, `R$ 5k`, `R$ 8k`).
+pub const RCL_TIER_3K_CENTS: i64 = 300_000;
+pub const RCL_TIER_5K_CENTS: i64 = 500_000;
+pub const RCL_TIER_8K_CENTS: i64 = 800_000;
 
 /// Canonical aggregation mode for territorial rollups (prevents silent clamping or scale distortion).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -868,6 +876,495 @@ pub fn evaluate_adaptive_algedonic(
     }
 }
 
+/// Scale at which an intersectional `(num, den)` pool satisfied the privacy & stability gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IntersectionalScaleLevel {
+    Municipality,
+    ImmediateRegion,
+    IntermediateRegion,
+    SuppressedInsufficientPool,
+}
+
+impl IntersectionalScaleLevel {
+    #[must_use]
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::Municipality => "municipality",
+            Self::ImmediateRegion => "immediate_region",
+            Self::IntermediateRegion => "intermediate_region",
+            Self::SuppressedInsufficientPool => "suppressed_insufficient_pool",
+        }
+    }
+}
+
+/// Raw integer numerator/denominator and universe size for a demographic or spatial stratum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntersectionalGroupPool {
+    pub population: i64,
+    pub event_count: i64,
+    pub num: i64,
+    pub den: i64,
+}
+
+impl IntersectionalGroupPool {
+    #[must_use]
+    pub const fn meets_privacy_and_stability_gate(self) -> bool {
+        self.population >= INTERSECTIONAL_MIN_POPULATION
+            && self.event_count >= INTERSECTIONAL_MIN_EVENTS
+            && self.den > 0
+            && self.num >= 0
+    }
+}
+
+/// Stratum input with municipal observation and optional RGI / RGInt escalation pools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntersectionalStratumInput {
+    pub municipal: IntersectionalGroupPool,
+    pub rgi: Option<IntersectionalGroupPool>,
+    pub rgint: Option<IntersectionalGroupPool>,
+}
+
+/// Summary of intersectional equity and intraurban sanitation gaps (`+0` DAG edges).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntersectionalEquitySummary {
+    pub intersectional_floor_ppm: CoddValue,
+    pub equity_gap_ppm: CoddValue,
+    pub resolved_scale: IntersectionalScaleLevel,
+    pub escalated_strata_count: usize,
+    pub suppressed_strata_count: usize,
+    pub intra_mun_sanitation_gap_ppm: CoddValue,
+    pub favela_sanitation_gap_ppm: CoddValue,
+}
+
+/// Automatically escalates `(num, den)` from Municipality -> RGI -> RGInt when `< 5_000` hab or `< 5` events.
+#[must_use]
+pub const fn resolve_intersectional_pool(
+    municipal: IntersectionalGroupPool,
+    rgi: Option<IntersectionalGroupPool>,
+    rgint: Option<IntersectionalGroupPool>,
+) -> (Option<IntersectionalGroupPool>, IntersectionalScaleLevel) {
+    if municipal.meets_privacy_and_stability_gate() {
+        return (Some(municipal), IntersectionalScaleLevel::Municipality);
+    }
+    if let Some(rgi_pool) = rgi
+        && rgi_pool.meets_privacy_and_stability_gate()
+    {
+        return (Some(rgi_pool), IntersectionalScaleLevel::ImmediateRegion);
+    }
+    if let Some(rgint_pool) = rgint
+        && rgint_pool.meets_privacy_and_stability_gate()
+    {
+        return (Some(rgint_pool), IntersectionalScaleLevel::IntermediateRegion);
+    }
+    (None, IntersectionalScaleLevel::SuppressedInsufficientPool)
+}
+
+/// Computes non-negative sanitation gap (`higher - lower`) in `ppm` preserving Codd 4-state semantics.
+#[must_use]
+pub const fn compute_sanitation_gap_ppm(higher_ppm: CoddValue, lower_ppm: CoddValue) -> CoddValue {
+    match (higher_ppm, lower_ppm) {
+        (CoddValue::NotAskable, _) | (_, CoddValue::NotAskable) => CoddValue::NotAskable,
+        (CoddValue::Inapplicable, _) | (_, CoddValue::Inapplicable) => CoddValue::Inapplicable,
+        (CoddValue::Known(hi), CoddValue::Known(lo)) => {
+            let diff = hi.saturating_sub(lo);
+            if diff > 0 {
+                CoddValue::Known(diff)
+            } else {
+                CoddValue::Known(0)
+            }
+        }
+        _ => CoddValue::ApplicableUnknown,
+    }
+}
+
+/// Computes [`IntersectionalEquitySummary`] across demographic/spatial strata with automatic
+/// RGI/RGInt escalation when `< 5_000` hab or `< 5` events at municipal level.
+#[must_use]
+pub fn compute_intersectional_equity_summary(
+    strata: &[IntersectionalStratumInput],
+    intra_mun_sanitation_gap_ppm: CoddValue,
+    favela_sanitation_gap_ppm: CoddValue,
+) -> IntersectionalEquitySummary {
+    let mut min_ratio: Option<i64> = None;
+    let mut max_ratio: Option<i64> = None;
+    let mut resolved_count: usize = 0;
+    let mut escalated_strata_count: usize = 0;
+    let mut suppressed_strata_count: usize = 0;
+    let mut highest_scale = IntersectionalScaleLevel::Municipality;
+
+    for stratum in strata {
+        let (pool_opt, scale) =
+            resolve_intersectional_pool(stratum.municipal, stratum.rgi, stratum.rgint);
+        if scale > highest_scale {
+            highest_scale = scale;
+        }
+        match pool_opt {
+            Some(pool) => {
+                if scale != IntersectionalScaleLevel::Municipality {
+                    escalated_strata_count += 1;
+                }
+                let ratio_i128 =
+                    (i128::from(pool.num) * i128::from(SCALE)) / i128::from(pool.den);
+                let ratio_ppm = i64::try_from(ratio_i128).unwrap_or(SCALE).clamp(0, SCALE);
+                resolved_count += 1;
+                min_ratio = Some(match min_ratio {
+                    Some(cur) if cur <= ratio_ppm => cur,
+                    _ => ratio_ppm,
+                });
+                max_ratio = Some(match max_ratio {
+                    Some(cur) if cur >= ratio_ppm => cur,
+                    _ => ratio_ppm,
+                });
+            }
+            None => {
+                suppressed_strata_count += 1;
+            }
+        }
+    }
+
+    let resolved_scale = if strata.is_empty() || resolved_count == 0 {
+        IntersectionalScaleLevel::SuppressedInsufficientPool
+    } else {
+        highest_scale
+    };
+
+    let intersectional_floor_ppm = match min_ratio {
+        Some(v) => CoddValue::Known(v),
+        None => CoddValue::ApplicableUnknown,
+    };
+
+    let equity_gap_ppm = if strata.len() < 2 {
+        CoddValue::Inapplicable
+    } else if resolved_count >= 2 {
+        match (max_ratio, min_ratio) {
+            (Some(hi), Some(lo)) => CoddValue::Known(hi.saturating_sub(lo)),
+            _ => CoddValue::ApplicableUnknown,
+        }
+    } else {
+        CoddValue::ApplicableUnknown
+    };
+
+    IntersectionalEquitySummary {
+        intersectional_floor_ppm,
+        equity_gap_ppm,
+        resolved_scale,
+        escalated_strata_count,
+        suppressed_strata_count,
+        intra_mun_sanitation_gap_ppm,
+        favela_sanitation_gap_ppm,
+    }
+}
+
+/// Standardized IBGE municipal population-size tier for DiD stratification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PopulationSizeTier {
+    Under20k,
+    From20kTo100k,
+    From100kTo500k,
+    Over500k,
+}
+
+impl PopulationSizeTier {
+    #[must_use]
+    pub const fn classify(population: i64) -> Option<Self> {
+        if population <= 0 {
+            return None;
+        }
+        if population < 20_000 {
+            Some(Self::Under20k)
+        } else if population < 100_000 {
+            Some(Self::From20kTo100k)
+        } else if population < 500_000 {
+            Some(Self::From100kTo500k)
+        } else {
+            Some(Self::Over500k)
+        }
+    }
+
+    #[must_use]
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::Under20k => "<20k",
+            Self::From20kTo100k => "20k-100k",
+            Self::From100kTo500k => "100k-500k",
+            Self::Over500k => ">500k",
+        }
+    }
+}
+
+/// Standardized municipal RCL per-capita tier (in cents/inhabitant) for DiD stratification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RclPerCapitaTier {
+    Under3kBrl,
+    From3kTo5kBrl,
+    From5kTo8kBrl,
+    Over8kBrl,
+}
+
+impl RclPerCapitaTier {
+    #[must_use]
+    pub const fn classify(rcl_per_capita_cents: i64) -> Option<Self> {
+        if rcl_per_capita_cents < 0 {
+            return None;
+        }
+        if rcl_per_capita_cents < RCL_TIER_3K_CENTS {
+            Some(Self::Under3kBrl)
+        } else if rcl_per_capita_cents < RCL_TIER_5K_CENTS {
+            Some(Self::From3kTo5kBrl)
+        } else if rcl_per_capita_cents < RCL_TIER_8K_CENTS {
+            Some(Self::From5kTo8kBrl)
+        } else {
+            Some(Self::Over8kBrl)
+        }
+    }
+
+    #[must_use]
+    pub fn from_totals(rcl_cents: i64, population: i64) -> Option<Self> {
+        if rcl_cents < 0 || population <= 0 {
+            return None;
+        }
+        let per_cap = i64::try_from(i128::from(rcl_cents) / i128::from(population)).ok()?;
+        Self::classify(per_cap)
+    }
+
+    #[must_use]
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::Under3kBrl => "<3k_brl",
+            Self::From3kTo5kBrl => "3k-5k_brl",
+            Self::From5kTo8kBrl => "5k-8k_brl",
+            Self::Over8kBrl => ">8k_brl",
+        }
+    }
+}
+
+/// Joint stratification key `(population_size_tier, rcl_per_capita_tier)` for DiD peer matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DidStratumKey {
+    pub population_size_tier: PopulationSizeTier,
+    pub rcl_per_capita_tier: RclPerCapitaTier,
+}
+
+impl DidStratumKey {
+    #[must_use]
+    pub fn from_population_and_rcl(population: i64, rcl_cents: i64) -> Option<Self> {
+        Some(Self {
+            population_size_tier: PopulationSizeTier::classify(population)?,
+            rcl_per_capita_tier: RclPerCapitaTier::from_totals(rcl_cents, population)?,
+        })
+    }
+}
+
+/// Pre/post observation for a treated or control municipality in pure integer `ppm` (`SCALE = 1_000_000`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DidUnitObservation {
+    pub population: i64,
+    pub rcl_cents: i64,
+    pub pre_ppm: CoddValue,
+    pub post_ppm: CoddValue,
+}
+
+impl DidUnitObservation {
+    #[must_use]
+    pub fn stratum(&self) -> Option<DidStratumKey> {
+        DidStratumKey::from_population_and_rcl(self.population, self.rcl_cents)
+    }
+
+    /// Constructs a [`DidUnitObservation`] from raw pre/post `(num, den)` counts scaled to `SCALE = 1_000_000` in `i128`.
+    #[must_use]
+    pub fn from_ratios(
+        population: i64,
+        rcl_cents: i64,
+        pre_num: CoddValue,
+        pre_den: CoddValue,
+        post_num: CoddValue,
+        post_den: CoddValue,
+    ) -> Self {
+        let scale_pair = |num: CoddValue, den: CoddValue| -> CoddValue {
+            match (num, den) {
+                (CoddValue::NotAskable, _) | (_, CoddValue::NotAskable) => CoddValue::NotAskable,
+                (CoddValue::Inapplicable, _) | (_, CoddValue::Inapplicable) => {
+                    CoddValue::Inapplicable
+                }
+                (CoddValue::Known(n), CoddValue::Known(d)) if d > 0 => {
+                    let scaled = (i128::from(n) * i128::from(SCALE)) / i128::from(d);
+                    CoddValue::Known(i64::try_from(scaled).unwrap_or(i64::MAX))
+                }
+                (CoddValue::Known(_), CoddValue::Known(_)) => CoddValue::Inapplicable,
+                _ => CoddValue::ApplicableUnknown,
+            }
+        };
+        Self {
+            population,
+            rcl_cents,
+            pre_ppm: scale_pair(pre_num, pre_den),
+            post_ppm: scale_pair(post_num, post_den),
+        }
+    }
+}
+
+/// Three comparison levels for stratified Difference-in-Differences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DidComparisonLevel {
+    Regional,
+    State,
+    National,
+}
+
+impl DidComparisonLevel {
+    #[must_use]
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::Regional => "regional",
+            Self::State => "state",
+            Self::National => "national",
+        }
+    }
+}
+
+/// Integer `i128` Difference-in-Differences outcome for one comparison level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DidLevelResult {
+    pub level: DidComparisonLevel,
+    pub stratum: Option<DidStratumKey>,
+    pub control_peers_count: usize,
+    pub target_delta_ppm: CoddValue,
+    pub control_delta_ppm: CoddValue,
+    pub did_estimate_ppm: CoddValue,
+    pub did_weighted_estimate_ppm: CoddValue,
+}
+
+/// Three-level (`Regional`, `State`, `National`) stratified DiD output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreeLevelDidResult {
+    pub stratum: Option<DidStratumKey>,
+    pub regional: DidLevelResult,
+    pub state: DidLevelResult,
+    pub national: DidLevelResult,
+}
+
+/// Computes single-level Difference-in-Differences in `i128` (`SCALE = 1_000_000`),
+/// strictly matching peers on `(population_size_tier, rcl_per_capita_tier)`.
+#[must_use]
+pub fn compute_level_stratified_did(
+    level: DidComparisonLevel,
+    target: &DidUnitObservation,
+    peers: &[DidUnitObservation],
+    min_peers: usize,
+) -> DidLevelResult {
+    let stratum = target.stratum();
+    let target_delta_i128 = match (target.pre_ppm, target.post_ppm) {
+        (CoddValue::Known(pre), CoddValue::Known(post)) => {
+            Some(i128::from(post).saturating_sub(i128::from(pre)))
+        }
+        _ => None,
+    };
+    let target_delta_ppm = target_delta_i128
+        .and_then(|d| i64::try_from(d).ok())
+        .map_or(CoddValue::ApplicableUnknown, CoddValue::Known);
+
+    let (Some(target_stratum), Some(target_d)) = (stratum, target_delta_i128) else {
+        return DidLevelResult {
+            level,
+            stratum,
+            control_peers_count: 0,
+            target_delta_ppm,
+            control_delta_ppm: CoddValue::ApplicableUnknown,
+            did_estimate_ppm: CoddValue::ApplicableUnknown,
+            did_weighted_estimate_ppm: CoddValue::ApplicableUnknown,
+        };
+    };
+
+    let mut count: usize = 0;
+    let mut delta_sum: i128 = 0;
+    let mut w_sum: i128 = 0;
+    let mut w_delta_sum: i128 = 0;
+
+    for peer in peers {
+        if peer.stratum() != Some(target_stratum) {
+            continue;
+        }
+        if let (CoddValue::Known(pre), CoddValue::Known(post)) = (peer.pre_ppm, peer.post_ppm) {
+            let d = i128::from(post).saturating_sub(i128::from(pre));
+            count += 1;
+            delta_sum = delta_sum.saturating_add(d);
+            let w = i128::from(peer.population.max(0));
+            w_sum = w_sum.saturating_add(w);
+            w_delta_sum = w_delta_sum.saturating_add(w.saturating_mul(d));
+        }
+    }
+
+    let min_required = min_peers.max(1);
+    if count < min_required {
+        return DidLevelResult {
+            level,
+            stratum: Some(target_stratum),
+            control_peers_count: count,
+            target_delta_ppm,
+            control_delta_ppm: CoddValue::ApplicableUnknown,
+            did_estimate_ppm: CoddValue::ApplicableUnknown,
+            did_weighted_estimate_ppm: CoddValue::ApplicableUnknown,
+        };
+    }
+
+    let count_i128 = count as i128;
+    let control_delta_i128 = delta_sum / count_i128;
+    let did_unweighted_i128 =
+        (target_d.saturating_mul(count_i128).saturating_sub(delta_sum)) / count_i128;
+    let did_weighted_i128 = if w_sum > 0 {
+        (target_d.saturating_mul(w_sum).saturating_sub(w_delta_sum)) / w_sum
+    } else {
+        did_unweighted_i128
+    };
+
+    DidLevelResult {
+        level,
+        stratum: Some(target_stratum),
+        control_peers_count: count,
+        target_delta_ppm,
+        control_delta_ppm: i64::try_from(control_delta_i128)
+            .map_or(CoddValue::ApplicableUnknown, CoddValue::Known),
+        did_estimate_ppm: i64::try_from(did_unweighted_i128)
+            .map_or(CoddValue::ApplicableUnknown, CoddValue::Known),
+        did_weighted_estimate_ppm: i64::try_from(did_weighted_i128)
+            .map_or(CoddValue::ApplicableUnknown, CoddValue::Known),
+    }
+}
+
+/// Computes 3-level (`Regional`, `State`, `National`) Difference-in-Differences in `i128`
+/// (`SCALE = 1_000_000`) stratified by `(population_size_tier, rcl_per_capita_tier)`.
+#[must_use]
+pub fn compute_three_level_stratified_did(
+    target: &DidUnitObservation,
+    regional_peers: &[DidUnitObservation],
+    state_peers: &[DidUnitObservation],
+    national_peers: &[DidUnitObservation],
+    min_peers: usize,
+) -> ThreeLevelDidResult {
+    let stratum = target.stratum();
+    ThreeLevelDidResult {
+        stratum,
+        regional: compute_level_stratified_did(
+            DidComparisonLevel::Regional,
+            target,
+            regional_peers,
+            min_peers,
+        ),
+        state: compute_level_stratified_did(
+            DidComparisonLevel::State,
+            target,
+            state_peers,
+            min_peers,
+        ),
+        national: compute_level_stratified_did(
+            DidComparisonLevel::National,
+            target,
+            national_peers,
+            min_peers,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1311,5 +1808,194 @@ mod tests {
             assert!(!is_pre_emancipation_for_ibge(code_2013, 2013));
         }
         assert_eq!(emancipation_year_for_ibge("2611606"), None);
+    }
+
+    #[test]
+    fn intersectional_equity_escalates_below_5k_pop_or_5_events_to_rgi_and_rgint() {
+        // Municipality has >= 5_000 hab & >= 5 events in stratum 0,
+        // but < 5 events in stratum 1 -> stratum 1 escalates to RGI.
+        let strata = [
+            IntersectionalStratumInput {
+                municipal: IntersectionalGroupPool {
+                    population: 50_000,
+                    event_count: 100,
+                    num: 80,
+                    den: 100,
+                },
+                rgi: None,
+                rgint: None,
+            },
+            IntersectionalStratumInput {
+                municipal: IntersectionalGroupPool {
+                    population: 8_000,
+                    event_count: 3, // < 5 events -> must escalate!
+                    num: 1,
+                    den: 3,
+                },
+                rgi: Some(IntersectionalGroupPool {
+                    population: 40_000,
+                    event_count: 20,
+                    num: 10,
+                    den: 20, // 500_000 ppm
+                }),
+                rgint: None,
+            },
+        ];
+
+        let intra_gap = compute_sanitation_gap_ppm(
+            CoddValue::Known(920_000),
+            CoddValue::Known(610_000),
+        );
+        let favela_gap = compute_sanitation_gap_ppm(
+            CoddValue::Known(880_000),
+            CoddValue::Known(430_000),
+        );
+
+        let summary = compute_intersectional_equity_summary(&strata, intra_gap, favela_gap);
+        assert_eq!(summary.resolved_scale, IntersectionalScaleLevel::ImmediateRegion);
+        assert_eq!(summary.escalated_strata_count, 1);
+        assert_eq!(summary.suppressed_strata_count, 0);
+        assert_eq!(summary.intersectional_floor_ppm, CoddValue::Known(500_000));
+        assert_eq!(summary.equity_gap_ppm, CoddValue::Known(300_000));
+        assert_eq!(summary.intra_mun_sanitation_gap_ppm, CoddValue::Known(310_000));
+        assert_eq!(summary.favela_sanitation_gap_ppm, CoddValue::Known(450_000));
+
+        // When municipal population < 5_000 and RGI also < 5_000, escalates all the way to RGInt.
+        let small_mun = [IntersectionalStratumInput {
+            municipal: IntersectionalGroupPool {
+                population: 3_200,
+                event_count: 12,
+                num: 6,
+                den: 12,
+            },
+            rgi: Some(IntersectionalGroupPool {
+                population: 4_800,
+                event_count: 18,
+                num: 9,
+                den: 18,
+            }),
+            rgint: Some(IntersectionalGroupPool {
+                population: 120_000,
+                event_count: 200,
+                num: 150,
+                den: 200,
+            }),
+        }];
+        let rgint_summary = compute_intersectional_equity_summary(
+            &small_mun,
+            CoddValue::ApplicableUnknown,
+            CoddValue::Inapplicable,
+        );
+        assert_eq!(rgint_summary.resolved_scale, IntersectionalScaleLevel::IntermediateRegion);
+        assert_eq!(rgint_summary.escalated_strata_count, 1);
+        assert_eq!(rgint_summary.intersectional_floor_ppm, CoddValue::Known(750_000));
+        assert_eq!(rgint_summary.equity_gap_ppm, CoddValue::Inapplicable);
+
+        // If neither RGI nor RGInt meets thresholds, suppress cleanly (ApplicableUnknown).
+        let suppressed_mun = [IntersectionalStratumInput {
+            municipal: IntersectionalGroupPool {
+                population: 2_000,
+                event_count: 2,
+                num: 1,
+                den: 2,
+            },
+            rgi: None,
+            rgint: None,
+        }];
+        let sup_summary = compute_intersectional_equity_summary(
+            &suppressed_mun,
+            CoddValue::ApplicableUnknown,
+            CoddValue::ApplicableUnknown,
+        );
+        assert_eq!(
+            sup_summary.resolved_scale,
+            IntersectionalScaleLevel::SuppressedInsufficientPool
+        );
+        assert_eq!(sup_summary.suppressed_strata_count, 1);
+        assert_eq!(sup_summary.intersectional_floor_ppm, CoddValue::ApplicableUnknown);
+    }
+
+    #[test]
+    fn three_level_stratified_did_uses_i128_and_strict_pop_rcl_tiers() {
+        // Target: pop 40k (20k-100k), RCL/hab R$ 4.000 (3k-5k_brl).
+        // Pre=500_000, Post=650_000 -> target delta = +150_000 ppm.
+        let target = DidUnitObservation {
+            population: 40_000,
+            rcl_cents: 40_000 * 400_000,
+            pre_ppm: CoddValue::Known(500_000),
+            post_ppm: CoddValue::Known(650_000),
+        };
+        let expected_stratum = Some(DidStratumKey {
+            population_size_tier: PopulationSizeTier::From20kTo100k,
+            rcl_per_capita_tier: RclPerCapitaTier::From3kTo5kBrl,
+        });
+        assert_eq!(target.stratum(), expected_stratum);
+
+        // Matching peers vs mismatched peers (different pop tier or different RCL tier).
+        let same_stratum_p1 = DidUnitObservation {
+            population: 30_000,
+            rcl_cents: 30_000 * 350_000,
+            pre_ppm: CoddValue::Known(500_000),
+            post_ppm: CoddValue::Known(550_000), // +50_000
+        };
+        let same_stratum_p2 = DidUnitObservation {
+            population: 60_000,
+            rcl_cents: 60_000 * 450_000,
+            pre_ppm: CoddValue::Known(520_000),
+            post_ppm: CoddValue::Known(540_000), // +20_000
+        };
+        let diff_rcl_peer = DidUnitObservation {
+            population: 50_000,
+            rcl_cents: 50_000 * 900_000, // >8k_brl (mismatched!)
+            pre_ppm: CoddValue::Known(400_000),
+            post_ppm: CoddValue::Known(900_000),
+        };
+        let diff_pop_peer = DidUnitObservation {
+            population: 200_000, // 100k-500k (mismatched!)
+            rcl_cents: 200_000 * 400_000,
+            pre_ppm: CoddValue::Known(400_000),
+            post_ppm: CoddValue::Known(800_000),
+        };
+        let incomplete_peer = DidUnitObservation {
+            population: 50_000,
+            rcl_cents: 50_000 * 400_000,
+            pre_ppm: CoddValue::Known(500_000),
+            post_ppm: CoddValue::ApplicableUnknown,
+        };
+
+        let regional = [same_stratum_p1, diff_rcl_peer];
+        let state = [same_stratum_p1, same_stratum_p2, diff_pop_peer, incomplete_peer];
+        let national = [
+            same_stratum_p1,
+            same_stratum_p2,
+            DidUnitObservation::from_ratios(
+                50_000,
+                50_000 * 400_000,
+                CoddValue::Known(400),
+                CoddValue::Known(1000),
+                CoddValue::Known(480),
+                CoddValue::Known(1000), // +80_000
+            ),
+        ];
+
+        // With min_peers = 2: regional has only 1 matching peer -> ApplicableUnknown; state & national compute!
+        let res = compute_three_level_stratified_did(&target, &regional, &state, &national, 2);
+        assert_eq!(res.stratum, expected_stratum);
+        assert_eq!(res.regional.control_peers_count, 1);
+        assert_eq!(res.regional.did_estimate_ppm, CoddValue::ApplicableUnknown);
+
+        // State: peers = {+50k (pop 30k), +20k (pop 60k)}
+        // unweighted control delta = (50_000 + 20_000)/2 = 35_000 -> DiD = 150_000 - 35_000 = 115_000
+        // weighted control delta = (30k*50k + 60k*20k)/90k = 2_700M/90k = 30_000 -> DiD = 120_000
+        assert_eq!(res.state.control_peers_count, 2);
+        assert_eq!(res.state.target_delta_ppm, CoddValue::Known(150_000));
+        assert_eq!(res.state.control_delta_ppm, CoddValue::Known(35_000));
+        assert_eq!(res.state.did_estimate_ppm, CoddValue::Known(115_000));
+        assert_eq!(res.state.did_weighted_estimate_ppm, CoddValue::Known(120_000));
+
+        // National: peers = {+50k, +20k, +80k} -> unweighted ctrl = 50_000 -> DiD = 100_000
+        assert_eq!(res.national.control_peers_count, 3);
+        assert_eq!(res.national.control_delta_ppm, CoddValue::Known(50_000));
+        assert_eq!(res.national.did_estimate_ppm, CoddValue::Known(100_000));
     }
 }
