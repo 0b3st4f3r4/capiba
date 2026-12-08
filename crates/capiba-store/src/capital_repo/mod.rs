@@ -1,6 +1,8 @@
 //! Capital Traceability, LOA Execution, and System 3* Proactive Audit Repository.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "sqlite")]
+use std::collections::HashMap;
 
 use capiba_core::capital::{
     ContractAuditInput, PaidDisbursementState, evaluate_contract_audit_with_reopen,
@@ -19,7 +21,7 @@ use serde_json::Value;
 
 use crate::error::{StoreError, StoreResult};
 #[cfg(feature = "sqlite")]
-use crate::routing_repo::TERRITORY_SUBTREE_SQL;
+use crate::routing_repo::{JSON_ARRAY_SUBQUERY_SQL, TERRITORY_SUBTREE_SQL, encode_sql_id_list};
 use crate::territory_repo::TerritoryIndicatorOut;
 
 pub(crate) const CORROBORATED_TIERS: &[&str] = &[
@@ -767,9 +769,7 @@ fn evaluate_raw_contract_with_threshold(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut total_signals = 0_i64;
-    let mut corroborated_signals = 0_i64;
-    let mut affected_facilities = 0_i64;
+    let mut signal_stats = (0_i64, 0_i64, 0_i64);
 
     if !facilities.is_empty() {
         let c_ph = vec!["?"; CORROBORATED_TIERS.len()].join(",");
@@ -789,16 +789,12 @@ fn evaluate_raw_contract_with_threshold(
             bind.push(String::from(t));
         }
         bind.push(raw.id.clone());
-        let stats: (i64, i64, i64) =
-            conn.query_row(&sql, params_from_iter(bind.iter()), |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?;
-        total_signals = stats.0;
-        corroborated_signals = stats.1;
-        affected_facilities = stats.2;
+        signal_stats = conn.query_row(&sql, params_from_iter(bind.iter()), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
     }
 
-    let (audits_total, audits_irreg): (i64, i64) = conn.query_row(
+    let audit_stats: (i64, i64) = conn.query_row(
         "SELECT
             COUNT(*) AS total_audits,
             COALESCE(SUM(CASE WHEN finding_status IN ('irregularity_found', 'access_denied') THEN 1 ELSE 0 END), 0) AS irreg_cnt
@@ -807,6 +803,33 @@ fn evaluate_raw_contract_with_threshold(
         [&raw.id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+
+    evaluate_raw_contract_with_preloaded(
+        conn,
+        raw,
+        facilities,
+        signal_stats,
+        audit_stats,
+        silence_threshold_cents,
+        threshold_basis,
+        budget_basis,
+        tail_quantiles,
+    )
+}
+
+#[cfg(feature = "sqlite")]
+#[allow(clippy::too_many_arguments)]
+fn evaluate_raw_contract_with_preloaded(
+    conn: &Connection,
+    raw: RawContractRow,
+    facilities: Vec<ContractFacilityRef>,
+    (total_signals, corroborated_signals, affected_facilities): (i64, i64, i64),
+    (audits_total, audits_irreg): (i64, i64),
+    silence_threshold_cents: i64,
+    threshold_basis: &'static str,
+    budget_basis: Option<String>,
+    tail_quantiles: Option<ContractTailQuantilesOut>,
+) -> StoreResult<ContractAuditOut> {
 
     let s3star_reopen_reasons = if audits_total > 0 && audits_irreg == 0 {
         let latest_audit: Option<(String, String, String)> = conn
@@ -950,6 +973,82 @@ pub fn list_contracts_with_audit_scoped(
         .query_map(params_from_iter(bind.iter()), parse_raw_contract_row)?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let mut facilities_by_contract: HashMap<String, Vec<ContractFacilityRef>> =
+        HashMap::with_capacity(raw_rows.len());
+    let mut signal_stats_by_contract: HashMap<String, (i64, i64, i64)> =
+        HashMap::with_capacity(raw_rows.len());
+    let mut audit_stats_by_contract: HashMap<String, (i64, i64)> =
+        HashMap::with_capacity(raw_rows.len());
+
+    if !raw_rows.is_empty() {
+        let contract_ids: Vec<String> = raw_rows.iter().map(|r| r.id.clone()).collect();
+        let c_ph = vec!["?"; CORROBORATED_TIERS.len()].join(",");
+        let fac_sql = format!(
+            "SELECT cf.contract_id, f.id, f.name, f.facility_type, f.territory_id
+             FROM contract_facilities cf
+             JOIN public_facilities f ON f.id = cf.facility_id
+             WHERE cf.contract_id IN ({JSON_ARRAY_SUBQUERY_SQL})"
+        );
+        let sig_sql = format!(
+            "SELECT cf.contract_id,
+                    COUNT(*) AS total_cnt,
+                    COALESCE(SUM(CASE WHEN s.trust_tier IN ({c_ph}) THEN 1 ELSE 0 END), 0) AS corr_cnt,
+                    COUNT(DISTINCT CASE WHEN s.trust_tier IN ({c_ph}) THEN s.facility_id END) AS aff_fac_cnt
+             FROM contract_facilities cf
+             JOIN algedonic_signals s ON s.facility_id = cf.facility_id
+             WHERE cf.contract_id IN ({JSON_ARRAY_SUBQUERY_SQL})
+             GROUP BY cf.contract_id"
+        );
+        let aud_sql = format!(
+            "SELECT contract_id,
+                    COUNT(*) AS total_audits,
+                    COALESCE(SUM(CASE WHEN finding_status IN ('irregularity_found', 'access_denied') THEN 1 ELSE 0 END), 0) AS irreg_cnt
+             FROM field_audits_s3star
+             WHERE contract_id IN ({JSON_ARRAY_SUBQUERY_SQL})
+             GROUP BY contract_id"
+        );
+        let mut fac_stmt = conn.prepare(&fac_sql)?;
+        let mut sig_stmt = conn.prepare(&sig_sql)?;
+        let mut aud_stmt = conn.prepare(&aud_sql)?;
+
+        for chunk in contract_ids.chunks(500) {
+            let chunk_json = encode_sql_id_list(chunk)?;
+
+            let mut fac_rows = fac_stmt.query([&chunk_json])?;
+            while let Some(r) = fac_rows.next()? {
+                let cid: String = r.get(0)?;
+                facilities_by_contract
+                    .entry(cid)
+                    .or_default()
+                    .push(ContractFacilityRef {
+                        id: r.get(1)?,
+                        name: r.get(2)?,
+                        facility_type: r.get(3)?,
+                        territory_id: r.get(4)?,
+                    });
+            }
+
+            let mut sig_bind: Vec<String> = Vec::with_capacity(CORROBORATED_TIERS.len() * 2 + 1);
+            for &t in CORROBORATED_TIERS {
+                sig_bind.push(String::from(t));
+            }
+            for &t in CORROBORATED_TIERS {
+                sig_bind.push(String::from(t));
+            }
+            sig_bind.push(chunk_json.clone());
+            let mut sig_rows = sig_stmt.query(params_from_iter(sig_bind.iter()))?;
+            while let Some(r) = sig_rows.next()? {
+                signal_stats_by_contract
+                    .insert(r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?));
+            }
+
+            let mut aud_rows = aud_stmt.query([&chunk_json])?;
+            while let Some(r) = aud_rows.next()? {
+                audit_stats_by_contract.insert(r.get(0)?, (r.get(1)?, r.get(2)?));
+            }
+        }
+    }
+
     let mut threshold_cache: BTreeMap<String, (i64, &'static str, Option<String>)> = BTreeMap::new();
     let mut quantiles_cache: BTreeMap<String, Option<ContractTailQuantilesOut>> = BTreeMap::new();
     let mut out = Vec::with_capacity(raw_rows.len());
@@ -968,9 +1067,21 @@ pub fn list_contracts_with_audit_scoped(
             quantiles_cache.insert(raw.territory_id.clone(), resolved_q.clone());
             resolved_q
         };
-        let ev = evaluate_raw_contract_with_threshold(
+        let facilities = facilities_by_contract.remove(&raw.id).unwrap_or_default();
+        let signal_stats = signal_stats_by_contract
+            .get(&raw.id)
+            .copied()
+            .unwrap_or((0, 0, 0));
+        let audit_stats = audit_stats_by_contract
+            .get(&raw.id)
+            .copied()
+            .unwrap_or((0, 0));
+        let ev = evaluate_raw_contract_with_preloaded(
             conn,
             raw,
+            facilities,
+            signal_stats,
+            audit_stats,
             threshold,
             basis,
             budget_basis,
@@ -1363,7 +1474,7 @@ pub(crate) fn build_qsa_risk_alerts(
     mandates: &[(String, String, String, Option<i64>, String)],
 ) -> Vec<QsaRiskAlertOut> {
     use capiba_core::cpf::normalize_pt_ascii;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
 
     struct PartnerDocGroup {
         partner_name: String,
@@ -1425,31 +1536,38 @@ pub(crate) fn build_qsa_risk_alerts(
         }
     }
 
-    for (mid, mname, mrole, melection_year, mterm_status) in mandates {
-        let mnorm = normalize_pt_ascii(mname);
-        if mnorm.split_whitespace().count() < 2 {
-            continue;
-        }
+    if !by_partner_doc.is_empty() {
+        let mut by_norm_name: HashMap<&str, Vec<&PartnerDocGroup>> =
+            HashMap::with_capacity(by_partner_doc.len());
         for ((norm_k, _), g) in &by_partner_doc {
-            if norm_k != &mnorm {
+            by_norm_name.entry(norm_k.as_str()).or_default().push(g);
+        }
+
+        for (mid, mname, mrole, melection_year, mterm_status) in mandates {
+            let mnorm = normalize_pt_ascii(mname);
+            if mnorm.split_whitespace().count() < 2 {
                 continue;
             }
-            let cycle_info = match melection_year {
-                Some(yr) => format!("ciclo TSE {yr}, {mterm_status}"),
-                None => mterm_status.clone(),
-            };
-            alerts.push(QsaRiskAlertOut {
-                alert_kind: String::from("potential_mandate_homonymy_review"),
-                severity: String::from("medium"),
-                match_confidence: String::from("name_only"),
-                contractor_ids: g.contractor_ids.iter().cloned().collect(),
-                partner_name: g.partner_name.clone(),
-                partner_doc_hash: g.partner_doc_hash.clone(),
-                detail: format!(
-                    "Coincidência nominal entre sócio QSA '{}' e mandato '{mname}' ({mrole}, {cycle_info}, id={mid}) — verificar homonímia/conflito de interesse documentalmente.",
-                    g.partner_name
-                ),
-            });
+            if let Some(groups) = by_norm_name.get(mnorm.as_str()) {
+                for &g in groups {
+                    let cycle_info = match melection_year {
+                        Some(yr) => format!("ciclo TSE {yr}, {mterm_status}"),
+                        None => mterm_status.clone(),
+                    };
+                    alerts.push(QsaRiskAlertOut {
+                        alert_kind: String::from("potential_mandate_homonymy_review"),
+                        severity: String::from("medium"),
+                        match_confidence: String::from("name_only"),
+                        contractor_ids: g.contractor_ids.iter().cloned().collect(),
+                        partner_name: g.partner_name.clone(),
+                        partner_doc_hash: g.partner_doc_hash.clone(),
+                        detail: format!(
+                            "Coincidência nominal entre sócio QSA '{}' e mandato '{mname}' ({mrole}, {cycle_info}, id={mid}) — verificar homonímia/conflito de interesse documentalmente.",
+                            g.partner_name
+                        ),
+                    });
+                }
+            }
         }
     }
 
@@ -1485,6 +1603,10 @@ pub fn evaluate_qsa_risk_alerts(
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<Result<Vec<_>, _>>()?
     };
+
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let mut mstmt = conn.prepare(
         "SELECT id, holder_name, role_title, election_year, term_status

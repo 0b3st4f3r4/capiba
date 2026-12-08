@@ -1,6 +1,6 @@
 //! Official Outcomes & Transparency Index (IBGE/INEP/SIM indicators, LOA budget execution, CAPAG, and provenance).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[allow(deprecated)]
 use capiba_core::reputation::{
@@ -1687,10 +1687,66 @@ fn collect_threshold_penumbra_axes(
     out
 }
 
+pub(crate) type UfMortalityPeersMap = HashMap<String, Vec<(String, Option<i64>, i64)>>;
+
+#[cfg(feature = "sqlite")]
+pub(crate) fn load_all_uf_mortality_peers_sqlite(
+    conn: &Connection,
+) -> StoreResult<UfMortalityPeersMap> {
+    let mut stmt = conn.prepare(
+        "SELECT t.parent_id, t.id, ranked.metric_key, ranked.metric_value_x10000
+         FROM (
+             SELECT territory_id, metric_key, metric_value_x10000,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY territory_id, metric_key
+                        ORDER BY reference_year DESC, id DESC
+                    ) AS rn
+             FROM territory_indicators
+             WHERE metric_key IN ('populacao_total', 'taxa_mortalidade_infantil')
+         ) ranked
+         JOIN territories t ON t.id = ranked.territory_id
+         WHERE t.level = 'municipality'
+           AND t.parent_id IS NOT NULL
+           AND ranked.rn = 1",
+    )?;
+    let mut by_mun: HashMap<(String, String), (Option<i64>, Option<i64>)> = HashMap::new();
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let parent_id: String = r.get(0)?;
+        let tid: String = r.get(1)?;
+        let mkey: String = r.get(2)?;
+        let val: i64 = r.get(3)?;
+        let entry = by_mun.entry((parent_id, tid)).or_insert((None, None));
+        if mkey == "populacao_total" {
+            entry.0 = Some((val + 5_000) / 10_000);
+        } else if mkey == "taxa_mortalidade_infantil" {
+            entry.1 = Some(val);
+        }
+    }
+    let mut out: UfMortalityPeersMap = HashMap::new();
+    for ((parent_id, tid), (pop_opt, mort_opt)) in by_mun {
+        if let Some(mort) = mort_opt {
+            out.entry(parent_id)
+                .or_default()
+                .push((tid, pop_opt, mort));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(feature = "sqlite")]
 pub(crate) fn compute_official_outcome_bundle(
     conn: &Connection,
     territory_id: &str,
+) -> StoreResult<OfficialOutcomeBundle> {
+    compute_official_outcome_bundle_with_peers(conn, territory_id, None)
+}
+
+#[cfg(feature = "sqlite")]
+pub(crate) fn compute_official_outcome_bundle_with_peers(
+    conn: &Connection,
+    territory_id: &str,
+    peer_map: Option<&UfMortalityPeersMap>,
 ) -> StoreResult<OfficialOutcomeBundle> {
     let (indicator_chain, prov_and_loa_tid) =
         resolve_territory_indicator_chain(conn, territory_id)?;
@@ -1773,30 +1829,43 @@ pub(crate) fn compute_official_outcome_bundle(
     let peer_prior_infant_mortality_x100 = if let Some(ref uf_tid) = uf_parent_opt
         && mortality_multiyear_series.len() >= 3
     {
-        let mut peer_stmt = conn.prepare(
-            "SELECT
-                (SELECT ti_pop.metric_value_x10000 FROM territory_indicators ti_pop
-                 WHERE ti_pop.territory_id = t.id AND ti_pop.metric_key = 'populacao_total'
-                 ORDER BY ti_pop.reference_year DESC, ti_pop.id DESC LIMIT 1) AS pop_x10000,
-                (SELECT ti_m.metric_value_x10000 FROM territory_indicators ti_m
-                 WHERE ti_m.territory_id = t.id AND ti_m.metric_key = 'taxa_mortalidade_infantil'
-                 ORDER BY ti_m.reference_year DESC, ti_m.id DESC LIMIT 1) AS mort_x10000
-             FROM territories t
-             WHERE t.parent_id = ?1 AND t.level = 'municipality' AND t.id != ?2",
-        )?;
-        let peer_rows: Vec<(Option<i64>, i64)> = peer_stmt
-            .query_map(params![uf_tid, &prov_and_loa_tid], |r| {
-                let p_opt: Option<i64> = r.get(0)?;
-                let m_opt: Option<i64> = r.get(1)?;
-                Ok((p_opt.map(|p| (p + 5_000) / 10_000), m_opt))
-            })?
-            .filter_map(|res| match res {
-                Ok((p, Some(m))) => Some(Ok((p, m))),
-                Ok((_, None)) => None,
-                Err(e) => Some(Err(e)),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        select_peer_mortality_prior_x100(target_pop, &peer_rows)
+        if let Some(pm) = peer_map {
+            let peer_rows: Vec<(Option<i64>, i64)> = pm
+                .get(uf_tid)
+                .map(|v| {
+                    v.iter()
+                        .filter(|(tid, _, _)| tid != &prov_and_loa_tid)
+                        .map(|&(_, pop, mort)| (pop, mort))
+                        .collect()
+                })
+                .unwrap_or_default();
+            select_peer_mortality_prior_x100(target_pop, &peer_rows)
+        } else {
+            let mut peer_stmt = conn.prepare(
+                "SELECT
+                    (SELECT ti_pop.metric_value_x10000 FROM territory_indicators ti_pop
+                     WHERE ti_pop.territory_id = t.id AND ti_pop.metric_key = 'populacao_total'
+                     ORDER BY ti_pop.reference_year DESC, ti_pop.id DESC LIMIT 1) AS pop_x10000,
+                    (SELECT ti_m.metric_value_x10000 FROM territory_indicators ti_m
+                     WHERE ti_m.territory_id = t.id AND ti_m.metric_key = 'taxa_mortalidade_infantil'
+                     ORDER BY ti_m.reference_year DESC, ti_m.id DESC LIMIT 1) AS mort_x10000
+                 FROM territories t
+                 WHERE t.parent_id = ?1 AND t.level = 'municipality' AND t.id != ?2",
+            )?;
+            let peer_rows: Vec<(Option<i64>, i64)> = peer_stmt
+                .query_map(params![uf_tid, &prov_and_loa_tid], |r| {
+                    let p_opt: Option<i64> = r.get(0)?;
+                    let m_opt: Option<i64> = r.get(1)?;
+                    Ok((p_opt.map(|p| (p + 5_000) / 10_000), m_opt))
+                })?
+                .filter_map(|res| match res {
+                    Ok((p, Some(m))) => Some(Ok((p, m))),
+                    Ok((_, None)) => None,
+                    Err(e) => Some(Err(e)),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            select_peer_mortality_prior_x100(target_pop, &peer_rows)
+        }
     } else {
         None
     };
@@ -1826,6 +1895,15 @@ pub fn evaluate_official_outcome_index(
     conn: &Connection,
     territory_id: Option<&str>,
 ) -> StoreResult<Option<OfficialOutcomeIndexOut>> {
+    evaluate_official_outcome_index_with_peers(conn, territory_id, None)
+}
+
+#[cfg(feature = "sqlite")]
+pub(crate) fn evaluate_official_outcome_index_with_peers(
+    conn: &Connection,
+    territory_id: Option<&str>,
+    peer_map: Option<&UfMortalityPeersMap>,
+) -> StoreResult<Option<OfficialOutcomeIndexOut>> {
     let Some(tid) = territory_id.filter(|s| !s.trim().is_empty()) else {
         return Ok(None);
     };
@@ -1837,7 +1915,9 @@ pub fn evaluate_official_outcome_index(
     if exists.is_none() {
         return Ok(None);
     }
-    Ok(Some(compute_official_outcome_bundle(conn, tid)?.index))
+    Ok(Some(
+        compute_official_outcome_bundle_with_peers(conn, tid, peer_map)?.index,
+    ))
 }
 
 fn build_territorial_equity_context(

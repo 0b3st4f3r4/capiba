@@ -1,9 +1,10 @@
 //! CSR graph construction from SQL queries and epistemically-typed node/edge batches.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use capiba_core::cpf::normalize_pt_ascii;
-use capiba_core::sha256::sha256_hex;
+use capiba_core::sha256::{Sha256, hex_encode};
 use capiba_store::sql_db::SqlRow;
 use serde_json::Value;
 
@@ -731,7 +732,8 @@ impl CsrCivicGraph {
         let mut edge_kinds = Vec::new();
         let mut fiscal_edge_kinds = Vec::new();
         let mut edge_weights_cents = Vec::new();
-        let mut digest_acc = String::new();
+        let mut hasher = Sha256::new();
+        let mut edge_buf = String::with_capacity(64);
 
         for (u_idx, list) in adj.iter_mut().enumerate() {
             list.sort_by_key(|&(v, ek, fk, w)| (v, ek, fk, w));
@@ -745,14 +747,16 @@ impl CsrCivicGraph {
                 edge_kinds.push(ek);
                 fiscal_edge_kinds.push(fk);
                 edge_weights_cents.push(w);
-                digest_acc.push_str(&format!("{u_idx}->{v}:{ek:?}:{fk:?}:{w};"));
+                edge_buf.clear();
+                let _ = write!(&mut edge_buf, "{u_idx}->{v}:{ek:?}:{fk:?}:{w};");
+                hasher.update(edge_buf.as_bytes());
             }
         }
         let end_u32 = u32::try_from(neighbors.len())
             .map_err(|_| LakehouseError::BadRequest(String::from("Limite u32 de arestas CSR")))?;
         offsets.push(end_u32);
 
-        let graph_sha256_hex = sha256_hex(digest_acc.as_bytes());
+        let graph_sha256_hex = hex_encode(&hasher.finalize());
         let stats = GraphBuildStats {
             node_count: nodes.len(),
             directed_edge_count: neighbors.len(),

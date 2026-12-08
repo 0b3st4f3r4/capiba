@@ -1,6 +1,6 @@
 //! Multi-hop BFS neighborhood risk analysis and regional overlap detection over the CSR civic graph.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use capiba_core::sha256::sha256_hex;
 
@@ -102,9 +102,9 @@ impl CsrCivicGraph {
             )));
         };
 
-        let mut dist: Vec<Option<u8>> = vec![None; g.nodes.len()];
+        let mut dist: HashMap<u32, u8> = HashMap::new();
         let mut queue: VecDeque<u32> = VecDeque::new();
-        dist[root_idx as usize] = Some(0);
+        dist.insert(root_idx, 0);
         queue.push_back(root_idx);
 
         let mut partner_to_contractors: BTreeMap<String, (String, BTreeSet<String>)> =
@@ -131,7 +131,7 @@ impl CsrCivicGraph {
             if g.nodes[u as usize].kind == GraphEntityKind::Contractor {
                 visited_contractors.insert(u);
             }
-            let d_u = dist[u as usize].unwrap_or(0);
+            let d_u = dist.get(&u).copied().unwrap_or(0);
             if d_u >= hops {
                 continue;
             }
@@ -284,8 +284,8 @@ impl CsrCivicGraph {
                     sanctioned_entities.insert(format!("{ctr_lbl} => {sanc_lbl}"));
                 }
 
-                if dist[v as usize].is_none() {
-                    dist[v as usize] = Some(d_u + 1);
+                if let std::collections::hash_map::Entry::Vacant(e) = dist.entry(v) {
+                    e.insert(d_u + 1);
                     queue.push_back(v);
                 }
             }
@@ -456,6 +456,8 @@ impl CsrCivicGraph {
         // intermediary (AuthorityUnit / Mandate) idx -> (territories, deterministic_cents_by_contract_or_amend)
         let mut intermediary_acc: BTreeMap<u32, (BTreeSet<String>, BTreeMap<u32, i64>)> =
             BTreeMap::new();
+        let mut au_contract_acc: BTreeMap<u32, (BTreeSet<String>, BTreeMap<u32, i64>)> =
+            BTreeMap::new();
         let mut internal_homonymy_leads: BTreeSet<String> = BTreeSet::new();
 
         for tid in &requested_territory_ids {
@@ -497,32 +499,11 @@ impl CsrCivicGraph {
                                     entry.1.insert(n_idx);
                                 }
                                 GraphEntityKind::AuthorityUnit => {
-                                    let entry = intermediary_acc
+                                    let entry = au_contract_acc
                                         .entry(cn_idx)
                                         .or_insert_with(|| (BTreeSet::new(), BTreeMap::new()));
                                     entry.0.insert(tid.clone());
                                     entry.1.entry(n_idx).or_insert(c_cents);
-
-                                    // Traverse AuthorityUnit -> Mandate (`CODEVASF/DNOCS/DNIT` -> `Mandate`)
-                                    let au_start = g.offsets[cn_idx as usize] as usize;
-                                    let au_end = g.offsets[cn_idx as usize + 1] as usize;
-                                    for au_edge in au_start..au_end {
-                                        let m_idx = g.neighbors[au_edge];
-                                        let aek = g.edge_kinds[au_edge];
-                                        let afk = edge_fiscal_kind(&g, au_edge, aek);
-                                        if afk == FiscalEdgeKind::DeterministicKey
-                                            && g.nodes[m_idx as usize].kind
-                                                == GraphEntityKind::Mandate
-                                        {
-                                            let m_entry = intermediary_acc
-                                                .entry(m_idx)
-                                                .or_insert_with(|| {
-                                                    (BTreeSet::new(), BTreeMap::new())
-                                                });
-                                            m_entry.0.insert(tid.clone());
-                                            m_entry.1.entry(n_idx).or_insert(c_cents);
-                                        }
-                                    }
                                 }
                                 _ => {}
                             }
@@ -558,6 +539,36 @@ impl CsrCivicGraph {
             }
         }
 
+        for (au_idx, (au_tids, au_contracts)) in au_contract_acc {
+            let entry = intermediary_acc
+                .entry(au_idx)
+                .or_insert_with(|| (BTreeSet::new(), BTreeMap::new()));
+            entry.0.extend(au_tids.iter().cloned());
+            for (&c_idx, &c_cents) in &au_contracts {
+                entry.1.entry(c_idx).or_insert(c_cents);
+            }
+
+            // Traverse AuthorityUnit -> Mandate (`CODEVASF/DNOCS/DNIT` -> `Mandate`) once per distinct AuthorityUnit
+            let au_start = g.offsets[au_idx as usize] as usize;
+            let au_end = g.offsets[au_idx as usize + 1] as usize;
+            for au_edge in au_start..au_end {
+                let m_idx = g.neighbors[au_edge];
+                let aek = g.edge_kinds[au_edge];
+                let afk = edge_fiscal_kind(&g, au_edge, aek);
+                if afk == FiscalEdgeKind::DeterministicKey
+                    && g.nodes[m_idx as usize].kind == GraphEntityKind::Mandate
+                {
+                    let m_entry = intermediary_acc
+                        .entry(m_idx)
+                        .or_insert_with(|| (BTreeSet::new(), BTreeMap::new()));
+                    m_entry.0.extend(au_tids.iter().cloned());
+                    for (&c_idx, &c_cents) in &au_contracts {
+                        m_entry.1.entry(c_idx).or_insert(c_cents);
+                    }
+                }
+            }
+        }
+
         // StructuralAffiliation: PartnerOf + cnpj_root_8 + NominalMatchHomonymyCheck across regional contractors
         let mut partner_acc: BTreeMap<u32, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
         let mut root8_acc: BTreeMap<String, (BTreeSet<String>, BTreeSet<u32>)> = BTreeMap::new();
@@ -584,18 +595,20 @@ impl CsrCivicGraph {
                         .or_insert_with(|| (BTreeSet::new(), BTreeSet::new()));
                     p_entry.0.extend(ctr_tids.iter().cloned());
                     p_entry.1.insert(ctr_node.id.clone());
+                }
+            }
+        }
 
-                    let p_start = g.offsets[p_idx as usize] as usize;
-                    let p_end = g.offsets[p_idx as usize + 1] as usize;
-                    for p_edge in p_start..p_end {
-                        if g.edge_kinds[p_edge] == GraphEdgeKind::NominalMatchHomonymyCheck {
-                            let m_node = &g.nodes[g.neighbors[p_edge] as usize];
-                            internal_homonymy_leads.insert(format!(
-                                "internal_homonymy_lead: {} <-> {}",
-                                g.nodes[p_idx as usize].label, m_node.label
-                            ));
-                        }
-                    }
+        for &p_idx in partner_acc.keys() {
+            let p_start = g.offsets[p_idx as usize] as usize;
+            let p_end = g.offsets[p_idx as usize + 1] as usize;
+            for p_edge in p_start..p_end {
+                if g.edge_kinds[p_edge] == GraphEdgeKind::NominalMatchHomonymyCheck {
+                    let m_node = &g.nodes[g.neighbors[p_edge] as usize];
+                    internal_homonymy_leads.insert(format!(
+                        "internal_homonymy_lead: {} <-> {}",
+                        g.nodes[p_idx as usize].label, m_node.label
+                    ));
                 }
             }
         }

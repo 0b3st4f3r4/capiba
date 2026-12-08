@@ -747,36 +747,47 @@ export function renderRpaSvgMap() {
     }
 
     // Painter's algorithm: unsubdivided districts -> rural tracts (large) -> urban neighborhoods (smaller center, on top)
-    const paintOrder = (f) => {
+    const districtBucket = [];
+    const ruralBucket = [];
+    const urbanBucket = [];
+    const ruralFlags = new WeakMap();
+    for (const f of renderFeatures) {
       const p = f?.properties || {};
-      if (p.level === "rpa_or_district" || p.layer_kind === "district") return 0;
-      if (isRuralFeature(f)) return 1;
-      return 2;
-    };
-    renderFeatures.sort((a, b) => paintOrder(a) - paintOrder(b));
+      const isRural = isRuralFeature(f);
+      ruralFlags.set(f, isRural);
+      if (p.level === "rpa_or_district" || p.layer_kind === "district") {
+        districtBucket.push(f);
+      } else if (isRural) {
+        ruralBucket.push(f);
+      } else {
+        urbanBucket.push(f);
+      }
+    }
+    const orderedFeatures = [...districtBucket, ...ruralBucket, ...urbanBucket];
 
-    renderedCount = renderFeatures.length;
-    const denseMap = renderFeatures.length > 18;
-    const ultraDenseMap = renderFeatures.length > 120;
-    const hasActiveFeatureInMap = renderFeatures.some((ft) => {
+    renderedCount = orderedFeatures.length;
+    const denseMap = orderedFeatures.length > 18;
+    const ultraDenseMap = orderedFeatures.length > 120;
+    const hasActiveFeatureInMap = orderedFeatures.some((ft) => {
       const ftId = resolveFeatureCanonicalId(ft);
       return ftId === activeTargetId || ftId === state.selectedRpaId;
     });
+    const rpaIdSet = new Set((state.rpas || []).map((r) => r.id));
 
-    shapesHtml = renderFeatures
+    shapesHtml = orderedFeatures
       .map((f, idx) => {
         const id = resolveFeatureCanonicalId(f);
         const label = extractFeatureLabel(f);
         const parentRpa = resolveParentRpaId(f, state.rpas, granular);
         if (parentRpa) mappedRpaIds.add(parentRpa);
-        if (state.rpas.some((r) => r.id === id)) mappedRpaIds.add(id);
+        if (rpaIdSet.has(id)) mappedRpaIds.add(id);
 
         const active = id === activeTargetId || id === state.selectedRpaId;
         const inSelectedRpa =
           !active &&
           selectedRpaForHighlight &&
           parentRpa === selectedRpaForHighlight;
-        const ruralFlag = isRuralFeature(f);
+        const ruralFlag = ruralFlags.get(f) ?? false;
         if (ruralFlag) hasRuralRendered = true;
         else hasUrbanRendered = true;
         const ruralCls = ruralFlag ? "is-rural" : "";

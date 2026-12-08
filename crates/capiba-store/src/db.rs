@@ -588,7 +588,8 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
                 CREATE INDEX IF NOT EXISTS idx_territories_parent ON territories(parent_id);
                 CREATE INDEX IF NOT EXISTS idx_territories_level ON territories(level);
                 CREATE INDEX IF NOT EXISTS idx_territories_ibge ON territories(ibge_code);
-                CREATE INDEX IF NOT EXISTS idx_territories_level_coords ON territories(level, centroid_lat, centroid_lon);",
+                CREATE INDEX IF NOT EXISTS idx_territories_level_coords ON territories(level, centroid_lat, centroid_lon);
+                CREATE INDEX IF NOT EXISTS idx_territories_parent_level ON territories(parent_id, level);",
             )?;
         }
 
@@ -666,7 +667,8 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
                 DROP TABLE field_audits_s3star;
                 ALTER TABLE field_audits_s3star_new RENAME TO field_audits_s3star;
                 CREATE INDEX IF NOT EXISTS idx_s3star_contract ON field_audits_s3star(contract_id);
-                CREATE INDEX IF NOT EXISTS idx_s3star_facility ON field_audits_s3star(facility_id);"
+                CREATE INDEX IF NOT EXISTS idx_s3star_facility ON field_audits_s3star(facility_id);
+                CREATE INDEX IF NOT EXISTS idx_s3star_territory ON field_audits_s3star(territory_id);"
             );
             tx.execute_batch(&rebuild_sql)?;
         }
@@ -758,7 +760,11 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
                 CREATE INDEX IF NOT EXISTS idx_signals_primary_tier
                     ON algedonic_signals(primary_authority_unit_id, trust_tier);
                 CREATE INDEX IF NOT EXISTS idx_signals_score
-                    ON algedonic_signals(algedonic_score_x100 DESC);"
+                    ON algedonic_signals(algedonic_score_x100 DESC);
+                CREATE INDEX IF NOT EXISTS idx_signals_facility
+                    ON algedonic_signals(facility_id);
+                CREATE INDEX IF NOT EXISTS idx_signals_tier_sla
+                    ON algedonic_signals(trust_tier, sla_due_at);"
             );
             tx.execute_batch(&rebuild_sql)?;
         }

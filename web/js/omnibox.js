@@ -383,14 +383,36 @@ function renderPageResults(query) {
   const qTokens = qNorm ? qNorm.split(/\s+/).filter(Boolean) : [];
   const catalog = getCachedPageCatalog();
 
-  const matches = qNorm
-    ? catalog
-        .map((item) => ({ item, score: scoreMatch(item, qNorm, qTokens) }))
-        .filter((entry) => entry.score > 0)
-        .sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title, "pt-BR"))
-        .slice(0, 9)
-        .map((entry) => entry.item)
-    : catalog.slice(0, 8);
+  let matches;
+  if (qNorm) {
+    const top = [];
+    for (const item of catalog) {
+      const score = scoreMatch(item, qNorm, qTokens);
+      if (score <= 0) continue;
+      if (top.length === 9) {
+        const tail = top[8];
+        if (score < tail.score) continue;
+        if (score === tail.score && item.title.localeCompare(tail.item.title, "pt-BR") >= 0) {
+          continue;
+        }
+      }
+      let pos = top.length;
+      for (let i = 0; i < top.length; i += 1) {
+        if (
+          score > top[i].score ||
+          (score === top[i].score && item.title.localeCompare(top[i].item.title, "pt-BR") < 0)
+        ) {
+          pos = i;
+          break;
+        }
+      }
+      top.splice(pos, 0, { item, score });
+      if (top.length > 9) top.length = 9;
+    }
+    matches = top.map((entry) => entry.item);
+  } else {
+    matches = catalog.slice(0, 8);
+  }
 
   currentItems = matches;
   activeIndex = matches.length > 0 ? 0 : -1;

@@ -1,7 +1,8 @@
 //! Gold layer territory snapshot and regional rollup materialization
 //! (`compute_gold_snapshots_sync*`, `gold_regional_rollups` partitioned Parquet, and legacy JSON compat).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use capiba_core::sha256::sha256_hex;
 use capiba_stoch::core::{
@@ -42,6 +43,46 @@ impl FileIcebergCatalog {
         uf_filter: Option<&str>,
         as_of_recorded_at: Option<&str>,
     ) -> LakehouseResult<Vec<GoldTerritorySnapshot>> {
+        let uf_norm = uf_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(clean_uf)
+            .filter(|s| !s.is_empty());
+        let t_cut_norm = as_of_recorded_at
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let ind_meta = self.load_table_metadata(SilverTable::OfficialIndicators)?;
+        let loa_meta = self.load_table_metadata(SilverTable::BudgetLoaSiconfi)?;
+        let ctr_meta = self.load_table_metadata(SilverTable::ContractsPncp)?;
+        let ev_meta = self.load_table_metadata(SilverTable::CivicEventsPublic)?;
+        let cache_key = (
+            as_of_snapshot_id,
+            t_cut_norm.clone(),
+            [
+                (ind_meta.current_snapshot_id, ind_meta.metadata_version),
+                (loa_meta.current_snapshot_id, loa_meta.metadata_version),
+                (ctr_meta.current_snapshot_id, ctr_meta.metadata_version),
+                (ev_meta.current_snapshot_id, ev_meta.metadata_version),
+            ],
+        );
+        let filter_by_uf = |snaps: &[GoldTerritorySnapshot]| -> Vec<GoldTerritorySnapshot> {
+            match uf_norm {
+                Some(ref target_uf) => snaps
+                    .iter()
+                    .filter(|s| s.uf.eq_ignore_ascii_case(target_uf))
+                    .cloned()
+                    .collect(),
+                None => snaps.to_vec(),
+            }
+        };
+        if let Ok(cache) = self.gold_cache.read()
+            && let Some(hit) = cache.get(&cache_key)
+        {
+            return Ok(filter_by_uf(hit));
+        }
+
         let (ind_snap, mut ind_rows) =
             self.read_table_rows(SilverTable::OfficialIndicators, as_of_snapshot_id)?;
         let (_loa_snap, mut loa_rows) =
@@ -51,63 +92,46 @@ impl FileIcebergCatalog {
         let (_ev_snap, mut ev_rows) =
             self.read_table_rows(SilverTable::CivicEventsPublic, as_of_snapshot_id)?;
 
-        if let Some(t_cut) = as_of_recorded_at.map(str::trim).filter(|s| !s.is_empty()) {
-            ind_rows.retain(|r| r.recorded_at() <= t_cut);
-            loa_rows.retain(|r| r.recorded_at() <= t_cut);
-            ctr_rows.retain(|r| r.recorded_at() <= t_cut);
-            ev_rows.retain(|r| r.recorded_at() <= t_cut);
+        if let Some(ref t_cut) = t_cut_norm {
+            ind_rows.retain(|r| r.recorded_at() <= t_cut.as_str());
+            loa_rows.retain(|r| r.recorded_at() <= t_cut.as_str());
+            ctr_rows.retain(|r| r.recorded_at() <= t_cut.as_str());
+            ev_rows.retain(|r| r.recorded_at() <= t_cut.as_str());
         }
-
-        let uf_norm = uf_filter
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(clean_uf);
 
         let mut territory_ufs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for r in ind_rows
-            .iter()
-            .chain(loa_rows.iter())
-            .chain(ctr_rows.iter())
-            .chain(ev_rows.iter())
-        {
-            if let Some(tid) = r.territory_id() {
-                let entry = territory_ufs.entry(tid.to_owned()).or_default();
-                if let Some(uf) = r.uf() {
-                    let cu = clean_uf(uf);
-                    if !cu.is_empty() {
-                        entry.insert(cu);
-                    }
-                }
-            }
-        }
+        let ind_by_tid = index_silver_by_tid(&ind_rows, &mut territory_ufs);
+        let loa_by_tid = index_silver_by_tid(&loa_rows, &mut territory_ufs);
+        let ctr_by_tid = index_silver_by_tid(&ctr_rows, &mut territory_ufs);
+        let ev_by_tid = index_silver_by_tid(&ev_rows, &mut territory_ufs);
 
-        let mut territories: BTreeSet<String> = BTreeSet::new();
-        for (tid, ufs) in &territory_ufs {
-            let is_cons = is_consortium_scope_marker(tid, None, None);
-            let member_ufs: Vec<String> = ufs.iter().cloned().collect();
-            let raw_uf = member_ufs.first().map(String::as_str).unwrap_or("BR");
-            let eff_uf = normalize_consortium_uf(raw_uf, is_cons, &member_ufs);
-            if let Some(ref target_uf) = uf_norm
-                && !eff_uf.eq_ignore_ascii_case(target_uf)
-            {
-                continue;
-            }
-            territories.insert(tid.clone());
-        }
+        let territories: BTreeSet<String> = territory_ufs.into_keys().collect();
 
-        let mut snapshots_out = Vec::new();
+        let mut all_snapshots = Vec::with_capacity(territories.len());
         for tid in territories {
-            snapshots_out.push(build_territory_gold_snapshot(
+            let tid_ind = ind_by_tid.get(tid.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            let tid_loa = loa_by_tid.get(tid.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            let tid_ctr = ctr_by_tid.get(tid.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            let tid_ev = ev_by_tid.get(tid.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            all_snapshots.push(build_territory_gold_snapshot(
                 tid,
                 ind_snap,
-                &ind_rows,
-                &loa_rows,
-                &ctr_rows,
-                &ev_rows,
+                tid_ind,
+                tid_loa,
+                tid_ctr,
+                tid_ev,
             ));
         }
 
-        Ok(snapshots_out)
+        let result = filter_by_uf(&all_snapshots);
+        if let Ok(mut cache) = self.gold_cache.write() {
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            cache.insert(cache_key, Arc::new(all_snapshots));
+        }
+
+        Ok(result)
     }
 
     /// Computes [`GoldRegionalRollup`] rows from SQL (`territory_rollup_snapshots`, `territories`,
@@ -561,13 +585,33 @@ impl FileIcebergCatalog {
     }
 }
 
+fn index_silver_by_tid<'a>(
+    rows: &'a [SilverRow],
+    territory_ufs: &mut BTreeMap<String, BTreeSet<String>>,
+) -> HashMap<&'a str, Vec<&'a SilverRow>> {
+    let mut by_tid: HashMap<&'a str, Vec<&'a SilverRow>> = HashMap::new();
+    for r in rows {
+        if let Some(tid) = r.territory_id() {
+            let entry = territory_ufs.entry(tid.to_owned()).or_default();
+            if let Some(uf) = r.uf() {
+                let cu = clean_uf(uf);
+                if !cu.is_empty() {
+                    entry.insert(cu);
+                }
+            }
+            by_tid.entry(tid).or_default().push(r);
+        }
+    }
+    by_tid
+}
+
 fn build_territory_gold_snapshot(
     tid: String,
     ind_snap: i64,
-    ind_rows: &[SilverRow],
-    loa_rows: &[SilverRow],
-    ctr_rows: &[SilverRow],
-    ev_rows: &[SilverRow],
+    ind_rows: &[&SilverRow],
+    loa_rows: &[&SilverRow],
+    ctr_rows: &[&SilverRow],
+    ev_rows: &[&SilverRow],
 ) -> GoldTerritorySnapshot {
     let mut ind_by_year: BTreeMap<i32, &SilverRow> = BTreeMap::new();
     let mut uf_code = String::from("BR");
@@ -575,7 +619,7 @@ fn build_territory_gold_snapshot(
     let mut input_hashes: Vec<String> = Vec::new();
     let is_consortium_tid = is_consortium_scope_marker(&tid, None, None);
 
-    for r in ind_rows {
+    for &r in ind_rows {
         if let SilverRow::OfficialIndicator {
             territory_id,
             uf,
@@ -596,7 +640,7 @@ fn build_territory_gold_snapshot(
     }
 
     let mut loa_by_year: BTreeMap<i32, (i64, i64)> = BTreeMap::new();
-    for r in loa_rows {
+    for &r in loa_rows {
         if let SilverRow::BudgetLoa {
             territory_id,
             uf,
@@ -629,7 +673,7 @@ fn build_territory_gold_snapshot(
     }
 
     let mut ctr_by_year: BTreeMap<i32, (i64, i64)> = BTreeMap::new();
-    for r in ctr_rows {
+    for &r in ctr_rows {
         if let SilverRow::ContractPncp {
             territory_id,
             uf,
@@ -666,7 +710,7 @@ fn build_territory_gold_snapshot(
     // Conservative (worst-case) per year: min(field_delivery_ppm) prevents dilution of failed critical deliveries (`DEC-024`).
     let mut ev_by_year: BTreeMap<i32, i64> = BTreeMap::new();
     let mut max_ev_year: Option<i32> = None;
-    for r in ev_rows {
+    for &r in ev_rows {
         if let SilverRow::CivicEventPublic {
             territory_id,
             uf,
@@ -1092,6 +1136,26 @@ pub fn build_gold_regional_rollups_from_snapshots(
         .iter()
         .map(|s| (s.territory_id.as_str(), s))
         .collect();
+    let mut contracts_by_key: HashMap<&str, Vec<(usize, &SilverRow)>> = HashMap::new();
+    for (idx, row) in contract_rows.iter().enumerate() {
+        if let SilverRow::ContractPncp {
+            territory_id,
+            authority_unit_id,
+            ..
+        } = row
+        {
+            contracts_by_key
+                .entry(territory_id.as_str())
+                .or_default()
+                .push((idx, row));
+            if authority_unit_id != territory_id {
+                contracts_by_key
+                    .entry(authority_unit_id.as_str())
+                    .or_default()
+                    .push((idx, row));
+            }
+        }
+    }
     let now_iso = utc_now_iso();
     let mut out = Vec::new();
 
@@ -1129,36 +1193,50 @@ pub fn build_gold_regional_rollups_from_snapshots(
         // Aggregate isolated consortium contracts matching this consortium or its authority_unit_id
         let mut cons_ctr_by_year: BTreeMap<i32, (i64, i64, i64)> = BTreeMap::new();
         if is_cons {
-            for row in contract_rows {
-                if let SilverRow::ContractPncp {
-                    territory_id,
-                    uf,
-                    signed_year,
-                    authority_unit_id,
-                    initial_cents,
-                    amendments_cents,
-                    paid_cents,
-                    ..
-                } = row
-                {
-                    let matches_region = territory_id == region_id
-                        || authority_unit_id == region_id
-                        || region_id
-                            .strip_prefix("consortium:")
-                            .is_some_and(|a| a == authority_unit_id);
-                    if !matches_region {
-                        continue;
+            let mut seen_ctr_idx: HashSet<usize> = HashSet::new();
+            let mut lookup_keys: Vec<&str> = vec![region_id.as_str()];
+            if let Some(stripped) = region_id.strip_prefix("consortium:")
+                && stripped != region_id
+            {
+                lookup_keys.push(stripped);
+            }
+            for key in lookup_keys {
+                if let Some(matched_rows) = contracts_by_key.get(key) {
+                    for &(idx, row) in matched_rows {
+                        if !seen_ctr_idx.insert(idx) {
+                            continue;
+                        }
+                        if let SilverRow::ContractPncp {
+                            territory_id,
+                            uf,
+                            signed_year,
+                            authority_unit_id,
+                            initial_cents,
+                            amendments_cents,
+                            paid_cents,
+                            ..
+                        } = row
+                        {
+                            let matches_region = territory_id == region_id
+                                || authority_unit_id == region_id
+                                || region_id
+                                    .strip_prefix("consortium:")
+                                    .is_some_and(|a| a == authority_unit_id);
+                            if !matches_region {
+                                continue;
+                            }
+                            let cu = clean_uf(uf);
+                            if cu != "BR" && cu.len() == 2 {
+                                member_ufs.insert(cu);
+                            }
+                            let entry = cons_ctr_by_year.entry(*signed_year).or_insert((0, 0, 0));
+                            entry.0 = entry
+                                .0
+                                .saturating_add(initial_cents.saturating_add(*amendments_cents).max(0));
+                            entry.1 = entry.1.saturating_add((*paid_cents).max(0));
+                            entry.2 = entry.2.saturating_add(1);
+                        }
                     }
-                    let cu = clean_uf(uf);
-                    if cu != "BR" && cu.len() == 2 {
-                        member_ufs.insert(cu);
-                    }
-                    let entry = cons_ctr_by_year.entry(*signed_year).or_insert((0, 0, 0));
-                    entry.0 = entry
-                        .0
-                        .saturating_add(initial_cents.saturating_add(*amendments_cents).max(0));
-                    entry.1 = entry.1.saturating_add((*paid_cents).max(0));
-                    entry.2 = entry.2.saturating_add(1);
                 }
             }
         }

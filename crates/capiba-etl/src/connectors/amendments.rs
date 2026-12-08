@@ -730,6 +730,14 @@ fn match_bulk_rows_to_targets(
     targets: &TargetMunicipalities,
     cnpj_to_ibge: &HashMap<String, String>,
 ) -> HashMap<String, Vec<TransfereGovEmenda>> {
+    let mut targets_by_uf: HashMap<&str, Vec<(&str, String)>> = HashMap::new();
+    for t in &targets.list {
+        targets_by_uf
+            .entry(t.uf.as_str())
+            .or_default()
+            .push((t.ibge7.as_str(), normalize_pt_ascii(&t.name).to_uppercase()));
+    }
+
     let mut by_ibge: HashMap<String, Vec<TransfereGovEmenda>> = HashMap::new();
     for row in bulk_rows {
         if let Some(ibge7) = cnpj_to_ibge.get(&row.cnpj_14) {
@@ -742,15 +750,13 @@ fn match_bulk_rows_to_targets(
             continue;
         }
         // Fallback estrito por UF + prefixo municipal exato (`MUNICIPIO [DE|DA|DO] {city_ascii}`)
-        if let Some(m) = targets.list.iter().find(|t| {
-            t.uf == row.uf
-                && beneficiary_matches_city(
-                    &row.benef_norm,
-                    &normalize_pt_ascii(&t.name).to_uppercase(),
-                )
-        }) {
+        if let Some(uf_targets) = targets_by_uf.get(row.uf.as_str())
+            && let Some(&(ibge7, _)) = uf_targets
+                .iter()
+                .find(|(_, city_upper)| beneficiary_matches_city(&row.benef_norm, city_upper))
+        {
             by_ibge
-                .entry(m.ibge7.clone())
+                .entry(ibge7.to_owned())
                 .or_default()
                 .push(row.emenda.clone());
         }

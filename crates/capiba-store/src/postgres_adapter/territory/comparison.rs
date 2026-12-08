@@ -798,16 +798,34 @@ pub(super) async fn pg_list_reputation_rankings_port(store: &PostgresCivicStore,
                  JOIN authority_units u ON u.id = m.authority_unit_id",
             );
             let mut clauses: Vec<String> = Vec::new();
-            let mut bind: Vec<String> = Vec::new();
+            let mut str_bind: Vec<String> = Vec::new();
+            let mut allowed_vec_opt: Option<Vec<String>> = None;
+            let mut param_refs: Vec<&(dyn ToSql + Sync)> = Vec::new();
+            let mut next_param_idx: usize = 1;
+            enum MandateParamKind {
+                Str(usize),
+                AllowedVec,
+            }
+            let mut param_order: Vec<MandateParamKind> = Vec::new();
             if let Some(st) = resolved_mandate_status {
-                bind.push(String::from(st));
-                clauses.push(format!("m.status = ${}", bind.len()));
+                str_bind.push(String::from(st));
+                param_order.push(MandateParamKind::Str(str_bind.len() - 1));
+                clauses.push(format!("m.status = ${next_param_idx}"));
+                next_param_idx += 1;
+            }
+            if let Some(ref allowed) = allowed_scope {
+                allowed_vec_opt = Some(allowed.iter().cloned().collect());
+                param_order.push(MandateParamKind::AllowedVec);
+                clauses.push(format!(
+                    "m.id IN (SELECT v_sc.mandate_id FROM mandate_territory_votes v_sc WHERE v_sc.territory_id = ANY(${next_param_idx}))"
+                ));
+                next_param_idx += 1;
             }
             if let Some(ref ql) = q_like {
-                bind.push(ql.clone());
-                let p = bind.len();
+                str_bind.push(ql.clone());
+                param_order.push(MandateParamKind::Str(str_bind.len() - 1));
                 clauses.push(format!(
-                    "(LOWER(m.holder_name) LIKE ${p} OR LOWER(u.name) LIKE ${p})"
+                    "(LOWER(m.holder_name) LIKE ${next_param_idx} OR LOWER(u.name) LIKE ${next_param_idx})"
                 ));
             }
             if !clauses.is_empty() {
@@ -818,10 +836,20 @@ pub(super) async fn pg_list_reputation_rankings_port(store: &PostgresCivicStore,
             if allowed_scope.is_none() {
                 sql.push_str(" LIMIT 250");
             }
-            let params: Vec<&(dyn ToSql + Sync)> =
-                bind.iter().map(|s| s as &(dyn ToSql + Sync)).collect();
+            for kind in &param_order {
+                match kind {
+                    MandateParamKind::Str(idx) => {
+                        param_refs.push(&str_bind[*idx] as &(dyn ToSql + Sync));
+                    }
+                    MandateParamKind::AllowedVec => {
+                        if let Some(ref av) = allowed_vec_opt {
+                            param_refs.push(av as &(dyn ToSql + Sync));
+                        }
+                    }
+                }
+            }
             let rows = client
-                .query(&sql, &params)
+                .query(&sql, &param_refs)
                 .await
                 .map_err(|e| pg_err("rankings_mandate", e))?;
             for r in rows {
@@ -888,17 +916,36 @@ pub(super) async fn pg_list_reputation_rankings_port(store: &PostgresCivicStore,
         "contractor" => {
             let mut sql =
                 String::from("SELECT id, cnpj, legal_name, trade_name FROM contractors");
-            let mut bind: Vec<String> = Vec::new();
-            if let Some(ref ql) = q_like {
-                bind.push(ql.clone());
-                let p = bind.len();
-                sql.push_str(&format!(
-                    " WHERE LOWER(legal_name) LIKE ${p} OR LOWER(COALESCE(trade_name, '')) LIKE ${p} OR cnpj LIKE ${p}"
+            let mut clauses: Vec<String> = Vec::new();
+            let allowed_vec_opt: Option<Vec<String>> =
+                allowed_scope.as_ref().map(|a| a.iter().cloned().collect());
+            let mut ql_opt: Option<String> = None;
+            let mut params: Vec<&(dyn ToSql + Sync)> = Vec::new();
+            if let Some(ref av) = allowed_vec_opt {
+                params.push(av as &(dyn ToSql + Sync));
+                clauses.push(format!(
+                    "contractors.id IN (SELECT pc_sc.contractor_id FROM public_contracts pc_sc WHERE pc_sc.territory_id = ANY(${}))",
+                    params.len()
                 ));
             }
+            if let Some(ref ql) = q_like {
+                ql_opt = Some(ql.clone());
+            }
+            if let Some(ref ql_val) = ql_opt {
+                params.push(ql_val as &(dyn ToSql + Sync));
+                let p = params.len();
+                clauses.push(format!(
+                    "(LOWER(legal_name) LIKE ${p} OR LOWER(COALESCE(trade_name, '')) LIKE ${p} OR cnpj LIKE ${p})"
+                ));
+            }
+            if !clauses.is_empty() {
+                sql.push_str(" WHERE ");
+                sql.push_str(&clauses.join(" AND "));
+            }
             sql.push_str(" ORDER BY legal_name ASC");
-            let params: Vec<&(dyn ToSql + Sync)> =
-                bind.iter().map(|s| s as &(dyn ToSql + Sync)).collect();
+            if allowed_scope.is_none() {
+                sql.push_str(" LIMIT 250");
+            }
             let rows = client
                 .query(&sql, &params)
                 .await

@@ -2,7 +2,7 @@
 
 //! Stochological Lakehouse routes: Peaceful Fork manifest, CSR Graph, and PMTiles tiles (HTTP 206).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::Json;
 use axum::body::Body;
@@ -212,14 +212,26 @@ fn resolve_historical_target<'a>(
              ORDER BY leaf.id ASC",
             &[SqlParam::from(tid)],
         )?;
+        let mut by_tid: HashMap<&str, &Ibge1989To2017BridgeEntry> =
+            HashMap::with_capacity(table.entries.len());
+        let mut by_ibge7: HashMap<&str, &Ibge1989To2017BridgeEntry> =
+            HashMap::with_capacity(table.entries.len());
+        for entry in &table.entries {
+            by_tid.entry(entry.territory_id.as_str()).or_insert(entry);
+            by_ibge7.entry(entry.ibge7.as_str()).or_insert(entry);
+        }
         let mut matched_entries: Vec<&Ibge1989To2017BridgeEntry> = Vec::new();
         let mut seen_ibge = BTreeSet::new();
         for lr in leaf_rows {
             let leaf_id = lr.get_string(0)?;
             let leaf_ibge = lr.get_opt_string(1)?;
-            if let Some(entry) = table.entries.iter().find(|e| {
-                e.territory_id == leaf_id || leaf_ibge.as_deref() == Some(e.ibge7.as_str())
-            }) && seen_ibge.insert(entry.ibge7.as_str())
+            let matched = by_tid.get(leaf_id.as_str()).copied().or_else(|| {
+                leaf_ibge
+                    .as_deref()
+                    .and_then(|ibge| by_ibge7.get(ibge).copied())
+            });
+            if let Some(entry) = matched
+                && seen_ibge.insert(entry.ibge7.as_str())
             {
                 matched_entries.push(entry);
             }
@@ -291,16 +303,47 @@ fn load_historical_observations(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    let mut ibge7_unique: Vec<&str> = Vec::with_capacity(entries.len());
+    let mut seen_ibge7_in: BTreeSet<&str> = BTreeSet::new();
+    for entry in entries {
+        if seen_ibge7_in.insert(entry.ibge7.as_str()) {
+            ibge7_unique.push(entry.ibge7.as_str());
+        }
+    }
+
+    let mut mun_id_by_ibge: HashMap<String, String> = HashMap::new();
+    for chunk in ibge7_unique.chunks(500) {
+        let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "SELECT ibge_code, id FROM territories WHERE level = 'municipality' AND ibge_code IN ({})",
+            placeholders.join(", ")
+        );
+        let params: Vec<SqlParam> = chunk.iter().map(|&c| SqlParam::from(c)).collect();
+        for r in db.query_rows(&sql, &params)? {
+            let ibge = r.get_string(0)?;
+            let db_id = r.get_string(1)?;
+            mun_id_by_ibge.entry(ibge).or_insert(db_id);
+        }
+    }
+
     let mut db_tids_by_ibge: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut all_tids: Vec<String> = Vec::new();
+    let mut seen_tids: BTreeSet<String> = BTreeSet::new();
+    let mut tid_to_ibge7s: HashMap<String, Vec<String>> = HashMap::new();
     for entry in entries {
         let mut ids = vec![entry.territory_id.clone()];
-        if let Some(row) = db.query_opt(
-            "SELECT id FROM territories WHERE ibge_code = ?1 AND level = 'municipality' LIMIT 1",
-            &[SqlParam::from(entry.ibge7.as_str())],
-        )? {
-            let db_id = row.get_string(0)?;
-            if !ids.contains(&db_id) {
-                ids.push(db_id);
+        if let Some(db_id) = mun_id_by_ibge.get(&entry.ibge7)
+            && !ids.contains(db_id)
+        {
+            ids.push(db_id.clone());
+        }
+        for tid in &ids {
+            tid_to_ibge7s
+                .entry(tid.clone())
+                .or_default()
+                .push(entry.ibge7.clone());
+            if seen_tids.insert(tid.clone()) {
+                all_tids.push(tid.clone());
             }
         }
         db_tids_by_ibge.insert(entry.ibge7.clone(), ids);
@@ -309,24 +352,21 @@ fn load_historical_observations(
     if resolved_metric.is_none() {
         let mut has_default_pop = false;
         let mut first_available: Option<String> = None;
-        for ids in db_tids_by_ibge.values() {
-            for tid in ids {
-                let rows = db.query_rows(
-                    "SELECT DISTINCT metric_key FROM territory_indicators WHERE territory_id = ?1 ORDER BY metric_key ASC",
-                    &[SqlParam::from(tid.as_str())],
-                )?;
-                for r in rows {
-                    let mk = r.get_string(0)?;
-                    if mk == DEFAULT_HISTORICAL_METRIC {
-                        has_default_pop = true;
-                        break;
-                    }
-                    if first_available.is_none() {
-                        first_available = Some(mk);
-                    }
-                }
-                if has_default_pop {
+        for chunk in all_tids.chunks(500) {
+            let placeholders: Vec<String> = (1..=chunk.len()).map(|i| format!("?{i}")).collect();
+            let sql = format!(
+                "SELECT DISTINCT metric_key FROM territory_indicators WHERE territory_id IN ({}) ORDER BY metric_key ASC",
+                placeholders.join(", ")
+            );
+            let params: Vec<SqlParam> = chunk.iter().map(|t| SqlParam::from(t.as_str())).collect();
+            for r in db.query_rows(&sql, &params)? {
+                let mk = r.get_string(0)?;
+                if mk == DEFAULT_HISTORICAL_METRIC {
+                    has_default_pop = true;
                     break;
+                }
+                if first_available.as_ref().is_none_or(|cur| mk < *cur) {
+                    first_available = Some(mk);
                 }
             }
             if has_default_pop {
@@ -343,30 +383,34 @@ fn load_historical_observations(
     let metric_code = resolved_metric.unwrap_or_else(|| String::from(DEFAULT_HISTORICAL_METRIC));
     let mut obs_by_key: BTreeMap<(String, i64), CoddValue> = BTreeMap::new();
 
-    for entry in entries {
-        if let Some(ids) = db_tids_by_ibge.get(&entry.ibge7) {
-            for tid in ids {
-                let rows = db.query_rows(
-                    "SELECT reference_year, metric_value_x10000, unit
-                     FROM territory_indicators
-                     WHERE territory_id = ?1 AND metric_key = ?2
-                     ORDER BY reference_year ASC",
-                    &[
-                        SqlParam::from(tid.as_str()),
-                        SqlParam::from(metric_code.as_str()),
-                    ],
-                )?;
-                for r in rows {
-                    let yr = r.get_i64(0)?;
-                    let val_x10k = r.get_i64(1)?;
-                    let unit = r.get_string(2)?;
-                    let val = scale_indicator_to_integer(&metric_code, &unit, val_x10k);
+    for chunk in all_tids.chunks(500) {
+        let placeholders: Vec<String> = (2..=chunk.len() + 1).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "SELECT territory_id, reference_year, metric_value_x10000, unit
+             FROM territory_indicators
+             WHERE metric_key = ?1 AND territory_id IN ({})
+             ORDER BY reference_year ASC",
+            placeholders.join(", ")
+        );
+        let mut params: Vec<SqlParam> = Vec::with_capacity(1 + chunk.len());
+        params.push(SqlParam::from(metric_code.as_str()));
+        params.extend(chunk.iter().map(|t| SqlParam::from(t.as_str())));
+        for r in db.query_rows(&sql, &params)? {
+            let tid = r.get_string(0)?;
+            let yr = r.get_i64(1)?;
+            let val_x10k = r.get_i64(2)?;
+            let unit = r.get_string(3)?;
+            let val = scale_indicator_to_integer(&metric_code, &unit, val_x10k);
+            if let Some(ibge_list) = tid_to_ibge7s.get(&tid) {
+                for ibge7 in ibge_list {
                     obs_by_key
-                        .entry((entry.ibge7.clone(), yr))
+                        .entry((ibge7.clone(), yr))
                         .or_insert(CoddValue::Known(val));
                 }
             }
         }
+    }
+    for entry in entries {
         for yr in HISTORICAL_ANCHOR_YEARS {
             obs_by_key
                 .entry((entry.ibge7.clone(), yr))

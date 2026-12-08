@@ -899,45 +899,98 @@ pub fn search_municipalities_catalog(
         bind.push(rusqlite::types::Value::Text(q.clone()));
     }
 
-    let mut sql = String::from(
-        "SELECT c.ibge_code, c.name, c.uf, c.state_name, c.region_name,
-                c.centroid_lat, c.centroid_lon,
-                CASE
-                  WHEN t.id IS NOT NULL
-                   AND EXISTS (SELECT 1 FROM authority_territories at WHERE at.territory_id = t.id)
-                  THEN t.id
-                END AS active_tid,
-                (SELECT (ti.metric_value_x10000 + 5000) / 10000
-                 FROM territory_indicators ti
-                 WHERE ti.territory_id = t.id
-                   AND ti.metric_key = 'populacao_total'
-                 ORDER BY ti.reference_year DESC, ti.updated_at DESC
-                 LIMIT 1) AS population
-         FROM municipalities_catalog c
-         LEFT JOIN territories t
-           ON t.id = (
-             SELECT t2.id FROM territories t2
-             WHERE t2.ibge_code = c.ibge_code AND t2.level = 'municipality'
-             LIMIT 1
-           )",
-    );
-    if !clauses.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&clauses.join(" AND "));
-    }
-    if let Some(ref q) = norm_q {
-        sql.push_str(
-            " ORDER BY CASE WHEN c.normalized_name = ? THEN 0 WHEN c.normalized_name LIKE ? THEN 1 ELSE 2 END,
-              COALESCE(population, -1) DESC,
-              c.name ASC LIMIT ?",
-        );
-        bind.push(rusqlite::types::Value::Text(q.clone()));
-        bind.push(rusqlite::types::Value::Text(format!("{q}%")));
+    let sql = if clauses.is_empty() {
+        String::from(
+            "WITH latest_pop AS (
+                 SELECT territory_id, (metric_value_x10000 + 5000) / 10000 AS population
+                 FROM (
+                     SELECT territory_id, metric_value_x10000,
+                            ROW_NUMBER() OVER (PARTITION BY territory_id ORDER BY reference_year DESC, updated_at DESC) AS rn
+                     FROM territory_indicators
+                     WHERE metric_key = 'populacao_total'
+                 ) ranked
+                 WHERE rn = 1
+             ),
+             mun_t AS (
+                 SELECT ibge_code, MIN(id) AS tid
+                 FROM territories
+                 WHERE level = 'municipality' AND ibge_code IS NOT NULL
+                 GROUP BY ibge_code
+             ),
+             top_rows AS (
+                 SELECT c.ibge_code, c.name, c.uf, c.state_name, c.region_name,
+                        c.centroid_lat, c.centroid_lon, m.tid, lp.population
+                 FROM municipalities_catalog c
+                 LEFT JOIN mun_t m ON m.ibge_code = c.ibge_code
+                 LEFT JOIN latest_pop lp ON lp.territory_id = m.tid
+                 ORDER BY COALESCE(lp.population, -1) DESC, c.name ASC
+                 LIMIT ?
+             )
+             SELECT ibge_code, name, uf, state_name, region_name,
+                    centroid_lat, centroid_lon,
+                    CASE
+                      WHEN tid IS NOT NULL
+                       AND EXISTS (SELECT 1 FROM authority_territories at WHERE at.territory_id = tid)
+                      THEN tid
+                    END AS active_tid,
+                    population
+             FROM top_rows",
+        )
     } else {
-        sql.push_str(
-            " ORDER BY COALESCE(population, -1) DESC, c.name ASC LIMIT ?",
+        let mut s = format!(
+            "WITH filtered AS (
+                 SELECT c.ibge_code, c.name, c.uf, c.state_name, c.region_name,
+                        c.centroid_lat, c.centroid_lon, c.normalized_name,
+                        (SELECT t2.id FROM territories t2
+                         WHERE t2.ibge_code = c.ibge_code AND t2.level = 'municipality'
+                         LIMIT 1) AS tid
+                 FROM municipalities_catalog c
+                 WHERE {}
+             ),
+             base AS (
+                 SELECT ibge_code, name, uf, state_name, region_name,
+                        centroid_lat, centroid_lon, normalized_name, tid,
+                        (SELECT (ti.metric_value_x10000 + 5000) / 10000
+                         FROM territory_indicators ti
+                         WHERE ti.territory_id = filtered.tid
+                           AND ti.metric_key = 'populacao_total'
+                         ORDER BY ti.reference_year DESC, ti.updated_at DESC
+                         LIMIT 1) AS population
+                 FROM filtered
+             ),
+             top_rows AS (
+                 SELECT ibge_code, name, uf, state_name, region_name,
+                        centroid_lat, centroid_lon, tid, population
+                 FROM base",
+            clauses.join(" AND ")
         );
-    }
+        if let Some(ref q) = norm_q {
+            s.push_str(
+                " ORDER BY CASE WHEN normalized_name = ? THEN 0 WHEN normalized_name LIKE ? THEN 1 ELSE 2 END,
+                    COALESCE(population, -1) DESC,
+                    name ASC LIMIT ?",
+            );
+            bind.push(rusqlite::types::Value::Text(q.clone()));
+            bind.push(rusqlite::types::Value::Text(format!("{q}%")));
+        } else {
+            s.push_str(
+                " ORDER BY COALESCE(population, -1) DESC, name ASC LIMIT ?",
+            );
+        }
+        s.push_str(
+            ")
+             SELECT ibge_code, name, uf, state_name, region_name,
+                    centroid_lat, centroid_lon,
+                    CASE
+                      WHEN tid IS NOT NULL
+                       AND EXISTS (SELECT 1 FROM authority_territories at WHERE at.territory_id = tid)
+                      THEN tid
+                    END AS active_tid,
+                    population
+             FROM top_rows",
+        );
+        s
+    };
     bind.push(rusqlite::types::Value::Integer(limit as i64));
 
     let mut stmt = conn.prepare(&sql)?;

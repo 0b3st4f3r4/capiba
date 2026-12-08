@@ -353,14 +353,23 @@ pub fn get_reputation_rankings_with_status(
                  FROM mandates m
                  JOIN authority_units u ON u.id = m.authority_unit_id",
             );
-            let mut clauses: Vec<&str> = Vec::new();
+            let mut clauses: Vec<String> = Vec::new();
             let mut bind: Vec<String> = Vec::new();
             if let Some(st) = resolved_mandate_status {
-                clauses.push("m.status = ?");
+                clauses.push(String::from("m.status = ?"));
                 bind.push(String::from(st));
             }
+            if let Some(ref allowed) = allowed_scope {
+                let allowed_vec: Vec<String> = allowed.iter().cloned().collect();
+                clauses.push(format!(
+                    "m.id IN (SELECT v_sc.mandate_id FROM mandate_territory_votes v_sc WHERE v_sc.territory_id IN ({JSON_ARRAY_SUBQUERY_SQL}))"
+                ));
+                bind.push(encode_sql_id_list(&allowed_vec)?);
+            }
             if let Some(ref ql) = q_like {
-                clauses.push("(LOWER(m.holder_name) LIKE ? OR LOWER(u.name) LIKE ?)");
+                clauses.push(String::from(
+                    "(LOWER(m.holder_name) LIKE ? OR LOWER(u.name) LIKE ?)",
+                ));
                 bind.push(ql.clone());
                 bind.push(ql.clone());
             }
@@ -450,16 +459,31 @@ pub fn get_reputation_rankings_with_status(
             let mut sql = String::from(
                 "SELECT id, cnpj, legal_name, trade_name FROM contractors",
             );
+            let mut clauses: Vec<String> = Vec::new();
             let mut bind: Vec<String> = Vec::new();
+            if let Some(ref allowed) = allowed_scope {
+                let allowed_vec: Vec<String> = allowed.iter().cloned().collect();
+                clauses.push(format!(
+                    "contractors.id IN (SELECT pc_sc.contractor_id FROM public_contracts pc_sc WHERE pc_sc.territory_id IN ({JSON_ARRAY_SUBQUERY_SQL}))"
+                ));
+                bind.push(encode_sql_id_list(&allowed_vec)?);
+            }
             if let Some(ref ql) = q_like {
-                sql.push_str(
-                    " WHERE LOWER(legal_name) LIKE ? OR LOWER(COALESCE(trade_name, '')) LIKE ? OR cnpj LIKE ?",
-                );
+                clauses.push(String::from(
+                    "(LOWER(legal_name) LIKE ? OR LOWER(COALESCE(trade_name, '')) LIKE ? OR cnpj LIKE ?)",
+                ));
                 bind.push(ql.clone());
                 bind.push(ql.clone());
                 bind.push(ql.clone());
             }
+            if !clauses.is_empty() {
+                sql.push_str(" WHERE ");
+                sql.push_str(&clauses.join(" AND "));
+            }
             sql.push_str(" ORDER BY legal_name ASC");
+            if allowed_scope.is_none() {
+                sql.push_str(" LIMIT 250");
+            }
 
             let mut stmt = conn.prepare(&sql)?;
             let rows: Vec<(String, String, String, Option<String>)> = stmt

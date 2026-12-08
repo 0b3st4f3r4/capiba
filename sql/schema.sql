@@ -44,6 +44,7 @@ CREATE INDEX IF NOT EXISTS idx_territories_parent ON territories(parent_id);
 CREATE INDEX IF NOT EXISTS idx_territories_level ON territories(level);
 CREATE INDEX IF NOT EXISTS idx_territories_ibge ON territories(ibge_code);
 CREATE INDEX IF NOT EXISTS idx_territories_level_coords ON territories(level, centroid_lat, centroid_lon);
+CREATE INDEX IF NOT EXISTS idx_territories_parent_level ON territories(parent_id, level);
 
 -- 2. Macrocampos de Política Pública alinhados às Funções Orçamentárias (Portaria MOG 42/1999)
 CREATE TABLE IF NOT EXISTS policy_domains (
@@ -280,6 +281,7 @@ CREATE TABLE IF NOT EXISTS public_facilities (
 
 CREATE INDEX IF NOT EXISTS idx_facilities_territory ON public_facilities(territory_id);
 CREATE INDEX IF NOT EXISTS idx_facilities_type ON public_facilities(facility_type);
+CREATE INDEX IF NOT EXISTS idx_facilities_managing_authority ON public_facilities(managing_authority_id);
 
 -- 10. Organizações Populares (nós comunitários de articulação e curadoria territorial)
 CREATE TABLE IF NOT EXISTS community_orgs (
@@ -383,6 +385,8 @@ CREATE INDEX IF NOT EXISTS idx_signals_subject_kind
     ON algedonic_signals(target_subject_kind, trust_tier);
 CREATE INDEX IF NOT EXISTS idx_signals_contract ON algedonic_signals(contract_id);
 CREATE INDEX IF NOT EXISTS idx_signals_concession ON algedonic_signals(concession_id);
+CREATE INDEX IF NOT EXISTS idx_signals_facility ON algedonic_signals(facility_id);
+CREATE INDEX IF NOT EXISTS idx_signals_tier_sla ON algedonic_signals(trust_tier, sla_due_at);
 
 -- 12. Destinatários RACI Cívicos por Sinal e Estágio (com trava anti-captura)
 CREATE TABLE IF NOT EXISTS signal_authority_targets (
@@ -425,6 +429,10 @@ CREATE TABLE IF NOT EXISTS signal_authority_targets (
 
 CREATE INDEX IF NOT EXISTS idx_signal_targets_signal_stage
     ON signal_authority_targets(signal_id, activation_stage, status);
+CREATE INDEX IF NOT EXISTS idx_signal_targets_authority_status
+    ON signal_authority_targets(authority_unit_id, status);
+CREATE INDEX IF NOT EXISTS idx_signal_targets_mandate
+    ON signal_authority_targets(mandate_id);
 
 -- Trava anti-captura: autoridades determinadas por regra legal ou votação TSE jamais podem ser deletadas
 CREATE TRIGGER IF NOT EXISTS trg_no_delete_legal_authority_target
@@ -498,6 +506,8 @@ CREATE TABLE IF NOT EXISTS authority_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_authority_events_signal ON authority_events(signal_id);
+CREATE INDEX IF NOT EXISTS idx_authority_events_authority_kind
+    ON authority_events(authority_unit_id, event_kind);
 
 -- 15. Log Criptográfico Append-Only (Hash-Chain SHA-256)
 CREATE TABLE IF NOT EXISTS audit_ledger (
@@ -710,6 +720,7 @@ CREATE TABLE IF NOT EXISTS public_contracts (
 CREATE INDEX IF NOT EXISTS idx_contracts_contractor ON public_contracts(contractor_id);
 CREATE INDEX IF NOT EXISTS idx_contracts_authority ON public_contracts(authority_unit_id);
 CREATE INDEX IF NOT EXISTS idx_contracts_domain ON public_contracts(policy_domain_code);
+CREATE INDEX IF NOT EXISTS idx_contracts_territory ON public_contracts(territory_id);
 
 -- 23. Vinculação N:N entre Contratos Públicos e Equipamentos Atendidos
 CREATE TABLE IF NOT EXISTS contract_facilities (
@@ -742,6 +753,7 @@ CREATE TABLE IF NOT EXISTS budget_execution_loa (
 );
 
 CREATE INDEX IF NOT EXISTS idx_loa_territory_domain ON budget_execution_loa(territory_id, policy_domain_code, fiscal_year);
+CREATE INDEX IF NOT EXISTS idx_loa_domain_year ON budget_execution_loa(policy_domain_code, fiscal_year DESC);
 
 -- 25. Emendas Parlamentares (schema pronto para cruzar mandatos TSE -> entregas territoriais)
 CREATE TABLE IF NOT EXISTS parliamentary_amendments (
@@ -782,6 +794,7 @@ CREATE TABLE IF NOT EXISTS field_audits_s3star (
 
 CREATE INDEX IF NOT EXISTS idx_s3star_contract ON field_audits_s3star(contract_id);
 CREATE INDEX IF NOT EXISTS idx_s3star_facility ON field_audits_s3star(facility_id);
+CREATE INDEX IF NOT EXISTS idx_s3star_territory ON field_audits_s3star(territory_id);
 
 -- 26b. Atestações individuais incrementais para vistorias Sistema 3* (quórum cidadão Ed25519)
 CREATE TABLE IF NOT EXISTS s3star_witness_attestations (

@@ -777,7 +777,8 @@ fn parse_dollar_tag(bytes: &[u8], start: usize) -> Option<(&str, usize)> {
 
 #[cfg(feature = "sqlite")]
 fn sqlite_execute_conn(conn: &Connection, sql: &str, params: &[SqlParam]) -> StoreResult<u64> {
-    let changed = conn.execute(sql, rusqlite::params_from_iter(params.iter()))?;
+    let mut stmt = conn.prepare_cached(sql)?;
+    let changed = stmt.execute(rusqlite::params_from_iter(params.iter()))?;
     Ok(u64::try_from(changed).unwrap_or(0))
 }
 
@@ -787,7 +788,7 @@ fn sqlite_query_conn(
     sql: &str,
     params: &[SqlParam],
 ) -> StoreResult<Vec<SqlRow>> {
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt
         .query_map(
             rusqlite::params_from_iter(params.iter()),

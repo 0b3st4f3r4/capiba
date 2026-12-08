@@ -38,7 +38,10 @@ use capiba_lakehouse::graph::{
 use capiba_lakehouse::iceberg::historical_ibge::{
     Ibge1989To2017BridgeEntry, IbgeHistoricalBridgeTable,
 };
-use capiba_lakehouse::iceberg::{CoddMetricCell, GoldRegionalRollup, SilverRow, SilverTable};
+use capiba_lakehouse::iceberg::{
+    CoddMetricCell, GoldRegionalRollup, SilverRow, SilverTable,
+    build_gold_regional_rollups_from_snapshots,
+};
 use capiba_lakehouse::iceberg_parquet::{
     ParquetVectorStore, SilverAmendmentRow, SilverTerritoryMetricRow,
     write_gold_snapshots_parquet, write_silver_amendments_parquet,
@@ -58,7 +61,7 @@ use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 #[cfg(feature = "sqlite")]
 use capiba_store::reputation_repo::{
-    refresh_all_territory_stoch_snapshots, refresh_territory_stoch_snapshot,
+    refresh_all_territory_stoch_snapshots, refresh_territory_stoch_snapshots_batch,
 };
 use capiba_store::sql_db::CivicSqlDb;
 use serde::{Deserialize, Serialize};
@@ -873,9 +876,7 @@ async fn ensure_snapshots_populated(db: &CivicSqlDb) -> StoreResult<()> {
                 let db_clone = db.clone();
                 tokio::task::spawn_blocking(move || -> StoreResult<()> {
                     db_clone.with_sqlite_conn(|conn| {
-                        for tid in &ids {
-                            refresh_territory_stoch_snapshot(conn, tid)?;
-                        }
+                        refresh_territory_stoch_snapshots_batch(conn, &ids)?;
                         Ok(())
                     })
                 })
@@ -1190,7 +1191,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
     // Estritamente municípios (`t.level == "municipality"`), deduplicado por `territory_id` (`@cross-verifier` P1-3).
     let mut uf_saneamento_by_year: HashMap<(String, i32), BTreeMap<String, i64>> = HashMap::new();
     let mut latest_pop_by_tid: HashMap<String, (i32, i64)> = HashMap::new();
-    for r in &raw_ind_rows {
+    for r in raw_ind_rows {
         let tid = r.get_string(0)?;
         let pid = r.get_opt_string(1)?;
         let meta = r.get_opt_string(2)?;
@@ -1273,15 +1274,22 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             parent_by_tid.insert(r.get_string(0)?, r.get_opt_string(1)?);
         }
         let raw_fac_rows = db
-            .query_rows_async("SELECT territory_id, facility_type FROM public_facilities", &[])
+            .query_rows_async(
+                "SELECT territory_id,
+                        COALESCE(SUM(CASE WHEN facility_type IN ('ubs', 'caps', 'hospital_or_upa') THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN facility_type IN ('school', 'daycare') THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN facility_type IN ('cultural_space', 'sports_space') THEN 1 ELSE 0 END), 0)
+                 FROM public_facilities
+                 GROUP BY territory_id",
+                &[],
+            )
             .await?;
         let mut fac_counts_by_tid: HashMap<String, (i64, i64, i64)> = HashMap::new();
         for r in &raw_fac_rows {
             let ftid = r.get_string(0)?;
-            let ftype = r.get_string(1)?;
-            let dc = i64::from(matches!(ftype.as_str(), "ubs" | "caps" | "hospital_or_upa"));
-            let ds = i64::from(matches!(ftype.as_str(), "school" | "daycare"));
-            let dcult = i64::from(matches!(ftype.as_str(), "cultural_space" | "sports_space"));
+            let dc = r.get_i64(1)?;
+            let ds = r.get_i64(2)?;
+            let dcult = r.get_i64(3)?;
             if dc == 0 && ds == 0 && dcult == 0 {
                 continue;
             }
@@ -2268,7 +2276,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             .await?;
         let mut by_mesh: std::collections::BTreeMap<
             String,
-            std::collections::BTreeMap<String, (String, Vec<String>)>,
+            std::collections::BTreeMap<String, (String, std::collections::BTreeSet<String>)>,
         > = std::collections::BTreeMap::new();
         for r in &closure_rows {
             let mid = r.get_string(0)?;
@@ -2279,29 +2287,34 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 .entry(mid)
                 .or_default()
                 .entry(anc)
-                .or_insert_with(|| (lvl, Vec::new()));
-            if !entry.1.contains(&desc) {
-                entry.1.push(desc);
-            }
+                .or_insert_with(|| (lvl, std::collections::BTreeSet::new()));
+            entry.1.insert(desc);
         }
-        for (mesh_id, reg_map) in by_mesh {
-            let regions: Vec<(String, String, Vec<String>)> = reg_map
-                .into_iter()
-                .map(|(rid, (lvl, leaves))| (rid, lvl, leaves))
-                .collect();
-            for row in lakehouse
+        if !by_mesh.is_empty() {
+            let (_, silver_ctr_rows) = lakehouse
                 .iceberg
-                .compute_gold_regional_rollups_from_silver(&mesh_id, &regions, None)
-                .map_err(map_lk_err)?
-            {
-                let key = (
-                    row.mesh_id.clone(),
-                    row.territory_id.clone(),
-                    row.valid_year,
-                    row.metric_code.clone(),
-                );
-                if seen_rollup_keys.insert(key) {
-                    regional_rollups.push(row);
+                .read_table_rows(SilverTable::ContractsPncp, None)
+                .map_err(map_lk_err)?;
+            for (mesh_id, reg_map) in by_mesh {
+                let regions: Vec<(String, String, Vec<String>)> = reg_map
+                    .into_iter()
+                    .map(|(rid, (lvl, leaves))| (rid, lvl, leaves.into_iter().collect()))
+                    .collect();
+                for row in build_gold_regional_rollups_from_snapshots(
+                    &mesh_id,
+                    &regions,
+                    &gold_snapshots,
+                    &silver_ctr_rows,
+                ) {
+                    let key = (
+                        row.mesh_id.clone(),
+                        row.territory_id.clone(),
+                        row.valid_year,
+                        row.metric_code.clone(),
+                    );
+                    if seen_rollup_keys.insert(key) {
+                        regional_rollups.push(row);
+                    }
                 }
             }
         }

@@ -6,12 +6,11 @@ use std::collections::HashMap;
 
 use capiba_core::reputation::{
     ReputationInput, ReputationMetrics, SCALE, StructuralLoadInput, TemporalDeltas,
-    compute_structural_load_metrics,
+    compute_anti_shadow_reputation, compute_structural_load_metrics,
 };
 #[cfg(feature = "sqlite")]
 use capiba_core::reputation::{
     DEFAULT_MIN_QUORUM, INTERIOR_THRESHOLD_PPM, ReputationVerdict,
-    compute_anti_shadow_reputation,
 };
 use capiba_stoch::disclosure::{BindingAxisTag, CoddStatusTag, Level1Cue, RegimeTag};
 #[cfg(feature = "sqlite")]
@@ -823,10 +822,16 @@ pub(crate) fn resolve_mandate_signals_and_attribution(
         return Ok(None);
     };
     let mut stmt = conn.prepare(
-        "SELECT DISTINCT s.id, s.created_at, s.updated_at, s.trust_tier
+        "SELECT s.id, s.created_at, s.updated_at, s.trust_tier
          FROM algedonic_signals s
-         LEFT JOIN signal_authority_targets sat ON sat.signal_id = s.id
-         WHERE (sat.mandate_id = ?1 OR s.primary_authority_unit_id = ?2 OR (sat.authority_unit_id = ?2 AND sat.status != 'reference_only'))
+         WHERE s.id IN (
+             SELECT sat.signal_id FROM signal_authority_targets sat WHERE sat.mandate_id = ?1
+             UNION
+             SELECT s2.id FROM algedonic_signals s2 WHERE s2.primary_authority_unit_id = ?2
+             UNION
+             SELECT sat2.signal_id FROM signal_authority_targets sat2
+              WHERE sat2.authority_unit_id = ?2 AND sat2.status != 'reference_only'
+         )
            AND s.trust_tier != 'flagged_anomaly'
          ORDER BY s.created_at ASC, s.id ASC",
     )?;
@@ -862,11 +867,10 @@ pub(crate) fn signal_ids_for_entity(
         }
         "authority" => {
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT s.id
-                 FROM algedonic_signals s
-                 LEFT JOIN signal_authority_targets sat ON sat.signal_id = s.id
-                 WHERE s.primary_authority_unit_id = ?1
-                    OR (sat.authority_unit_id = ?1 AND sat.status != 'reference_only')",
+                "SELECT id FROM algedonic_signals WHERE primary_authority_unit_id = ?1
+                 UNION
+                 SELECT signal_id FROM signal_authority_targets
+                  WHERE authority_unit_id = ?1 AND status != 'reference_only'",
             )?;
             let ids = stmt
                 .query_map([entity_id], |r| r.get(0))?
@@ -1129,63 +1133,80 @@ pub(crate) fn partition_matured_delta_ids(
     Some((matured[..mid].to_vec(), matured[mid..].to_vec()))
 }
 
-#[cfg(feature = "sqlite")]
-fn compute_temporal_deltas(
-    conn: &Connection,
-    signal_ids: &[String],
+pub(crate) fn compute_temporal_deltas_from_rows(
+    rows: &[ReputationSignalRow],
+    event_rows: &[(String, String, String, String)],
     now_str: &str,
-    authority_filter: Option<&str>,
     window: Option<MetricTimeWindow<'_>>,
-) -> StoreResult<TemporalDeltas> {
+) -> TemporalDeltas {
     let min_total = (TEMPORAL_DELTA_MIN_QUORUM as usize) * 2;
-    if signal_ids.len() < min_total {
-        return Ok(TemporalDeltas::default());
+    if rows.len() < min_total {
+        return TemporalDeltas::default();
     }
-    let ep = vec!["?"; ELIGIBLE_TIERS.len()].join(",");
-    let sql = format!(
-        "SELECT id, sla_due_at, created_at FROM algedonic_signals
-         WHERE id IN ({JSON_ARRAY_SUBQUERY_SQL}) AND trust_tier IN ({ep})
-         ORDER BY created_at ASC, id ASC"
-    );
-    let mut bind: Vec<String> = Vec::with_capacity(1 + ELIGIBLE_TIERS.len());
-    bind.push(encode_sql_id_list(signal_ids)?);
-    bind.extend(ELIGIBLE_TIERS.iter().map(|&s| String::from(s)));
+    let mut ordered_rows: Vec<(String, Option<String>, String)> = rows
+        .iter()
+        .filter(|(_, tier, _, _, _, _)| ELIGIBLE_TIERS.contains(&tier.as_str()))
+        .map(|(id, _, _, sla_due, _, created_at)| (id.clone(), sla_due.clone(), created_at.clone()))
+        .collect();
+    ordered_rows.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
 
-    let mut stmt = conn.prepare(&sql)?;
-    let ordered_rows: Vec<(String, Option<String>, String)> = stmt
-        .query_map(params_from_iter(bind.iter()), |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let Some((earlier_ids, recent_ids)) = partition_matured_delta_ids(&ordered_rows, now_str, window) else {
-        return Ok(TemporalDeltas::default());
+    let Some((earlier_ids, recent_ids)) =
+        partition_matured_delta_ids(&ordered_rows, now_str, window)
+    else {
+        return TemporalDeltas::default();
     };
 
-    let earlier = compute_metrics_for_signals_windowed(
-        conn,
-        &earlier_ids,
+    let earlier_set: HashSet<&str> = earlier_ids.iter().map(String::as_str).collect();
+    let recent_set: HashSet<&str> = recent_ids.iter().map(String::as_str).collect();
+
+    let earlier_rows: Vec<ReputationSignalRow> = rows
+        .iter()
+        .filter(|(id, _, _, _, _, _)| earlier_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let recent_rows: Vec<ReputationSignalRow> = rows
+        .iter()
+        .filter(|(id, _, _, _, _, _)| recent_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+
+    let earlier_events: Vec<(String, String, String, String)> = event_rows
+        .iter()
+        .filter(|(sig_id, _, _, _)| earlier_set.contains(sig_id.as_str()))
+        .cloned()
+        .collect();
+    let recent_events: Vec<(String, String, String, String)> = event_rows
+        .iter()
+        .filter(|(sig_id, _, _, _)| recent_set.contains(sig_id.as_str()))
+        .cloned()
+        .collect();
+
+    let (earlier_in, _) = aggregate_reputation_inputs_with_created(
+        &earlier_rows,
+        &earlier_events,
         now_str,
-        TEMPORAL_DELTA_MIN_QUORUM,
-        false,
-        authority_filter,
         window,
-    )?;
-    let recent = compute_metrics_for_signals_windowed(
-        conn,
-        &recent_ids,
+        TEMPORAL_DELTA_MIN_QUORUM,
+        TemporalDeltas::default(),
+    );
+    let earlier = compute_anti_shadow_reputation(earlier_in);
+
+    let (recent_in, _) = aggregate_reputation_inputs_with_created(
+        &recent_rows,
+        &recent_events,
         now_str,
-        TEMPORAL_DELTA_MIN_QUORUM,
-        false,
-        authority_filter,
         window,
-    )?;
+        TEMPORAL_DELTA_MIN_QUORUM,
+        TemporalDeltas::default(),
+    );
+    let recent = compute_anti_shadow_reputation(recent_in);
 
     let diff = |r: Option<i64>, e: Option<i64>| match (r, e) {
         (Some(rv), Some(ev)) => Some(rv - ev),
         _ => None,
     };
 
-    Ok(TemporalDeltas {
+    TemporalDeltas {
         resolution_confirmed_ppm: diff(
             recent.resolution_confirmed_ppm,
             earlier.resolution_confirmed_ppm,
@@ -1195,7 +1216,7 @@ fn compute_temporal_deltas(
             recent.response_integrity_ppm,
             earlier.response_integrity_ppm,
         ),
-    })
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -1285,7 +1306,7 @@ pub(crate) fn compute_metrics_for_signals_windowed(
     }
 
     let deltas = if include_temporal_delta {
-        compute_temporal_deltas(conn, signal_ids, now_str, authority_filter, window)?
+        compute_temporal_deltas_from_rows(&rows, &event_rows, now_str, window)
     } else {
         TemporalDeltas::default()
     };
@@ -1546,6 +1567,15 @@ pub fn compute_level1_cue_from_profile(
 /// Refreshes the materialized stochological snapshot of a territory in `territory_stoch_snapshots`.
 #[cfg(feature = "sqlite")]
 pub fn refresh_territory_stoch_snapshot(conn: &Connection, territory_id: &str) -> StoreResult<()> {
+    refresh_territory_stoch_snapshot_with_peers(conn, territory_id, None)
+}
+
+#[cfg(feature = "sqlite")]
+fn refresh_territory_stoch_snapshot_with_peers(
+    conn: &Connection,
+    territory_id: &str,
+    peer_map: Option<&UfMortalityPeersMap>,
+) -> StoreResult<()> {
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT name, level FROM territories WHERE id = ?1",
@@ -1568,7 +1598,7 @@ pub fn refresh_territory_stoch_snapshot(conn: &Connection, territory_id: &str) -
         compute_metrics_for_signals(conn, &sids, &now_str, DEFAULT_MIN_QUORUM, false, None)?
             .into();
     let load = evaluate_structural_load(conn, Some(territory_id))?;
-    let oi = evaluate_official_outcome_index(conn, Some(territory_id))?;
+    let oi = evaluate_official_outcome_index_with_peers(conn, Some(territory_id), peer_map)?;
     let cue = compute_level1_cue_from_profile(&rep, oi.as_ref());
 
     conn.execute(
@@ -1622,6 +1652,40 @@ pub fn refresh_territory_stoch_snapshot(conn: &Connection, territory_id: &str) -
     Ok(())
 }
 
+/// Materializes snapshots for a specific list of territory IDs inside a savepoint with preloaded UF priors.
+#[cfg(feature = "sqlite")]
+pub fn refresh_territory_stoch_snapshots_batch(
+    conn: &Connection,
+    ids: &[String],
+) -> StoreResult<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let peer_map = load_all_uf_mortality_peers_sqlite(conn)?;
+    conn.execute_batch("SAVEPOINT capiba_refresh_snapshots_batch;")?;
+    let res: StoreResult<usize> = (|| {
+        let mut updated = 0usize;
+        for id in ids {
+            refresh_territory_stoch_snapshot_with_peers(conn, id, Some(&peer_map))?;
+            updated += 1;
+        }
+        Ok(updated)
+    })();
+    match res {
+        Ok(updated) => {
+            conn.execute_batch("RELEASE SAVEPOINT capiba_refresh_snapshots_batch;")?;
+            Ok(updated)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT capiba_refresh_snapshots_batch;
+                 RELEASE SAVEPOINT capiba_refresh_snapshots_batch;",
+            );
+            Err(e)
+        }
+    }
+}
+
 /// Materializes snapshots for all municipalities (or up to `limit`) without alphabetical truncation.
 #[cfg(feature = "sqlite")]
 pub fn refresh_all_territory_stoch_snapshots(
@@ -1638,12 +1702,7 @@ pub fn refresh_all_territory_stoch_snapshots(
     let ids: Vec<String> = stmt
         .query_map([], |r| r.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut updated = 0usize;
-    for id in &ids {
-        refresh_territory_stoch_snapshot(conn, id)?;
-        updated += 1;
-    }
-    Ok(updated)
+    refresh_territory_stoch_snapshots_batch(conn, &ids)
 }
 
 /// Non-comparative diagnostic ordering (DEC-003): prioritizes vital alerts, verified opacity,

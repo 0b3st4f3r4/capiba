@@ -303,7 +303,7 @@ pub fn detect_contract_splitting(
         uf: String,
         threshold: i64,
         sum: i64,
-        ids: Vec<String>,
+        ids: BTreeSet<String>,
     }
     let mut groups: BTreeMap<Key, Accum> = BTreeMap::new();
     for c in contracts {
@@ -328,20 +328,17 @@ pub fn detect_contract_splitting(
             uf: c.uf.clone(),
             threshold: c.silence_threshold_cents,
             sum: 0,
-            ids: Vec::new(),
+            ids: BTreeSet::new(),
         });
         entry.threshold = entry.threshold.min(c.silence_threshold_cents);
         entry.sum = entry.sum.saturating_add(c.total_value_cents);
-        if !entry.ids.contains(&c.contract_id) {
-            entry.ids.push(c.contract_id.clone());
-        }
+        entry.ids.insert(c.contract_id.clone());
     }
 
     let mut clusters = Vec::new();
-    for ((territory_id, contractor_cnpj, authority_unit_id, policy_domain_code, fiscal_year), mut acc) in
+    for ((territory_id, contractor_cnpj, authority_unit_id, policy_domain_code, fiscal_year), acc) in
         groups
     {
-        acc.ids.sort();
         if acc.ids.len() >= 2 && acc.sum >= acc.threshold {
             clusters.push(ContractSplittingCluster {
                 territory_id,
@@ -354,7 +351,7 @@ pub fn detect_contract_splitting(
                 cumulative_value_cents: acc.sum,
                 silence_threshold_cents: acc.threshold,
                 excess_over_threshold_cents: acc.sum.saturating_sub(acc.threshold),
-                contract_ids: acc.ids,
+                contract_ids: acc.ids.into_iter().collect(),
             });
         }
     }
@@ -379,7 +376,7 @@ pub fn detect_cross_unit_domain_watches(
         threshold: i64,
         sum: i64,
         units: BTreeSet<String>,
-        ids: Vec<String>,
+        ids: BTreeSet<String>,
     }
     let mut groups: BTreeMap<Key, Accum> = BTreeMap::new();
     for c in contracts {
@@ -410,19 +407,16 @@ pub fn detect_cross_unit_domain_watches(
             threshold: c.silence_threshold_cents,
             sum: 0,
             units: BTreeSet::new(),
-            ids: Vec::new(),
+            ids: BTreeSet::new(),
         });
         entry.threshold = entry.threshold.min(c.silence_threshold_cents);
         entry.sum = entry.sum.saturating_add(c.total_value_cents);
         entry.units.insert(unit.to_owned());
-        if !entry.ids.contains(&c.contract_id) {
-            entry.ids.push(c.contract_id.clone());
-        }
+        entry.ids.insert(c.contract_id.clone());
     }
 
     let mut watches = Vec::new();
-    for ((territory_id, contractor_cnpj, policy_domain_code, fiscal_year), mut acc) in groups {
-        acc.ids.sort();
+    for ((territory_id, contractor_cnpj, policy_domain_code, fiscal_year), acc) in groups {
         if acc.units.len() >= 2 && acc.ids.len() >= 2 && acc.sum >= acc.threshold {
             watches.push(CrossUnitDomainWatch {
                 territory_id,
@@ -435,7 +429,7 @@ pub fn detect_cross_unit_domain_watches(
                 cumulative_value_cents: acc.sum,
                 silence_threshold_cents: acc.threshold,
                 excess_over_threshold_cents: acc.sum.saturating_sub(acc.threshold),
-                contract_ids: acc.ids,
+                contract_ids: acc.ids.into_iter().collect(),
             });
         }
     }

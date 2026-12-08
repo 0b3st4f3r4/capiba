@@ -1,6 +1,6 @@
 //! Longitudinal territory trajectory reconstruction (`load_territory_trajectory_sync`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use capiba_stoch::core::{
     self as stoch_core, Axis as StochAxis, SCALE, Score as StochScore,
@@ -12,7 +12,8 @@ use crate::error::LakehouseResult;
 
 use super::{
     FileIcebergCatalog, SilverRow, SilverTable, TerritoryTrajectoryReport, TrajectoryPoint,
-    bitemporal_phase_name, effective_loa_paid_cents, ratio_ppm_i64, score_opt,
+    bitemporal_phase_name, effective_loa_paid_cents, is_consortium_scope_marker, ratio_ppm_i64,
+    score_opt,
 };
 
 impl FileIcebergCatalog {
@@ -22,10 +23,40 @@ impl FileIcebergCatalog {
         from_year: i32,
         to_year: i32,
     ) -> LakehouseResult<TerritoryTrajectoryReport> {
-        let (_, ind_rows) = self.read_table_rows(SilverTable::OfficialIndicators, None)?;
-        let (_, loa_rows) = self.read_table_rows(SilverTable::BudgetLoaSiconfi, None)?;
-        let (_, ctr_rows) = self.read_table_rows(SilverTable::ContractsPncp, None)?;
-        let (_, ev_rows) = self.read_table_rows(SilverTable::CivicEventsPublic, None)?;
+        let uf_hint: Option<String> = (!is_consortium_scope_marker(territory_id, None, None))
+            .then(|| {
+                let mut parts = territory_id.split('-');
+                (parts.next() == Some("br"))
+                    .then(|| parts.next())
+                    .flatten()
+                    .filter(|u| u.len() == 2 && u.bytes().all(|b| b.is_ascii_alphabetic()))
+                    .map(str::to_ascii_uppercase)
+            })
+            .flatten();
+        let (_, ind_rows) = self.read_table_rows_filtered(
+            SilverTable::OfficialIndicators,
+            None,
+            uf_hint.as_deref(),
+            Some((from_year, to_year)),
+        )?;
+        let (_, loa_rows) = self.read_table_rows_filtered(
+            SilverTable::BudgetLoaSiconfi,
+            None,
+            uf_hint.as_deref(),
+            Some((from_year, to_year)),
+        )?;
+        let (_, ctr_rows) = self.read_table_rows_filtered(
+            SilverTable::ContractsPncp,
+            None,
+            uf_hint.as_deref(),
+            Some((from_year, to_year)),
+        )?;
+        let (_, ev_rows) = self.read_table_rows_filtered(
+            SilverTable::CivicEventsPublic,
+            None,
+            uf_hint.as_deref(),
+            Some((from_year, to_year)),
+        )?;
 
         let mut points_map: BTreeMap<i32, TrajectoryPoint> = BTreeMap::new();
         for row in ind_rows {
@@ -68,67 +99,78 @@ impl FileIcebergCatalog {
             }
         }
 
+        let mut loa_by_year: HashMap<i32, (i64, i64)> = HashMap::new();
+        for r in &loa_rows {
+            if let SilverRow::BudgetLoa {
+                territory_id: tid,
+                fiscal_year,
+                authorized_cents,
+                liquidated_cents,
+                paid_cents,
+                codd_tag,
+                ..
+            } = r
+                && tid == territory_id
+                && *codd_tag == 0
+                && points_map.contains_key(fiscal_year)
+            {
+                let eff_paid = effective_loa_paid_cents(*paid_cents, *liquidated_cents);
+                let acc = loa_by_year.entry(*fiscal_year).or_insert((0, 0));
+                acc.0 = acc.0.saturating_add((*authorized_cents).max(0));
+                acc.1 = acc.1.saturating_add(eff_paid.max(0));
+            }
+        }
+
+        let mut ctr_by_year: HashMap<i32, (i64, i64)> = HashMap::new();
+        for r in &ctr_rows {
+            if let SilverRow::ContractPncp {
+                territory_id: tid,
+                signed_year,
+                initial_cents,
+                amendments_cents,
+                paid_cents,
+                ..
+            } = r
+                && tid == territory_id
+                && points_map.contains_key(signed_year)
+            {
+                let acc = ctr_by_year.entry(*signed_year).or_insert((0, 0));
+                acc.0 = acc
+                    .0
+                    .saturating_add(initial_cents.saturating_add(*amendments_cents));
+                acc.1 = acc.1.saturating_add(*paid_cents);
+            }
+        }
+
+        let mut ev_by_year: HashMap<i32, i64> = HashMap::new();
+        for r in &ev_rows {
+            if let SilverRow::CivicEventPublic {
+                territory_id: tid,
+                valid_year,
+                field_delivery_ppm: Some(fd),
+                ..
+            } = r
+                && tid == territory_id
+                && points_map.contains_key(valid_year)
+            {
+                let clamped = (*fd).clamp(0, SCALE);
+                ev_by_year
+                    .entry(*valid_year)
+                    .and_modify(|cur| *cur = (*cur).min(clamped))
+                    .or_insert(clamped);
+            }
+        }
+
         // Enrich separated bitemporal components (ex_ante, kairos, ex_post) and per-year minimum (`DEC-024` + Wave 3C `DEC-079` parity)
         for (&year, pt) in &mut points_map {
-            let (loa_auth, loa_paid) = loa_rows
-                .iter()
-                .filter_map(|r| match r {
-                    SilverRow::BudgetLoa {
-                        territory_id: tid,
-                        fiscal_year,
-                        authorized_cents,
-                        liquidated_cents,
-                        paid_cents,
-                        codd_tag,
-                        ..
-                    } if tid == territory_id && *fiscal_year == year && *codd_tag == 0 => {
-                        let eff_paid = effective_loa_paid_cents(*paid_cents, *liquidated_cents);
-                        Some(((*authorized_cents).max(0), eff_paid.max(0)))
-                    }
-                    _ => None,
-                })
-                .fold((0_i64, 0_i64), |acc, x| {
-                    (acc.0.saturating_add(x.0), acc.1.saturating_add(x.1))
-                });
+            let (loa_auth, loa_paid) = loa_by_year.get(&year).copied().unwrap_or((0, 0));
             let loa = ratio_ppm_i64(loa_paid, loa_auth);
 
-            let (ctr_tot, ctr_paid) = ctr_rows
-                .iter()
-                .filter_map(|r| match r {
-                    SilverRow::ContractPncp {
-                        territory_id: tid,
-                        signed_year,
-                        initial_cents,
-                        amendments_cents,
-                        paid_cents,
-                        ..
-                    } if tid == territory_id && *signed_year == year => Some((
-                        initial_cents.saturating_add(*amendments_cents),
-                        *paid_cents,
-                    )),
-                    _ => None,
-                })
-                .fold((0_i64, 0_i64), |acc, x| {
-                    (acc.0.saturating_add(x.0), acc.1.saturating_add(x.1))
-                });
+            let (ctr_tot, ctr_paid) = ctr_by_year.get(&year).copied().unwrap_or((0, 0));
             let ctr = ratio_ppm_i64(ctr_paid, ctr_tot);
 
             // Conservative (worst-case) per year: `min(field_delivery_ppm)` preserves local field violations without mean dilution (`DEC-024`).
-            let mut ex_post: Option<i64> = None;
-            for r in &ev_rows {
-                if let SilverRow::CivicEventPublic {
-                    territory_id: tid,
-                    valid_year,
-                    field_delivery_ppm: Some(fd),
-                    ..
-                } = r
-                    && tid == territory_id
-                    && *valid_year == year
-                {
-                    let clamped = (*fd).clamp(0, SCALE);
-                    ex_post = Some(ex_post.map_or(clamped, |cur| cur.min(clamped)));
-                }
-            }
+            let ex_post = ev_by_year.get(&year).copied();
             pt.bitemporal_ex_ante_ppm = loa;
             pt.bitemporal_kairos_ppm = ctr;
             pt.bitemporal_ex_post_ppm = ex_post;

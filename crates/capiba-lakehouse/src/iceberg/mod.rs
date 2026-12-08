@@ -12,6 +12,8 @@ mod gold;
 pub mod historical_ibge;
 mod trajectory;
 
+pub use gold::build_gold_regional_rollups_from_snapshots;
+
 pub use historical_ibge::{
     HISTORICAL_IBGE_TABLE, HistoricalBridgeManifest, HistoricalSeriesPoint,
     HistoricalSeriesReport, IBGE_CONTINUITY_BREAK_YEAR, Ibge1989To2017BridgeEntry,
@@ -21,9 +23,9 @@ pub use historical_ibge::{
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use capiba_core::sha256::sha256_hex;
 use capiba_stoch::core::{SCALE, Score as StochScore};
@@ -615,10 +617,17 @@ pub trait IcebergLakehousePort: Send + Sync {
     ) -> BoxFuture<'a, LakehouseResult<Vec<IcebergTableManifestRef>>>;
 }
 
+pub(super) type GoldSnapshotCacheKey = (
+    Option<i64>,
+    Option<String>,
+    [(i64, u64); 4],
+);
+
 #[derive(Clone, Debug)]
 pub struct FileIcebergCatalog {
     root_dir: PathBuf,
     write_lock: Arc<Mutex<()>>,
+    pub(super) gold_cache: Arc<RwLock<HashMap<GoldSnapshotCacheKey, Arc<Vec<GoldTerritorySnapshot>>>>>,
 }
 
 pub(super) fn clean_uf(uf: &str) -> String {
@@ -675,6 +684,7 @@ impl FileIcebergCatalog {
         Self {
             root_dir,
             write_lock: Arc::new(Mutex::new(())),
+            gold_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -793,6 +803,9 @@ impl FileIcebergCatalog {
         ));
         std::fs::write(&tmp_meta, serde_json::to_string_pretty(meta)?)?;
         std::fs::rename(&tmp_meta, &abs_meta)?;
+        if let Ok(mut cache) = self.gold_cache.write() {
+            cache.clear();
+        }
         Ok(())
     }
 
@@ -1009,11 +1022,24 @@ impl FileIcebergCatalog {
         Ok(Some(snap))
     }
 
-    pub(super) fn read_table_rows(
+    pub fn read_table_rows(
         &self,
         table: SilverTable,
         as_of_snapshot_id: Option<i64>,
     ) -> LakehouseResult<(i64, Vec<SilverRow>)> {
+        self.read_table_rows_filtered(table, as_of_snapshot_id, None, None)
+    }
+
+    pub fn read_table_rows_filtered(
+        &self,
+        table: SilverTable,
+        as_of_snapshot_id: Option<i64>,
+        uf_filter: Option<&str>,
+        year_range: Option<(i32, i32)>,
+    ) -> LakehouseResult<(i64, Vec<SilverRow>)> {
+        let uf_prune = uf_filter
+            .map(clean_uf)
+            .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("BR"));
         let meta = self.load_table_metadata(table)?;
         let eligible: Vec<&IcebergSnapshot> = meta
             .snapshots
@@ -1029,6 +1055,17 @@ impl FileIcebergCatalog {
         for snap in &eligible[start_idx..] {
             effective_snap_id = snap.snapshot_id;
             for df in &snap.data_files {
+                if let Some(ref target_uf) = uf_prune
+                    && !df.uf.eq_ignore_ascii_case(target_uf)
+                    && !df.uf.eq_ignore_ascii_case("BR")
+                {
+                    continue;
+                }
+                if let Some((from_y, to_y)) = year_range
+                    && (df.valid_year < from_y || df.valid_year > to_y)
+                {
+                    continue;
+                }
                 let abs_path = self.table_dir(table).join(&df.relative_path);
                 let raw_bytes = std::fs::read(&abs_path)?;
                 let actual_sha = sha256_hex(&raw_bytes);

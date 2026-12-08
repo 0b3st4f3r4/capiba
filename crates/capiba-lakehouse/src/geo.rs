@@ -7,7 +7,7 @@
 use std::io::Write as _;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use capiba_core::sha256::sha256_hex;
 use capiba_store::ports::BoxFuture;
@@ -489,7 +489,7 @@ fn point_in_ring_microdeg(lat: i64, lon: i64, ring: &[(i64, i64)]) -> bool {
 #[derive(Clone, Debug)]
 pub struct LocalGeoLakehouse {
     root_dir: PathBuf,
-    features_cache: Arc<Mutex<Vec<GeoTerritoryFeature>>>,
+    features_cache: Arc<RwLock<Arc<Vec<GeoTerritoryFeature>>>>,
 }
 
 impl LocalGeoLakehouse {
@@ -497,7 +497,7 @@ impl LocalGeoLakehouse {
     pub fn new(root_dir: PathBuf) -> Self {
         Self {
             root_dir,
-            features_cache: Arc::new(Mutex::new(Vec::new())),
+            features_cache: Arc::new(RwLock::new(Arc::new(Vec::new()))),
         }
     }
 
@@ -515,28 +515,34 @@ impl LocalGeoLakehouse {
         self.geo_dir().join("capiba_br_territories.pmtiles.meta.json")
     }
 
-    fn load_features(&self) -> LakehouseResult<Vec<GeoTerritoryFeature>> {
-        let guard = self
+    fn load_features(&self) -> LakehouseResult<Arc<Vec<GeoTerritoryFeature>>> {
+        {
+            let guard = self
+                .features_cache
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !guard.is_empty() {
+                return Ok(Arc::clone(&guard));
+            }
+        }
+
+        let mut guard = self
             .features_cache
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !guard.is_empty() {
-            return Ok(guard.clone());
+            return Ok(Arc::clone(&guard));
         }
-        drop(guard);
 
         let path = self.geo_dir().join("territories_geo.json");
         if !path.exists() {
-            return Ok(Vec::new());
+            return Ok(Arc::new(Vec::new()));
         }
         let features: Vec<GeoTerritoryFeature> =
             serde_json::from_str(&std::fs::read_to_string(path)?)?;
-        let mut guard = self
-            .features_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = features.clone();
-        Ok(features)
+        let arc = Arc::new(features);
+        *guard = Arc::clone(&arc);
+        Ok(arc)
     }
 
     pub fn index_features_sync(&self, features: &[GeoTerritoryFeature]) -> LakehouseResult<usize> {
@@ -551,9 +557,9 @@ impl LocalGeoLakehouse {
         let count = sorted.len();
         let mut guard = self
             .features_cache
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = sorted;
+        *guard = Arc::new(sorted);
         Ok(count)
     }
 
@@ -758,7 +764,7 @@ impl GeoLakehousePort for LocalGeoLakehouse {
         lon_microdeg: i64,
     ) -> LakehouseResult<Option<ResolvedGeoUnit>> {
         let features = self.load_features()?;
-        for f in features {
+        for f in features.iter() {
             if lat_microdeg >= f.min_lat_microdeg
                 && lat_microdeg <= f.max_lat_microdeg
                 && lon_microdeg >= f.min_lon_microdeg
@@ -766,9 +772,9 @@ impl GeoLakehousePort for LocalGeoLakehouse {
                 && point_in_ring_microdeg(lat_microdeg, lon_microdeg, &f.ring_microdeg)
             {
                 return Ok(Some(ResolvedGeoUnit {
-                    territory_id: f.territory_id,
-                    name: f.name,
-                    level: f.level,
+                    territory_id: f.territory_id.clone(),
+                    name: f.name.clone(),
+                    level: f.level.clone(),
                     level1_packed_byte: f.level1_packed_byte,
                 }));
             }

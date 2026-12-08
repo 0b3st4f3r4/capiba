@@ -777,6 +777,9 @@ pub(crate) async fn pg_evaluate_qsa_risk_alerts<C: GenericClient + Sync>(
         .into_iter()
         .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
         .collect();
+    if qsa_rows.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let mandates_raw = client
         .query(

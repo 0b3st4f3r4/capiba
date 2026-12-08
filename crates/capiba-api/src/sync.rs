@@ -3,7 +3,7 @@
 //! S2 synchronization layer between Capiba nodes: signed emission to dual-SQL outbox (SQLite/Postgres),
 //! periodic pull (`GET /api/federation/events`), and urgent push via `StoreCarryQueue` (DTN).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "sqlite")]
 use std::path::Path;
 use std::sync::Arc;
@@ -553,22 +553,28 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
     }
 
     let now_epoch = now_epoch_secs();
+    let mut queued_seqs: HashSet<i64> = dtn_queue.iter().map(|q| q.seq).collect();
     for ev in outbox_events {
-        if ev.urgent
-            && !dtn_queue.any(|queued| queued.seq == ev.seq)
-            && let Err(err) = dtn_queue.enqueue(
+        if ev.urgent && !queued_seqs.contains(&ev.seq) {
+            let ev_seq = ev.seq;
+            match dtn_queue.enqueue(
                 StoreCarryBundle {
                     payload: ev,
                     expiry_epoch: now_epoch.saturating_add(3600),
                     urgent: true,
                 },
                 now_epoch,
-            )
-            && matches!(err, CrdtError::CapacityFull)
-        {
-            metrics
-                .dtn_shed_total
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ) {
+                Ok(()) => {
+                    queued_seqs.insert(ev_seq);
+                }
+                Err(CrdtError::CapacityFull) => {
+                    metrics
+                        .dtn_shed_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(_) => {}
+            }
         }
     }
 
@@ -584,91 +590,123 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
 
     // 1. Incremental pull from each active peer (paused during solar PreLvdShutdown to save power)
     if !pre_lvd_shutdown {
-        for peer in &active_peers {
+        let mut pull_targets: Vec<(usize, String)> = Vec::with_capacity(active_peers.len());
+        for (peer_idx, peer) in active_peers.iter().enumerate() {
             let since_seq = get_peer_cursor_db(db, &peer.node_id).await?;
-
             let url = format!(
                 "{}/api/federation/events?since_seq={}&limit={}",
                 peer.base_url.trim_end_matches('/'),
                 since_seq,
                 pull_limit
             );
-        let Ok(resp) = client.get(&url).send().await else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        healthy_count = healthy_count.saturating_add(1);
-        let Ok(body) = resp.json::<RemoteEventsPullResp>().await else {
-            continue;
-        };
-        if body.events.is_empty() {
-            continue;
+            pull_targets.push((peer_idx, url));
         }
 
-        let max_pulled_seq = body.events.iter().map(|e| e.seq).max().unwrap_or(0);
-        let (applied, eqs) = if let Some(store) = oltp {
-            let batch = store.apply_federated_events_batch(&body.events).await?;
-            advance_peer_cursor_db(db, &peer.node_id, max_pulled_seq).await?;
-            (batch.applied_count, batch.equivocations_detected)
-        } else if db.is_postgres() {
-            #[cfg(feature = "postgres")]
-            {
-                let pool = db.pg_pool().ok_or_else(|| {
-                    StoreError::BadRequest(String::from("Pool Postgres ausente em CivicSqlDb"))
-                })?;
-                let pg_store = capiba_store::postgres_adapter::PostgresCivicStore::from_pool(
-                    pool.clone(),
-                    db.is_read_only(),
-                );
-                let batch = pg_store.apply_federated_events_batch(&body.events).await?;
+        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut join_set: tokio::task::JoinSet<(usize, bool, Option<RemoteEventsPullResp>)> =
+            tokio::task::JoinSet::new();
+        for (peer_idx, url) in pull_targets {
+            let sem_c = Arc::clone(&sem);
+            let client_c = client.clone();
+            join_set.spawn(async move {
+                let Ok(_permit) = sem_c.acquire().await else {
+                    return (peer_idx, false, None);
+                };
+                let Ok(resp) = client_c.get(&url).send().await else {
+                    return (peer_idx, false, None);
+                };
+                if !resp.status().is_success() {
+                    return (peer_idx, false, None);
+                }
+                let body = resp.json::<RemoteEventsPullResp>().await.ok();
+                (peer_idx, true, body)
+            });
+        }
+
+        let mut pull_results: Vec<(usize, bool, Option<RemoteEventsPullResp>)> =
+            Vec::with_capacity(active_peers.len());
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(item) = res {
+                pull_results.push(item);
+            }
+        }
+        pull_results.sort_by_key(|(idx, _, _)| *idx);
+
+        for (peer_idx, is_healthy, body_opt) in pull_results {
+            if !is_healthy {
+                continue;
+            }
+            healthy_count = healthy_count.saturating_add(1);
+            let Some(body) = body_opt else {
+                continue;
+            };
+            if body.events.is_empty() {
+                continue;
+            }
+            let peer = &active_peers[peer_idx];
+
+            let max_pulled_seq = body.events.iter().map(|e| e.seq).max().unwrap_or(0);
+            let (applied, eqs) = if let Some(store) = oltp {
+                let batch = store.apply_federated_events_batch(&body.events).await?;
                 advance_peer_cursor_db(db, &peer.node_id, max_pulled_seq).await?;
                 (batch.applied_count, batch.equivocations_detected)
-            }
-            #[cfg(not(feature = "postgres"))]
-            {
-                unreachable!("is_postgres() só é verdadeiro com feature postgres habilitada")
-            }
-        } else {
-            #[cfg(feature = "sqlite")]
-            {
-                let db_apply = db.clone();
-                let trusted_clone = trusted_keys.clone();
-                let peer_id_apply = peer.node_id.clone();
-                let events = body.events;
-                tokio::task::spawn_blocking(move || -> StoreResult<(usize, usize)> {
-                    db_apply.with_sqlite_conn(|conn| {
-                        let trusted_fresh = if trusted_clone.is_empty() {
-                            trusted_peer_keys_from_db(conn)?
-                        } else {
-                            trusted_clone
-                        };
-                        let mut applied_cnt = 0usize;
-                        let mut eq_cnt = 0usize;
-                        for ev in &events {
-                            let outcome = apply_federated_event(conn, ev, &trusted_fresh)?;
-                            if outcome.applied {
-                                applied_cnt += 1;
+            } else if db.is_postgres() {
+                #[cfg(feature = "postgres")]
+                {
+                    let pool = db.pg_pool().ok_or_else(|| {
+                        StoreError::BadRequest(String::from("Pool Postgres ausente em CivicSqlDb"))
+                    })?;
+                    let pg_store = capiba_store::postgres_adapter::PostgresCivicStore::from_pool(
+                        pool.clone(),
+                        db.is_read_only(),
+                    );
+                    let batch = pg_store.apply_federated_events_batch(&body.events).await?;
+                    advance_peer_cursor_db(db, &peer.node_id, max_pulled_seq).await?;
+                    (batch.applied_count, batch.equivocations_detected)
+                }
+                #[cfg(not(feature = "postgres"))]
+                {
+                    unreachable!("is_postgres() só é verdadeiro com feature postgres habilitada")
+                }
+            } else {
+                #[cfg(feature = "sqlite")]
+                {
+                    let db_apply = db.clone();
+                    let trusted_clone = trusted_keys.clone();
+                    let peer_id_apply = peer.node_id.clone();
+                    let events = body.events;
+                    tokio::task::spawn_blocking(move || -> StoreResult<(usize, usize)> {
+                        db_apply.with_sqlite_conn(|conn| {
+                            let trusted_fresh = if trusted_clone.is_empty() {
+                                trusted_peer_keys_from_db(conn)?
+                            } else {
+                                trusted_clone
+                            };
+                            let mut applied_cnt = 0usize;
+                            let mut eq_cnt = 0usize;
+                            for ev in &events {
+                                let outcome = apply_federated_event(conn, ev, &trusted_fresh)?;
+                                if outcome.applied {
+                                    applied_cnt += 1;
+                                }
+                                if outcome.equivocation_detected {
+                                    eq_cnt += 1;
+                                }
+                                let _ = advance_peer_cursor(conn, &peer_id_apply, ev.seq)?;
                             }
-                            if outcome.equivocation_detected {
-                                eq_cnt += 1;
-                            }
-                            let _ = advance_peer_cursor(conn, &peer_id_apply, ev.seq)?;
-                        }
-                        Ok((applied_cnt, eq_cnt))
+                            Ok((applied_cnt, eq_cnt))
+                        })
                     })
-                })
-                .await
-                .map_err(|e| StoreError::BadRequest(format!("Erro aplicação S2: {e}")))??
-            }
-            #[cfg(not(feature = "sqlite"))]
-            {
-                return Err(StoreError::BadRequest(String::from(
-                    "Backend SQLite indisponível sem a feature 'sqlite'.",
-                )));
-            }
-        };
+                    .await
+                    .map_err(|e| StoreError::BadRequest(format!("Erro aplicação S2: {e}")))??
+                }
+                #[cfg(not(feature = "sqlite"))]
+                {
+                    return Err(StoreError::BadRequest(String::from(
+                        "Backend SQLite indisponível sem a feature 'sqlite'.",
+                    )));
+                }
+            };
 
             stats.pulled_events += applied;
             stats.equivocations_detected += eqs;

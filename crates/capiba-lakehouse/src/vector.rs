@@ -184,42 +184,58 @@ pub struct VectorScopeFilter {
     pub min_provenance: Option<EvidenceProvenanceClass>,
 }
 
+pub(crate) struct PreparedVectorScopeFilter<'a> {
+    filter: &'a VectorScopeFilter,
+    territory_ids_set: Option<HashSet<&'a str>>,
+}
+
 impl VectorScopeFilter {
+    pub(crate) fn prepare(&self) -> PreparedVectorScopeFilter<'_> {
+        let territory_ids_set = (!self.territory_ids.is_empty())
+            .then(|| self.territory_ids.iter().map(String::as_str).collect());
+        PreparedVectorScopeFilter {
+            filter: self,
+            territory_ids_set,
+        }
+    }
+}
+
+impl PreparedVectorScopeFilter<'_> {
     pub(crate) fn matches(&self, chunk: &SanitizedVectorChunk) -> bool {
-        if let Some(ref tid) = self.territory_id
+        if let Some(ref tid) = self.filter.territory_id
             && chunk.territory_id.as_deref() != Some(tid.as_str())
         {
             return false;
         }
-        if !self.territory_ids.is_empty() {
+        if let Some(ref tids_set) = self.territory_ids_set {
             let Some(chunk_tid) = chunk.territory_id.as_deref() else {
                 return false;
             };
-            if !self.territory_ids.iter().any(|t| t == chunk_tid) {
+            if !tids_set.contains(chunk_tid) {
                 return false;
             }
         }
-        if let Some(ref prefix) = self.source_ref_prefix
+        if let Some(ref prefix) = self.filter.source_ref_prefix
             && !chunk.source_ref_id.starts_with(prefix.as_str())
         {
             return false;
         }
-        if let Some(ref uf) = self.uf
+        if let Some(ref uf) = self.filter.uf
             && !chunk.uf.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(uf))
         {
             return false;
         }
-        if let Some(ref dom) = self.policy_domain_code
+        if let Some(ref dom) = self.filter.policy_domain_code
             && chunk.policy_domain_code.as_deref() != Some(dom.as_str())
         {
             return false;
         }
-        if let Some(yr) = self.valid_year
+        if let Some(yr) = self.filter.valid_year
             && chunk.valid_year != Some(yr)
         {
             return false;
         }
-        if let Some(min_p) = self.min_provenance
+        if let Some(min_p) = self.filter.min_provenance
             && chunk.provenance.trust_rank() < min_p.trust_rank()
         {
             return false;
@@ -601,13 +617,13 @@ impl EmbeddingPort for HttpEmbeddingAdapter {
                     }
                 }
                 HttpEmbeddingDialect::Gemini => {
-                    for text in owned_texts {
+                    if owned_texts.len() == 1 {
                         let url = format!(
                             "{}/models/{}:embedContent",
                             adapter.endpoint_url, adapter.spec.model_id
                         );
                         let mut req = adapter.client.post(&url).json(&json!({
-                            "content": { "parts": [{ "text": text }] }
+                            "content": { "parts": [{ "text": owned_texts[0] }] }
                         }));
                         if let Some(ref k) = adapter.api_key {
                             req = req.header("x-goog-api-key", k);
@@ -636,6 +652,65 @@ impl EmbeddingPort for HttpEmbeddingAdapter {
                             l2_normalize(&mut v);
                         }
                         vectors.push(v);
+                    } else {
+                        let model_name = if adapter.spec.model_id.starts_with("models/") {
+                            adapter.spec.model_id.clone()
+                        } else {
+                            format!("models/{}", adapter.spec.model_id)
+                        };
+                        let url = format!(
+                            "{}/models/{}:batchEmbedContents",
+                            adapter.endpoint_url, adapter.spec.model_id
+                        );
+                        for chunk in owned_texts.chunks(100) {
+                            let requests: Vec<serde_json::Value> = chunk
+                                .iter()
+                                .map(|text| {
+                                    json!({
+                                        "model": model_name,
+                                        "content": { "parts": [{ "text": text }] }
+                                    })
+                                })
+                                .collect();
+                            let mut req = adapter
+                                .client
+                                .post(&url)
+                                .json(&json!({ "requests": requests }));
+                            if let Some(ref k) = adapter.api_key {
+                                req = req.header("x-goog-api-key", k);
+                            }
+                            let resp = req
+                                .send()
+                                .await
+                                .map_err(|e| LakehouseError::Http(e.to_string()))?;
+                            if !resp.status().is_success() {
+                                return Err(LakehouseError::Http(format!(
+                                    "Gemini batchEmbedContents HTTP {}",
+                                    resp.status()
+                                )));
+                            }
+                            let body: serde_json::Value = resp
+                                .json()
+                                .await
+                                .map_err(|e| LakehouseError::Http(e.to_string()))?;
+                            let embs = body["embeddings"].as_array().ok_or_else(|| {
+                                LakehouseError::Http(String::from(
+                                    "Gemini batchEmbedContents: campo 'embeddings' ausente",
+                                ))
+                            })?;
+                            for item in embs {
+                                let mut v: Vec<f32> = item["values"]
+                                    .as_array()
+                                    .unwrap_or(&Vec::new())
+                                    .iter()
+                                    .filter_map(|x| x.as_f64().map(|f| f as f32))
+                                    .collect();
+                                if adapter.spec.normalized_l2 {
+                                    l2_normalize(&mut v);
+                                }
+                                vectors.push(v);
+                            }
+                        }
                     }
                 }
             }
@@ -1014,12 +1089,18 @@ impl LocalHybridVectorStore {
         }
 
         let cached = self.load_or_build_cached(collection, manifest.dataset_version)?;
-        let filtered_indices: Vec<usize> = cached
-            .records
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, rec)| filter.matches(&rec.chunk).then_some(idx))
-            .collect();
+        let prepared_filter = filter.prepare();
+        let mut filtered_indices: Vec<usize> = Vec::new();
+        let mut filtered_items: Vec<HybridSearchItem<'_>> = Vec::new();
+        for (idx, rec) in cached.records.iter().enumerate() {
+            if prepared_filter.matches(&rec.chunk) {
+                filtered_indices.push(idx);
+                filtered_items.push(HybridSearchItem {
+                    chunk: &rec.chunk,
+                    vector: &rec.vector,
+                });
+            }
+        }
 
         if filtered_indices.is_empty() {
             return Ok(HybridRetrievalOutcome::NoGroundedEvidence {
@@ -1028,17 +1109,8 @@ impl LocalHybridVectorStore {
             });
         }
 
-        let all_items: Vec<HybridSearchItem<'_>> = cached
-            .records
-            .iter()
-            .map(|r| HybridSearchItem {
-                chunk: &r.chunk,
-                vector: &r.vector,
-            })
-            .collect();
-
         Ok(score_hybrid_hits_indexed(
-            &all_items,
+            &filtered_items,
             &filtered_indices,
             &cached.bm25_index,
             query_text,
@@ -1177,7 +1249,7 @@ impl InvertedBm25Index {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn score_hybrid_hits_indexed(
-    all_items: &[HybridSearchItem<'_>],
+    filtered_items: &[HybridSearchItem<'_>],
     filtered_indices: &[usize],
     bm25_index: &InvertedBm25Index,
     query_text: &str,
@@ -1212,16 +1284,18 @@ pub(crate) fn score_hybrid_hits_indexed(
     let avg_dl = (total_dl as f32 / doc_count).max(1.0);
 
     let mut filtered_pos: HashMap<usize, usize> = HashMap::with_capacity(filtered_indices.len());
-    let mut vec_scores: Vec<(usize, f32)> = Vec::with_capacity(filtered_indices.len());
+    let mut vec_scores: Vec<(usize, f32)> = Vec::new();
     for (local_i, &global_idx) in filtered_indices.iter().enumerate() {
         filtered_pos.insert(global_idx, local_i);
-        let cos: f32 = all_items[global_idx]
+        let cos: f32 = filtered_items[local_i]
             .vector
             .iter()
             .zip(query_vector.iter())
             .map(|(a, b)| a * b)
             .sum();
-        vec_scores.push((local_i, cos));
+        if cos >= min_cosine_threshold {
+            vec_scores.push((local_i, cos));
+        }
     }
 
     let mut bm25_totals: Vec<f32> = vec![0.0_f32; filtered_indices.len()];
@@ -1251,37 +1325,37 @@ pub(crate) fn score_hybrid_hits_indexed(
         }
     }
 
-    let mut bm25_scores: Vec<(usize, f32)> = bm25_totals.into_iter().enumerate().collect();
+    let mut bm25_scores: Vec<(usize, f32)> = bm25_totals
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, s)| s > 0.0)
+        .collect();
     vec_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
     bm25_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    let mut rrf_scores: Vec<(usize, f32)> = (0..filtered_indices.len()).map(|i| (i, 0.0)).collect();
-    let mut qualified = vec![false; filtered_indices.len()];
-    for (rank, &(idx, cos)) in vec_scores.iter().enumerate() {
-        if cos >= min_cosine_threshold {
-            qualified[idx] = true;
-            rrf_scores[idx].1 += 1.0 / (60.0 + (rank as f32 + 1.0));
-        }
+    let mut rrf_scores: HashMap<usize, f32> =
+        HashMap::with_capacity(vec_scores.len() + bm25_scores.len());
+    for (rank, &(idx, _)) in vec_scores.iter().enumerate() {
+        *rrf_scores.entry(idx).or_insert(0.0) += 1.0 / (60.0 + (rank as f32 + 1.0));
     }
-    for (rank, &(idx, bm25)) in bm25_scores.iter().enumerate() {
-        if bm25 > 0.0 && specific_match[idx] {
-            qualified[idx] = true;
-            rrf_scores[idx].1 += 1.0 / (60.0 + (rank as f32 + 1.0));
+    for (rank, &(idx, _)) in bm25_scores.iter().enumerate() {
+        if specific_match[idx] {
+            *rrf_scores.entry(idx).or_insert(0.0) += 1.0 / (60.0 + (rank as f32 + 1.0));
         }
     }
 
     let mut ranked: Vec<(usize, f32)> = rrf_scores
         .into_iter()
-        .filter(|(idx, score)| qualified[*idx] && *score > 0.0)
+        .filter(|&(_, score)| score > 0.0)
         .collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     // Deduplicate by source document `(source_ref_id, source_sha256_hex)` BEFORE `truncate(top_k)`,
     // keeping only the highest RRF-scoring chunk (`DEC-119`, `L25`).
     let mut seen_docs: HashSet<(&str, &str)> = HashSet::new();
     let mut deduped: Vec<(usize, f32)> = Vec::with_capacity(ranked.len());
     for (local_idx, score) in ranked {
-        let c = all_items[filtered_indices[local_idx]].chunk;
+        let c = filtered_items[local_idx].chunk;
         if seen_docs.insert((c.source_ref_id.as_str(), c.source_sha256_hex.as_str())) {
             deduped.push((local_idx, score));
         }
@@ -1299,7 +1373,7 @@ pub(crate) fn score_hybrid_hits_indexed(
         .into_iter()
         .enumerate()
         .map(|(i, (local_idx, _))| {
-            let c = all_items[filtered_indices[local_idx]].chunk;
+            let c = filtered_items[local_idx].chunk;
             let excerpt: String = c.text().chars().take(280).collect();
             RetrievedEvidenceHit {
                 ref_id: c.source_ref_id.clone(),
@@ -1853,7 +1927,7 @@ mod tests {
         let qv = embedder.embed_batch(&[q_text]).await.unwrap();
 
         let indexed_out = score_hybrid_hits_indexed(
-            &all_items,
+            &filtered_items,
             &filtered_indices,
             &index,
             q_text,
@@ -1879,7 +1953,7 @@ mod tests {
         let gen_q = "contrato prefeitura";
         let gen_qv = embedder.embed_batch(&[gen_q]).await.unwrap();
         let gen_idx = score_hybrid_hits_indexed(
-            &all_items,
+            &filtered_items,
             &filtered_indices,
             &index,
             gen_q,

@@ -4,10 +4,8 @@ use std::collections::BTreeMap;
 
 use capiba_core::ledger::{
     ChainVerification, GENESIS_HASH, LedgerRecord, compute_entry_hash, compute_merkle_root,
-    verify_records,
+    verify_records_from,
 };
-#[cfg(feature = "sqlite")]
-use capiba_core::ledger::verify_records_from;
 use capiba_core::sha256::sha256_hex;
 use chrono::Utc;
 #[cfg(feature = "sqlite")]
@@ -195,30 +193,67 @@ pub fn append_event(
 }
 
 pub fn verify_chain_db(db: &impl SqlExec) -> StoreResult<ChainVerification> {
-    let rows = db.query_rows(
-        "SELECT seq, event_type, entity_id, payload_json,
-                payload_hash, prev_hash, entry_hash, created_at
-         FROM audit_ledger
-         ORDER BY seq ASC",
-        &[],
-    )?;
-    let records = rows
-        .iter()
-        .map(|r| {
-            Ok(LedgerRecord {
-                seq: r.get_i64(0)?,
-                event_type: r.get_string(1)?,
-                entity_id: r.get_string(2)?,
-                payload_json: r.get_string(3)?,
-                payload_hash: r.get_string(4)?,
-                prev_hash: r.get_string(5)?,
-                entry_hash: r.get_string(6)?,
-                created_at: r.get_string(7)?,
-            })
-        })
-        .collect::<StoreResult<Vec<_>>>()?;
+    const PAGE_SIZE: i64 = 5_000;
+    let mut last_seq: i64 = 0;
+    let mut expected_seq: i64 = 1;
+    let mut expected_prev = String::from(GENESIS_HASH);
+    let mut total_checked: usize = 0;
 
-    Ok(verify_records(&records))
+    loop {
+        let rows = db.query_rows(
+            "SELECT seq, event_type, entity_id, payload_json,
+                    payload_hash, prev_hash, entry_hash, created_at
+             FROM audit_ledger
+             WHERE seq > ?1
+             ORDER BY seq ASC
+             LIMIT ?2",
+            &[SqlParam::from(last_seq), SqlParam::from(PAGE_SIZE)],
+        )?;
+        if rows.is_empty() {
+            break;
+        }
+        let records = rows
+            .iter()
+            .map(|r| {
+                Ok(LedgerRecord {
+                    seq: r.get_i64(0)?,
+                    event_type: r.get_string(1)?,
+                    entity_id: r.get_string(2)?,
+                    payload_json: r.get_string(3)?,
+                    payload_hash: r.get_string(4)?,
+                    prev_hash: r.get_string(5)?,
+                    entry_hash: r.get_string(6)?,
+                    created_at: r.get_string(7)?,
+                })
+            })
+            .collect::<StoreResult<Vec<_>>>()?;
+
+        let page_len = records.len();
+        let page_ver = verify_records_from(&records, expected_seq, &expected_prev);
+        if !page_ver.valid {
+            return Ok(ChainVerification {
+                valid: false,
+                checked_entries: total_checked + page_ver.checked_entries,
+                last_entry_hash: page_ver.last_entry_hash,
+                error: page_ver.error,
+            });
+        }
+        total_checked += page_ver.checked_entries;
+        expected_seq += page_ver.checked_entries as i64;
+        expected_prev = page_ver.last_entry_hash;
+        last_seq = records.last().map(|r| r.seq).unwrap_or(last_seq);
+
+        if (page_len as i64) < PAGE_SIZE {
+            break;
+        }
+    }
+
+    Ok(ChainVerification {
+        valid: true,
+        checked_entries: total_checked,
+        last_entry_hash: expected_prev,
+        error: None,
+    })
 }
 
 #[cfg(feature = "sqlite")]

@@ -70,7 +70,7 @@ pub(crate) fn build_pg_pool(database_url: &str) -> StoreResult<Pool> {
     cfg.url = Some(url.to_owned());
     cfg.ssl_mode = infer_default_ssl_mode(url);
     cfg.manager = Some(ManagerConfig {
-        recycling_method: RecyclingMethod::Verified,
+        recycling_method: RecyclingMethod::Fast,
     });
     cfg.pool = Some(ManagedPoolConfig {
         max_size,

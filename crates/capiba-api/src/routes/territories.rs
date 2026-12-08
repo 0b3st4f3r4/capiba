@@ -7,8 +7,11 @@
 use std::path::{Path, PathBuf};
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use capiba_core::regional::{
@@ -270,14 +273,22 @@ pub async fn activate_municipality_handler(
     Ok((code, Json(report)))
 }
 
-fn read_multilayer_geojson_sync(candidates: &[PathBuf]) -> Option<Value> {
+fn geojson_bytes_response(bytes: Bytes) -> Response {
+    ([(CONTENT_TYPE, HeaderValue::from_static("application/json"))], bytes).into_response()
+}
+
+fn read_multilayer_geojson_bytes_sync(
+    candidates: &[PathBuf],
+) -> Option<(std::time::SystemTime, Bytes)> {
     for candidate in candidates {
-        if let Ok(raw) = std::fs::read_to_string(candidate)
-            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+        if let Ok(meta) = std::fs::metadata(candidate)
+            && let Ok(mtime) = meta.modified()
+            && let Ok(raw) = std::fs::read(candidate)
+            && let Ok(v) = serde_json::from_slice::<Value>(&raw)
             && (v.get("layers").is_some()
                 || v.get("multilayer_checked").and_then(Value::as_bool) == Some(true))
         {
-            return Some(v);
+            return Some((mtime, Bytes::from(raw)));
         }
     }
     None
@@ -286,7 +297,7 @@ fn read_multilayer_geojson_sync(candidates: &[PathBuf]) -> Option<Value> {
 pub async fn territory_geojson_handler(
     State(state): State<AppState>,
     AxumPath(territory_id): AxumPath<String>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     // 1. Multi-layer GeoJSON mesh (districts + neighborhoods + rural sectors) in writable cache or static_data_dir
     let safe_id = territory_id.replace(['/', '\\', '.'], "");
     let db_dir = state
@@ -301,11 +312,34 @@ pub async fn territory_geojson_handler(
         .join("municipalities")
         .join(format!("{safe_id}.geojson"));
 
+    let cached_entry = state
+        .geojson_bytes_cache
+        .read()
+        .ok()
+        .and_then(|c| c.get(&safe_id).cloned());
     let candidates = vec![cache_geo.clone(), p.clone()];
-    if let Ok(Some(v)) =
-        tokio::task::spawn_blocking(move || read_multilayer_geojson_sync(&candidates)).await
+    if let Ok(Some((mtime, bytes, from_cache))) = tokio::task::spawn_blocking(move || {
+        if let Some((cached_mtime, cached_bytes)) = cached_entry {
+            let current_mtime = candidates.iter().find_map(|cand| {
+                std::fs::metadata(cand).ok().and_then(|m| m.modified().ok())
+            });
+            if current_mtime == Some(cached_mtime) {
+                return Some((cached_mtime, cached_bytes, true));
+            }
+        }
+        read_multilayer_geojson_bytes_sync(&candidates).map(|(m, b)| (m, b, false))
+    })
+    .await
     {
-        return Ok(Json(v));
+        if !from_cache
+            && let Ok(mut cache) = state.geojson_bytes_cache.write()
+        {
+            if cache.len() >= 128 {
+                cache.clear();
+            }
+            cache.insert(safe_id, (mtime, bytes.clone()));
+        }
+        return Ok(geojson_bytes_response(bytes));
     }
 
     // 1.5. On-demand official enrichment (districts + rural sectors from IBGE GPKG)
@@ -315,10 +349,17 @@ pub async fn territory_geojson_handler(
         let _guard = lock.lock().await;
         // Double-checked locking after acquiring per-municipality lock
         let candidates = vec![cache_geo, p.clone()];
-        if let Ok(Some(v)) =
-            tokio::task::spawn_blocking(move || read_multilayer_geojson_sync(&candidates)).await
+        if let Ok(Some((mtime, bytes))) =
+            tokio::task::spawn_blocking(move || read_multilayer_geojson_bytes_sync(&candidates))
+                .await
         {
-            return Ok(Json(v));
+            if let Ok(mut cache) = state.geojson_bytes_cache.write() {
+                if cache.len() >= 128 {
+                    cache.clear();
+                }
+                cache.insert(safe_id, (mtime, bytes.clone()));
+            }
+            return Ok(geojson_bytes_response(bytes));
         }
         let online = state.search.online_server_override != Some(false);
         let raw_cache_dir = db_dir.join("raw");
@@ -332,7 +373,7 @@ pub async fn territory_geojson_handler(
             )
             .await
         {
-            return Ok(Json(enriched));
+            return Ok(Json(enriched).into_response());
         }
     }
 
@@ -343,7 +384,7 @@ pub async fn territory_geojson_handler(
     })
     .await
     {
-        return Ok(Json(v));
+        return Ok(Json(v).into_response());
     }
 
     // 2.5. Extract official IBGE polygon directly from state mesh (data/static/states/br-{uf}.geojson)
@@ -373,7 +414,7 @@ pub async fn territory_geojson_handler(
         })
         .await
         {
-            return Ok(Json(v));
+            return Ok(Json(v).into_response());
         }
     }
 
@@ -425,7 +466,8 @@ pub async fn territory_geojson_handler(
         "type": "FeatureCollection",
         "name": territory_id,
         "features": features,
-    })))
+    }))
+    .into_response())
 }
 
 pub async fn list_territories_handler(

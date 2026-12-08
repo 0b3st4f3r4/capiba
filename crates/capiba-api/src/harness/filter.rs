@@ -600,10 +600,15 @@ pub async fn build_territory_evidence_bundle(
             }
         }
 
+        // 4-6. Independent territory evidence queries in parallel
+        let (silent_res, qsa_res, reps_res) = tokio::join!(
+            store.get_silent_high_value_audit_queue_scoped(None, Some(tid), 5),
+            store.evaluate_qsa_risk_alerts(Some(tid)),
+            store.list_reputation_rankings("territory", None, Some(tid), 10, None, None),
+        );
+
         // 4. Proactive System 3* queue (high-value silence)
-        if let Ok(silent) = store
-            .get_silent_high_value_audit_queue_scoped(None, Some(tid), 5)
-            .await
+        if let Ok(silent) = silent_res
             && !silent.is_empty()
         {
             tools_used = tools_used.saturating_add(1);
@@ -634,7 +639,7 @@ pub async fn build_territory_evidence_bundle(
         }
 
         // 5. QSA risk alerts (Receita Federal)
-        if let Ok(qsa_alerts) = store.evaluate_qsa_risk_alerts(Some(tid)).await
+        if let Ok(qsa_alerts) = qsa_res
             && !qsa_alerts.is_empty()
         {
             tools_used = tools_used.saturating_add(1);
@@ -657,9 +662,8 @@ pub async fn build_territory_evidence_bundle(
         }
 
         // 6. Territory 4D Anti-Shadow Reputation
-        if let Ok(reps) = store
-            .list_reputation_rankings("territory", None, Some(tid), 10, None, None)
-            .await
+        let mut resolved_oi = None;
+        if let Ok(reps) = reps_res
             && let Some(item) = reps.iter().find(|r| r.entity_id == *tid).or_else(|| reps.first())
         {
             tools_used = tools_used.saturating_add(1);
@@ -674,6 +678,9 @@ pub async fn build_territory_evidence_bundle(
             fde_summary.true_count += 1;
             rep_leontief_floor = item.reputation.leontief_floor_ppm;
             if let Some(ref oi) = item.official_outcome_index {
+                if item.entity_id == *tid {
+                    resolved_oi = Some(oi.clone());
+                }
                 t3_score = oi.s_epi_ppm.or_else(|| {
                     oi.indicators
                         .official_provenance_coverage_pct
@@ -701,7 +708,12 @@ pub async fn build_territory_evidence_bundle(
         }
 
         // 7. Epistemic Blind Spot (Meng / Chao2) & official measurement fallback if rep list is empty
-        if let Ok(Some(oi)) = store.evaluate_official_outcome_index(Some(tid)).await {
+        let oi_opt = if resolved_oi.is_some() {
+            resolved_oi
+        } else {
+            store.evaluate_official_outcome_index(Some(tid)).await.ok().flatten()
+        };
+        if let Some(oi) = oi_opt {
             if t3_score.is_none() {
                 t3_score = oi.s_epi_ppm.or_else(|| {
                     oi.indicators

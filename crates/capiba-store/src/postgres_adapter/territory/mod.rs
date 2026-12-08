@@ -31,7 +31,7 @@ use crate::notifications_repo::{NewAlgedonicNotification, PreviousProvenanceSnap
 use crate::official_index::{
     LatestLoaSummary, OFFICIAL_INDICATOR_KEYS, OfficialBundleInputs, OfficialOutcomeBundle,
     OfficialOutcomeIndexOut, ProvenanceCounts, RawIndicatorValue, SourceProvenanceInfo,
-    assemble_official_outcome_bundle, effective_loa_row_execution,
+    UfMortalityPeersMap, assemble_official_outcome_bundle, effective_loa_row_execution,
     extract_mortality_multiyear_series, select_peer_mortality_prior_x100,
     summarize_loa_execution_rows,
 };
@@ -40,10 +40,10 @@ use crate::ports::{
     ResolvedMunicipalityOut, TerritoryStorePort,
 };
 use crate::reputation_repo::{
-    ELIGIBLE_TIERS, MandateAttributionBreakdown, MetricTimeWindow, ReputationMetricsOut,
-    ReputationProfileOut, ReputationRankingItemOut, StructuralLoadOut, TEMPORAL_DELTA_MIN_QUORUM,
+    MandateAttributionBreakdown, MetricTimeWindow, ReputationMetricsOut,
+    ReputationProfileOut, ReputationRankingItemOut, StructuralLoadOut,
     aggregate_reputation_inputs_with_created, assemble_structural_load, classify_mandate_signals,
-    compute_ipca_factor_ppm, compute_level1_cue_from_profile, partition_matured_delta_ids,
+    compute_ipca_factor_ppm, compute_level1_cue_from_profile, compute_temporal_deltas_from_rows,
 };
 use crate::territory_repo::{
     AuthorityUnitOut, AxisProvenanceSummary, CatalogMunicipalityOut, CommunityOrgOut,
@@ -237,10 +237,16 @@ pub(crate) async fn pg_resolve_mandate_signals_and_attribution<C: GenericClient 
 
     let rows = client
         .query(
-            "SELECT DISTINCT s.id, s.created_at, s.updated_at, s.trust_tier
+            "SELECT s.id, s.created_at, s.updated_at, s.trust_tier
              FROM algedonic_signals s
-             LEFT JOIN signal_authority_targets sat ON sat.signal_id = s.id
-             WHERE (sat.mandate_id = $1 OR s.primary_authority_unit_id = $2 OR (sat.authority_unit_id = $2 AND sat.status <> 'reference_only'))
+             WHERE s.id IN (
+                 SELECT sat.signal_id FROM signal_authority_targets sat WHERE sat.mandate_id = $1
+                 UNION
+                 SELECT s2.id FROM algedonic_signals s2 WHERE s2.primary_authority_unit_id = $2
+                 UNION
+                 SELECT sat2.signal_id FROM signal_authority_targets sat2
+                  WHERE sat2.authority_unit_id = $2 AND sat2.status <> 'reference_only'
+             )
                AND s.trust_tier <> 'flagged_anomaly'
              ORDER BY s.created_at ASC, s.id ASC",
             &[&mandate_id, &auth_id],
@@ -276,11 +282,10 @@ pub(crate) async fn pg_signal_ids_for_entity<C: GenericClient + Sync>(
             .map_err(|e| pg_err("signal_ids_facility", e))?,
         "authority" => client
             .query(
-                "SELECT DISTINCT s.id
-                 FROM algedonic_signals s
-                 LEFT JOIN signal_authority_targets sat ON sat.signal_id = s.id
-                 WHERE s.primary_authority_unit_id = $1
-                    OR (sat.authority_unit_id = $1 AND sat.status != 'reference_only')",
+                "SELECT id FROM algedonic_signals WHERE primary_authority_unit_id = $1
+                 UNION
+                 SELECT signal_id FROM signal_authority_targets
+                  WHERE authority_unit_id = $1 AND status <> 'reference_only'",
                 &[&entity_id],
             )
             .await
@@ -320,71 +325,6 @@ pub(crate) async fn pg_signal_ids_for_entity<C: GenericClient + Sync>(
         }
     };
     Ok(rows.into_iter().map(|r| r.get(0)).collect())
-}
-
-pub(super) async fn pg_compute_temporal_deltas<C: GenericClient + Sync>(
-    client: &C,
-    signal_ids: &[String],
-    now_str: &str,
-    authority_filter: Option<&str>,
-    window: Option<MetricTimeWindow<'_>>,
-) -> StoreResult<TemporalDeltas> {
-    let min_total = (TEMPORAL_DELTA_MIN_QUORUM as usize) * 2;
-    if signal_ids.len() < min_total {
-        return Ok(TemporalDeltas::default());
-    }
-    let tiers: Vec<String> = ELIGIBLE_TIERS.iter().map(|&s| String::from(s)).collect();
-    let rows = client
-        .query(
-            "SELECT id, sla_due_at, created_at FROM algedonic_signals
-             WHERE id = ANY($1) AND trust_tier = ANY($2)
-             ORDER BY created_at ASC, id ASC",
-            &[&signal_ids, &tiers],
-        )
-        .await
-        .map_err(|e| pg_err("compute_temporal_deltas", e))?;
-    let ordered_rows: Vec<(String, Option<String>, String)> = rows
-        .into_iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2)))
-        .collect();
-    let Some((earlier_ids, recent_ids)) = partition_matured_delta_ids(&ordered_rows, now_str, window) else {
-        return Ok(TemporalDeltas::default());
-    };
-    let earlier = Box::pin(pg_compute_metrics_for_signals_windowed(
-        client,
-        &earlier_ids,
-        now_str,
-        TEMPORAL_DELTA_MIN_QUORUM,
-        false,
-        authority_filter,
-        window,
-    ))
-    .await?;
-    let recent = Box::pin(pg_compute_metrics_for_signals_windowed(
-        client,
-        &recent_ids,
-        now_str,
-        TEMPORAL_DELTA_MIN_QUORUM,
-        false,
-        authority_filter,
-        window,
-    ))
-    .await?;
-    let diff = |r: Option<i64>, e: Option<i64>| match (r, e) {
-        (Some(rv), Some(ev)) => Some(rv - ev),
-        _ => None,
-    };
-    Ok(TemporalDeltas {
-        resolution_confirmed_ppm: diff(
-            recent.resolution_confirmed_ppm,
-            earlier.resolution_confirmed_ppm,
-        ),
-        sla_compliance_ppm: diff(recent.sla_compliance_ppm, earlier.sla_compliance_ppm),
-        response_integrity_ppm: diff(
-            recent.response_integrity_ppm,
-            earlier.response_integrity_ppm,
-        ),
-    })
 }
 
 pub(crate) async fn pg_compute_metrics_for_signals<C: GenericClient + Sync>(
@@ -483,7 +423,7 @@ pub(crate) async fn pg_compute_metrics_for_signals_windowed<C: GenericClient + S
     }
 
     let deltas = if include_temporal_delta {
-        pg_compute_temporal_deltas(client, signal_ids, now_str, authority_filter, window).await?
+        compute_temporal_deltas_from_rows(&rows, &event_rows, now_str, window)
     } else {
         TemporalDeltas::default()
     };
@@ -702,9 +642,64 @@ pub(crate) async fn pg_evaluate_structural_load<C: GenericClient + Sync>(
     ))
 }
 
+pub(crate) async fn pg_load_all_uf_mortality_peers<C: GenericClient + Sync>(
+    client: &C,
+) -> StoreResult<UfMortalityPeersMap> {
+    let rows = client
+        .query(
+            "SELECT t.parent_id, t.id, ranked.metric_key, ranked.metric_value_x10000
+             FROM (
+                 SELECT territory_id, metric_key, metric_value_x10000,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY territory_id, metric_key
+                            ORDER BY reference_year DESC, id DESC
+                        ) AS rn
+                 FROM territory_indicators
+                 WHERE metric_key IN ('populacao_total', 'taxa_mortalidade_infantil')
+             ) ranked
+             JOIN territories t ON t.id = ranked.territory_id
+             WHERE t.level = 'municipality'
+               AND t.parent_id IS NOT NULL
+               AND ranked.rn = 1",
+            &[],
+        )
+        .await
+        .map_err(|e| pg_err("load_all_uf_mortality_peers", e))?;
+    let mut by_mun: HashMap<(String, String), (Option<i64>, Option<i64>)> = HashMap::new();
+    for r in rows {
+        let parent_id: String = r.get(0);
+        let tid: String = r.get(1);
+        let mkey: String = r.get(2);
+        let val: i64 = r.get(3);
+        let entry = by_mun.entry((parent_id, tid)).or_insert((None, None));
+        if mkey == "populacao_total" {
+            entry.0 = Some((val + 5_000) / 10_000);
+        } else if mkey == "taxa_mortalidade_infantil" {
+            entry.1 = Some(val);
+        }
+    }
+    let mut out: UfMortalityPeersMap = HashMap::new();
+    for ((parent_id, tid), (pop_opt, mort_opt)) in by_mun {
+        if let Some(mort) = mort_opt {
+            out.entry(parent_id)
+                .or_default()
+                .push((tid, pop_opt, mort));
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) async fn pg_compute_official_outcome_bundle<C: GenericClient + Sync>(
     client: &C,
     territory_id: &str,
+) -> StoreResult<OfficialOutcomeBundle> {
+    pg_compute_official_outcome_bundle_with_peers(client, territory_id, None).await
+}
+
+pub(crate) async fn pg_compute_official_outcome_bundle_with_peers<C: GenericClient + Sync>(
+    client: &C,
+    territory_id: &str,
+    peer_map: Option<&UfMortalityPeersMap>,
 ) -> StoreResult<OfficialOutcomeBundle> {
     let ancestry = pg_get_territory_ancestry(client, territory_id)
         .await
@@ -972,29 +967,42 @@ pub(crate) async fn pg_compute_official_outcome_bundle<C: GenericClient + Sync>(
     let peer_prior_infant_mortality_x100 = if let Some(ref uf_tid) = uf_parent_opt
         && mortality_multiyear_series.len() >= 3
     {
-        let peer_rows: Vec<(Option<i64>, i64)> = client
-            .query(
-                "SELECT
-                    (SELECT ti_pop.metric_value_x10000 FROM territory_indicators ti_pop
-                     WHERE ti_pop.territory_id = t.id AND ti_pop.metric_key = 'populacao_total'
-                     ORDER BY ti_pop.reference_year DESC, ti_pop.id DESC LIMIT 1) AS pop_x10000,
-                    (SELECT ti_m.metric_value_x10000 FROM territory_indicators ti_m
-                     WHERE ti_m.territory_id = t.id AND ti_m.metric_key = 'taxa_mortalidade_infantil'
-                     ORDER BY ti_m.reference_year DESC, ti_m.id DESC LIMIT 1) AS mort_x10000
-                 FROM territories t
-                 WHERE t.parent_id = $1 AND t.level = 'municipality' AND t.id != $2",
-                &[uf_tid, &prov_and_loa_tid],
-            )
-            .await
-            .map_err(|e| pg_err("outcome_peer_mort", e))?
-            .into_iter()
-            .filter_map(|r| {
-                let p_opt: Option<i64> = r.get(0);
-                let m_opt: Option<i64> = r.get(1);
-                m_opt.map(|m| (p_opt.map(|p| (p + 5_000) / 10_000), m))
-            })
-            .collect();
-        select_peer_mortality_prior_x100(target_pop, &peer_rows)
+        if let Some(pm) = peer_map {
+            let peer_rows: Vec<(Option<i64>, i64)> = pm
+                .get(uf_tid)
+                .map(|v| {
+                    v.iter()
+                        .filter(|(tid, _, _)| tid != &prov_and_loa_tid)
+                        .map(|&(_, pop, mort)| (pop, mort))
+                        .collect()
+                })
+                .unwrap_or_default();
+            select_peer_mortality_prior_x100(target_pop, &peer_rows)
+        } else {
+            let peer_rows: Vec<(Option<i64>, i64)> = client
+                .query(
+                    "SELECT
+                        (SELECT ti_pop.metric_value_x10000 FROM territory_indicators ti_pop
+                         WHERE ti_pop.territory_id = t.id AND ti_pop.metric_key = 'populacao_total'
+                         ORDER BY ti_pop.reference_year DESC, ti_pop.id DESC LIMIT 1) AS pop_x10000,
+                        (SELECT ti_m.metric_value_x10000 FROM territory_indicators ti_m
+                         WHERE ti_m.territory_id = t.id AND ti_m.metric_key = 'taxa_mortalidade_infantil'
+                         ORDER BY ti_m.reference_year DESC, ti_m.id DESC LIMIT 1) AS mort_x10000
+                     FROM territories t
+                     WHERE t.parent_id = $1 AND t.level = 'municipality' AND t.id != $2",
+                    &[uf_tid, &prov_and_loa_tid],
+                )
+                .await
+                .map_err(|e| pg_err("outcome_peer_mort", e))?
+                .into_iter()
+                .filter_map(|r| {
+                    let p_opt: Option<i64> = r.get(0);
+                    let m_opt: Option<i64> = r.get(1);
+                    m_opt.map(|m| (p_opt.map(|p| (p + 5_000) / 10_000), m))
+                })
+                .collect();
+            select_peer_mortality_prior_x100(target_pop, &peer_rows)
+        }
     } else {
         None
     };
@@ -1023,6 +1031,14 @@ pub(crate) async fn pg_evaluate_official_outcome_index<C: GenericClient + Sync>(
     client: &C,
     territory_id: Option<&str>,
 ) -> StoreResult<Option<OfficialOutcomeIndexOut>> {
+    pg_evaluate_official_outcome_index_with_peers(client, territory_id, None).await
+}
+
+pub(crate) async fn pg_evaluate_official_outcome_index_with_peers<C: GenericClient + Sync>(
+    client: &C,
+    territory_id: Option<&str>,
+    peer_map: Option<&UfMortalityPeersMap>,
+) -> StoreResult<Option<OfficialOutcomeIndexOut>> {
     let Some(tid) = territory_id.filter(|s| !s.trim().is_empty()) else {
         return Ok(None);
     };
@@ -1034,13 +1050,23 @@ pub(crate) async fn pg_evaluate_official_outcome_index<C: GenericClient + Sync>(
         return Ok(None);
     }
     Ok(Some(
-        pg_compute_official_outcome_bundle(client, tid).await?.index,
+        pg_compute_official_outcome_bundle_with_peers(client, tid, peer_map)
+            .await?
+            .index,
     ))
 }
 
 pub(crate) async fn pg_refresh_territory_stoch_snapshot<C: GenericClient + Sync>(
     client: &C,
     territory_id: &str,
+) -> StoreResult<()> {
+    pg_refresh_territory_stoch_snapshot_with_peers(client, territory_id, None).await
+}
+
+pub(crate) async fn pg_refresh_territory_stoch_snapshot_with_peers<C: GenericClient + Sync>(
+    client: &C,
+    territory_id: &str,
+    peer_map: Option<&UfMortalityPeersMap>,
 ) -> StoreResult<()> {
     let row = client
         .query_opt(
@@ -1067,7 +1093,8 @@ pub(crate) async fn pg_refresh_territory_stoch_snapshot<C: GenericClient + Sync>
             .await?
             .into();
     let load = pg_evaluate_structural_load(client, Some(territory_id)).await?;
-    let oi = pg_evaluate_official_outcome_index(client, Some(territory_id)).await?;
+    let oi = pg_evaluate_official_outcome_index_with_peers(client, Some(territory_id), peer_map)
+        .await?;
     let cue = compute_level1_cue_from_profile(&rep, oi.as_ref());
 
     let packed_i32 = i32::from(cue.pack());
@@ -2204,49 +2231,102 @@ impl TerritoryStorePort for PostgresCivicStore {
                 clauses.push(format!("(c.normalized_name LIKE ${p1} OR c.ibge_code = ${p2})"));
             }
 
-            let mut sql = String::from(
-                "SELECT c.ibge_code, c.name, c.uf, c.state_name, c.region_name,
-                        c.centroid_lat, c.centroid_lon,
-                        CASE
-                          WHEN t.id IS NOT NULL
-                           AND EXISTS (SELECT 1 FROM authority_territories at WHERE at.territory_id = t.id)
-                          THEN t.id
-                        END AS active_tid,
-                        (SELECT (ti.metric_value_x10000 + 5000) / 10000
-                         FROM territory_indicators ti
-                         WHERE ti.territory_id = t.id
-                           AND ti.metric_key = 'populacao_total'
-                         ORDER BY ti.reference_year DESC, ti.updated_at DESC
-                         LIMIT 1) AS population
-                 FROM municipalities_catalog c
-                 LEFT JOIN territories t
-                   ON t.id = (
-                     SELECT t2.id FROM territories t2
-                     WHERE t2.ibge_code = c.ibge_code AND t2.level = 'municipality'
-                     LIMIT 1
-                   )",
-            );
-            if !clauses.is_empty() {
-                sql.push_str(" WHERE ");
-                sql.push_str(&clauses.join(" AND "));
-            }
-            if let Some(ref q) = norm_q {
-                bind.push(q.clone());
-                let peq = bind.len();
-                bind.push(format!("{q}%"));
-                let ppre = bind.len();
-                let plim = bind.len() + 1;
-                sql.push_str(&format!(
-                    " ORDER BY CASE WHEN c.normalized_name = ${peq} THEN 0 WHEN c.normalized_name LIKE ${ppre} THEN 1 ELSE 2 END,
-                      COALESCE(population, -1) DESC,
-                      c.name ASC LIMIT ${plim}"
-                ));
+            let sql = if clauses.is_empty() {
+                String::from(
+                    "WITH latest_pop AS (
+                         SELECT territory_id, (metric_value_x10000 + 5000) / 10000 AS population
+                         FROM (
+                             SELECT territory_id, metric_value_x10000,
+                                    ROW_NUMBER() OVER (PARTITION BY territory_id ORDER BY reference_year DESC, updated_at DESC) AS rn
+                             FROM territory_indicators
+                             WHERE metric_key = 'populacao_total'
+                         ) ranked
+                         WHERE rn = 1
+                     ),
+                     mun_t AS (
+                         SELECT ibge_code, MIN(id) AS tid
+                         FROM territories
+                         WHERE level = 'municipality' AND ibge_code IS NOT NULL
+                         GROUP BY ibge_code
+                     ),
+                     top_rows AS (
+                         SELECT c.ibge_code, c.name, c.uf, c.state_name, c.region_name,
+                                c.centroid_lat, c.centroid_lon, m.tid, lp.population
+                         FROM municipalities_catalog c
+                         LEFT JOIN mun_t m ON m.ibge_code = c.ibge_code
+                         LEFT JOIN latest_pop lp ON lp.territory_id = m.tid
+                         ORDER BY COALESCE(lp.population, -1) DESC, c.name ASC
+                         LIMIT $1
+                     )
+                     SELECT ibge_code, name, uf, state_name, region_name,
+                            centroid_lat, centroid_lon,
+                            CASE
+                              WHEN tid IS NOT NULL
+                               AND EXISTS (SELECT 1 FROM authority_territories at WHERE at.territory_id = tid)
+                              THEN tid
+                            END AS active_tid,
+                            population
+                     FROM top_rows",
+                )
             } else {
-                let plim = bind.len() + 1;
-                sql.push_str(&format!(
-                    " ORDER BY COALESCE(population, -1) DESC, c.name ASC LIMIT ${plim}"
-                ));
-            }
+                let mut s = format!(
+                    "WITH filtered AS (
+                         SELECT c.ibge_code, c.name, c.uf, c.state_name, c.region_name,
+                                c.centroid_lat, c.centroid_lon, c.normalized_name,
+                                (SELECT t2.id FROM territories t2
+                                 WHERE t2.ibge_code = c.ibge_code AND t2.level = 'municipality'
+                                 LIMIT 1) AS tid
+                         FROM municipalities_catalog c
+                         WHERE {}
+                     ),
+                     base AS (
+                         SELECT ibge_code, name, uf, state_name, region_name,
+                                centroid_lat, centroid_lon, normalized_name, tid,
+                                (SELECT (ti.metric_value_x10000 + 5000) / 10000
+                                 FROM territory_indicators ti
+                                 WHERE ti.territory_id = filtered.tid
+                                   AND ti.metric_key = 'populacao_total'
+                                 ORDER BY ti.reference_year DESC, ti.updated_at DESC
+                                 LIMIT 1) AS population
+                         FROM filtered
+                     ),
+                     top_rows AS (
+                         SELECT ibge_code, name, uf, state_name, region_name,
+                                centroid_lat, centroid_lon, tid, population
+                         FROM base",
+                    clauses.join(" AND ")
+                );
+                if let Some(ref q) = norm_q {
+                    bind.push(q.clone());
+                    let peq = bind.len();
+                    bind.push(format!("{q}%"));
+                    let ppre = bind.len();
+                    let plim = bind.len() + 1;
+                    s.push_str(&format!(
+                        " ORDER BY CASE WHEN normalized_name = ${peq} THEN 0 WHEN normalized_name LIKE ${ppre} THEN 1 ELSE 2 END,
+                            COALESCE(population, -1) DESC,
+                            name ASC LIMIT ${plim}"
+                    ));
+                } else {
+                    let plim = bind.len() + 1;
+                    s.push_str(&format!(
+                        " ORDER BY COALESCE(population, -1) DESC, name ASC LIMIT ${plim}"
+                    ));
+                }
+                s.push_str(
+                    ")
+                     SELECT ibge_code, name, uf, state_name, region_name,
+                            centroid_lat, centroid_lon,
+                            CASE
+                              WHEN tid IS NOT NULL
+                               AND EXISTS (SELECT 1 FROM authority_territories at WHERE at.territory_id = tid)
+                              THEN tid
+                            END AS active_tid,
+                            population
+                     FROM top_rows",
+                );
+                s
+            };
             let lim_i64 = limit as i64;
             let mut params: Vec<&(dyn ToSql + Sync)> =
                 bind.iter().map(|s| s as &(dyn ToSql + Sync)).collect();
@@ -2301,10 +2381,12 @@ impl TerritoryStorePort for PostgresCivicStore {
                 .query(&sql, &[])
                 .await
                 .map_err(|e| pg_err("refresh_all_snapshots_list", e))?;
+            let peer_map = pg_load_all_uf_mortality_peers(&client).await?;
             let mut updated = 0usize;
             for r in rows {
                 let id: String = r.get(0);
-                pg_refresh_territory_stoch_snapshot(&client, &id).await?;
+                pg_refresh_territory_stoch_snapshot_with_peers(&client, &id, Some(&peer_map))
+                    .await?;
                 updated += 1;
             }
             Ok(updated)

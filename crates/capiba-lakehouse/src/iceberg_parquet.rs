@@ -1243,12 +1243,18 @@ impl ParquetVectorStore {
         }
 
         let cached = self.load_or_build_cached(collection, &manifest)?;
-        let filtered_indices: Vec<usize> = cached
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, rec)| filter.matches(&rec.chunk).then_some(idx))
-            .collect();
+        let prepared_filter = filter.prepare();
+        let mut filtered_indices: Vec<usize> = Vec::new();
+        let mut filtered_items: Vec<HybridSearchItem<'_>> = Vec::new();
+        for (idx, rec) in cached.entries.iter().enumerate() {
+            if prepared_filter.matches(&rec.chunk) {
+                filtered_indices.push(idx);
+                filtered_items.push(HybridSearchItem {
+                    chunk: &rec.chunk,
+                    vector: &rec.vector,
+                });
+            }
+        }
 
         if filtered_indices.is_empty() {
             return Ok(HybridRetrievalOutcome::NoGroundedEvidence {
@@ -1257,17 +1263,8 @@ impl ParquetVectorStore {
             });
         }
 
-        let all_items: Vec<HybridSearchItem<'_>> = cached
-            .entries
-            .iter()
-            .map(|r| HybridSearchItem {
-                chunk: &r.chunk,
-                vector: &r.vector,
-            })
-            .collect();
-
         Ok(score_hybrid_hits_indexed(
-            &all_items,
+            &filtered_items,
             &filtered_indices,
             &cached.bm25_index,
             query_text,

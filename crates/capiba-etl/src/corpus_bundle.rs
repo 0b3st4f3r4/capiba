@@ -29,7 +29,7 @@ use capiba_store::pqc::{HybridPublicKeyInfo, HybridSignatureEnvelope};
 use capiba_store::pqc::{HybridKeypair, verify_with_public_key};
 use capiba_store::sql_db::CivicSqlDb;
 #[cfg(feature = "sqlite")]
-use capiba_store::sql_db::{SqlParam, SqlRow};
+use capiba_store::sql_db::SqlParam;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "sqlite")]
 use zip::CompressionMethod;
@@ -869,206 +869,14 @@ fn copy_corpus_tables_between_dbs(
     dst_db: &CivicSqlDb,
     check_sqlite_master: bool,
 ) -> StoreResult<Vec<String>> {
+    use capiba_store::sql_db::{SqlRow, SqlTx};
+
     let has_table = |tbl: &str| -> StoreResult<bool> {
         if check_sqlite_master {
             sqlite_source_has_table(src_db, tbl)
         } else {
             Ok(true)
         }
-    };
-
-    let policy_domains = if has_table("policy_domains")? {
-        Some(src_db.query_rows(
-            "SELECT code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description
-             FROM policy_domains",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let catalog = if has_table("municipalities_catalog")? {
-        Some(src_db.query_rows(
-            "SELECT ibge_code, name, uf, state_name, region_name, normalized_name,
-                    centroid_lat, centroid_lon, updated_at
-             FROM municipalities_catalog",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let territories = if has_table("territories")? {
-        Some(src_db.query_rows(
-            "SELECT id, parent_id, level, name, ibge_code, geometry_ref,
-                    centroid_lat, centroid_lon, metadata_json, created_at
-             FROM territories",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let authority_units = if has_table("authority_units")? {
-        Some(src_db.query_rows(
-            "SELECT id, parent_unit_id, name, branch, unit_kind, scope_level,
-                    can_receive_direct_dispatch, escalation_target_id, sla_days,
-                    policy_domain_code, official_channels_json, active, created_at
-             FROM authority_units",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let authority_territories = if has_table("authority_territories")? {
-        Some(src_db.query_rows(
-            "SELECT authority_unit_id, territory_id, coverage_role FROM authority_territories",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let mandates = if has_table("mandates")? {
-        Some(src_db.query_rows(
-            "SELECT id, authority_unit_id, legislative_house_id, holder_name, role_title,
-                    tse_candidate_sq, party_acronym, term_start, term_end, status,
-                    election_year, term_status, public_source_url, created_at
-             FROM mandates",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let mandate_votes = if has_table("mandate_territory_votes")? {
-        Some(src_db.query_rows(
-            "SELECT mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name
-             FROM mandate_territory_votes",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let routing_rules = if has_table("competence_routing_rules")? {
-        Some(src_db.query_rows(
-            "SELECT id, policy_domain_code, demand_nature, federative_sphere, target_unit_kind,
-                    target_scope_level, authority_unit_id, raci_role, activation_stage,
-                    include_top_k_legislators, notes
-             FROM competence_routing_rules",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let indicators = if has_table("territory_indicators")? {
-        Some(src_db.query_rows(
-            "SELECT territory_id, metric_key, metric_value_x10000, unit,
-                    reference_year, source_name, source_url, updated_at
-             FROM territory_indicators",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let facilities = if has_table("public_facilities")? {
-        Some(src_db.query_rows(
-            "SELECT id, territory_id, facility_type, managing_sphere, policy_domain_code,
-                    managing_authority_id, name, address, lat, lon, source_name,
-                    external_id, metadata_json, updated_at
-             FROM public_facilities",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let community_orgs = if has_table("community_orgs")? {
-        Some(src_db.query_rows(
-            "SELECT id, name, territory_id, org_type, verification_status,
-                    public_key_pem, contact_public_json, created_at
-             FROM community_orgs",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let contractors = if has_table("contractors")? {
-        Some(src_db.query_rows(
-            "SELECT id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at
-             FROM contractors",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let qsa = if has_table("contractor_partners_qsa")? {
-        Some(src_db.query_rows(
-            "SELECT contractor_id, partner_name, partner_doc_hash,
-                    role_description, reference_year, source_name
-             FROM contractor_partners_qsa",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let contracts = if has_table("public_contracts")? {
-        Some(src_db.query_rows(
-            "SELECT id, contract_number, contractor_id, authority_unit_id, territory_id,
-                    policy_domain_code, object_summary, initial_value_cents,
-                    amendments_value_cents, paid_value_cents, start_date, end_date,
-                    status, source_name, source_url, updated_at
-             FROM public_contracts",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let contract_facilities = if has_table("contract_facilities")? {
-        Some(src_db.query_rows(
-            "SELECT contract_id, facility_id FROM contract_facilities",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let loa = if has_table("budget_execution_loa")? {
-        Some(src_db.query_rows(
-            "SELECT territory_id, authority_unit_id, policy_domain_code, fiscal_year,
-                    loa_function_code, authorized_cents, committed_cents,
-                    liquidated_cents, paid_cents, source_name, source_url, updated_at
-             FROM budget_execution_loa",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let amendments = if has_table("parliamentary_amendments")? {
-        Some(src_db.query_rows(
-            "SELECT id, mandate_id, territory_id, policy_domain_code, facility_id,
-                    fiscal_year, allocated_cents, paid_cents, purpose, source_name, updated_at
-             FROM parliamentary_amendments",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let provenance = if has_table("territory_data_provenance")? {
-        Some(src_db.query_rows(
-            "SELECT territory_id, axis_code, source_code, source_label, status,
-                    reference_year, records_count, source_url, payload_sha256, detail, checked_at
-             FROM territory_data_provenance",
-            &[],
-        )?)
-    } else {
-        None
-    };
-    let snapshots = if has_table("territory_stoch_snapshots")? {
-        Some(src_db.query_rows(
-            "SELECT territory_id, territory_name, territory_level, uf_code,
-                    level1_packed_byte, reputation_verdict, leontief_floor_ppm,
-                    official_score_ppm, s_epi_ppm, s_vital_ppm, s_gov_ppm,
-                    v_struct_ppm, v_op_ppm, critical_vital_alert,
-                    opacity_alert, blind_spot_warning, computed_at
-             FROM territory_stoch_snapshots",
-            &[],
-        )?)
-    } else {
-        None
     };
 
     fn p_str(r: &SqlRow, i: usize) -> StoreResult<SqlParam> {
@@ -1087,57 +895,165 @@ fn copy_corpus_tables_between_dbs(
         Ok(SqlParam::from(r.get_opt_f64(i)?))
     }
 
+    fn exec_batched_upsert(
+        tx: &SqlTx<'_>,
+        insert_prefix: &str,
+        cols_per_row: usize,
+        conflict_suffix: &str,
+        rows: &[SqlRow],
+        mut append_row_params: impl FnMut(&SqlRow, &mut Vec<SqlParam>) -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        const BATCH_MAX_PARAMS: usize = 3000;
+        let chunk_size = (BATCH_MAX_PARAMS / cols_per_row).max(1);
+        for chunk in rows.chunks(chunk_size) {
+            let mut params: Vec<SqlParam> = Vec::with_capacity(chunk.len() * cols_per_row);
+            let mut values_clauses: Vec<String> = Vec::with_capacity(chunk.len());
+            for (row_idx, r) in chunk.iter().enumerate() {
+                append_row_params(r, &mut params)?;
+                let base = row_idx * cols_per_row;
+                let phs: Vec<String> = (1..=cols_per_row)
+                    .map(|c| format!("?{}", base + c))
+                    .collect();
+                values_clauses.push(format!("({})", phs.join(", ")));
+            }
+            let sql = format!(
+                "{insert_prefix} VALUES {} {conflict_suffix}",
+                values_clauses.join(", ")
+            );
+            tx.execute(&sql, &params)?;
+        }
+        Ok(())
+    }
+
+    fn stream_table_chunks(
+        src_db: &CivicSqlDb,
+        check_sqlite_master: bool,
+        select_cols: &str,
+        table_name: &str,
+        mut handle_chunk: impl FnMut(&[SqlRow]) -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        if !check_sqlite_master {
+            let rows = src_db.query_rows(&format!("SELECT {select_cols} FROM {table_name}"), &[])?;
+            return handle_chunk(&rows);
+        }
+        const PAGE_SIZE: i64 = 20_000;
+        let mut last_rowid: i64 = 0;
+        loop {
+            let sql = format!(
+                "SELECT {select_cols}, rowid FROM {table_name} WHERE rowid > ?1 ORDER BY rowid ASC LIMIT {PAGE_SIZE}"
+            );
+            let rows = src_db.query_rows(&sql, &[SqlParam::from(last_rowid)])?;
+            if rows.is_empty() {
+                break;
+            }
+            let page_len = rows.len();
+            let rowid_col = rows[0].len() - 1;
+            last_rowid = rows[page_len - 1].get_i64(rowid_col)?;
+            handle_chunk(&rows)?;
+            if (page_len as i64) < PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     dst_db.in_transaction(|tx| {
         let mut merged = Vec::new();
-        if let Some(ref rows) = policy_domains {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO policy_domains (
-                        code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(code) DO UPDATE SET
-                        popular_label = excluded.popular_label,
-                        loa_function_code = excluded.loa_function_code,
-                        loa_subfunction_codes = excluded.loa_subfunction_codes,
-                        pilot_priority = excluded.pilot_priority,
-                        description = excluded.description",
-                    &[p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?, p_i64(r, 4)?, p_str(r, 5)?],
-                )?;
-            }
+        if has_table("policy_domains")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description",
+                "policy_domains",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO policy_domains (
+                            code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description
+                         )",
+                        6,
+                        "ON CONFLICT(code) DO UPDATE SET
+                            popular_label = excluded.popular_label,
+                            loa_function_code = excluded.loa_function_code,
+                            loa_subfunction_codes = excluded.loa_subfunction_codes,
+                            pilot_priority = excluded.pilot_priority,
+                            description = excluded.description",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_str(r, 1)?,
+                                p_str(r, 2)?,
+                                p_str(r, 3)?,
+                                p_i64(r, 4)?,
+                                p_str(r, 5)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("policy_domains"));
         }
-        if let Some(ref rows) = catalog {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO municipalities_catalog (
-                        ibge_code, name, uf, state_name, region_name, normalized_name,
-                        centroid_lat, centroid_lon, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                     ON CONFLICT(ibge_code) DO UPDATE SET
-                        name = excluded.name,
-                        uf = excluded.uf,
-                        state_name = excluded.state_name,
-                        region_name = excluded.region_name,
-                        normalized_name = excluded.normalized_name,
-                        centroid_lat = COALESCE(excluded.centroid_lat, municipalities_catalog.centroid_lat),
-                        centroid_lon = COALESCE(excluded.centroid_lon, municipalities_catalog.centroid_lon),
-                        updated_at = excluded.updated_at",
-                    &[
-                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?, p_str(r, 4)?,
-                        p_str(r, 5)?, p_opt_f64(r, 6)?, p_opt_f64(r, 7)?, p_str(r, 8)?,
-                    ],
-                )?;
-            }
+        if has_table("municipalities_catalog")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "ibge_code, name, uf, state_name, region_name, normalized_name,
+                 centroid_lat, centroid_lon, updated_at",
+                "municipalities_catalog",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO municipalities_catalog (
+                            ibge_code, name, uf, state_name, region_name, normalized_name,
+                            centroid_lat, centroid_lon, updated_at
+                         )",
+                        9,
+                        "ON CONFLICT(ibge_code) DO UPDATE SET
+                            name = excluded.name,
+                            uf = excluded.uf,
+                            state_name = excluded.state_name,
+                            region_name = excluded.region_name,
+                            normalized_name = excluded.normalized_name,
+                            centroid_lat = COALESCE(excluded.centroid_lat, municipalities_catalog.centroid_lat),
+                            centroid_lon = COALESCE(excluded.centroid_lon, municipalities_catalog.centroid_lon),
+                            updated_at = excluded.updated_at",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_str(r, 1)?,
+                                p_str(r, 2)?,
+                                p_str(r, 3)?,
+                                p_str(r, 4)?,
+                                p_str(r, 5)?,
+                                p_opt_f64(r, 6)?,
+                                p_opt_f64(r, 7)?,
+                                p_str(r, 8)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("municipalities_catalog"));
         }
-        if let Some(ref rows) = territories {
-            for r in rows {
-                tx.execute(
+        if has_table("territories")? {
+            let terr_cols = "id, parent_id, level, name, ibge_code, geometry_ref,
+                             centroid_lat, centroid_lon, metadata_json, created_at";
+            stream_table_chunks(src_db, check_sqlite_master, terr_cols, "territories", |rows| {
+                exec_batched_upsert(
+                    tx,
                     "INSERT INTO territories (
                         id, parent_id, level, name, ibge_code, geometry_ref,
                         centroid_lat, centroid_lon, metadata_json, created_at
-                     ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                     ON CONFLICT(id) DO UPDATE SET
+                     )",
+                    10,
+                    "ON CONFLICT(id) DO UPDATE SET
                         level = excluded.level,
                         name = excluded.name,
                         ibge_code = COALESCE(excluded.ibge_code, territories.ibge_code),
@@ -1148,31 +1064,58 @@ fn copy_corpus_tables_between_dbs(
                             WHEN territories.metadata_json = '{}' THEN excluded.metadata_json
                             ELSE territories.metadata_json
                         END",
-                    &[
-                        p_str(r, 0)?, p_str(r, 2)?, p_str(r, 3)?, p_opt_str(r, 4)?, p_opt_str(r, 5)?,
-                        p_opt_f64(r, 6)?, p_opt_f64(r, 7)?, p_str(r, 8)?, p_str(r, 9)?,
-                    ],
-                )?;
-            }
-            for r in rows {
-                if let Some(pid) = r.get_opt_string(1)? {
-                    tx.execute(
-                        "UPDATE territories SET parent_id = COALESCE(?1, parent_id) WHERE id = ?2",
-                        &[SqlParam::from(pid), p_str(r, 0)?],
-                    )?;
+                    rows,
+                    |r, p| {
+                        p.extend([
+                            p_str(r, 0)?,
+                            SqlParam::Null,
+                            p_str(r, 2)?,
+                            p_str(r, 3)?,
+                            p_opt_str(r, 4)?,
+                            p_opt_str(r, 5)?,
+                            p_opt_f64(r, 6)?,
+                            p_opt_f64(r, 7)?,
+                            p_str(r, 8)?,
+                            p_str(r, 9)?,
+                        ]);
+                        Ok(())
+                    },
+                )
+            })?;
+            stream_table_chunks(src_db, check_sqlite_master, "id, parent_id", "territories", |rows| {
+                let mut pairs: Vec<(String, String)> = Vec::new();
+                for r in rows {
+                    if let Some(pid) = r.get_opt_string(1)? {
+                        pairs.push((r.get_string(0)?, pid));
+                    }
                 }
-            }
+                for chunk in pairs.chunks(1000) {
+                    let mut params: Vec<SqlParam> = Vec::with_capacity(chunk.len() * 2);
+                    let mut whens: Vec<String> = Vec::with_capacity(chunk.len());
+                    let mut in_ids: Vec<String> = Vec::with_capacity(chunk.len());
+                    for (idx, (id, pid)) in chunk.iter().enumerate() {
+                        let p_id = idx * 2 + 1;
+                        let p_pid = idx * 2 + 2;
+                        whens.push(format!("WHEN ?{p_id} THEN CAST(?{p_pid} AS TEXT)"));
+                        in_ids.push(format!("?{p_id}"));
+                        params.push(SqlParam::from(id.as_str()));
+                        params.push(SqlParam::from(pid.as_str()));
+                    }
+                    let sql = format!(
+                        "UPDATE territories SET parent_id = COALESCE(CASE id {} END, parent_id) WHERE id IN ({})",
+                        whens.join(" "),
+                        in_ids.join(", ")
+                    );
+                    tx.execute(&sql, &params)?;
+                }
+                Ok(())
+            })?;
             merged.push(String::from("territories"));
         }
-        if let Some(ref rows) = authority_units {
+        if has_table("authority_units")? {
             let channels_sql = merge_official_channels_upsert_sql(tx.is_postgres(), "authority_units");
-            let sql = format!(
-                "INSERT INTO authority_units (
-                    id, parent_unit_id, name, branch, unit_kind, scope_level,
-                    can_receive_direct_dispatch, escalation_target_id, sla_days,
-                    policy_domain_code, official_channels_json, active, created_at
-                 ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT(id) DO UPDATE SET
+            let conflict_sql = format!(
+                "ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     branch = excluded.branch,
                     unit_kind = excluded.unit_kind,
@@ -1183,362 +1126,724 @@ fn copy_corpus_tables_between_dbs(
                     official_channels_json = {channels_sql},
                     active = excluded.active"
             );
-            for r in rows {
-                tx.execute(
-                    &sql,
-                    &[
-                        p_str(r, 0)?, p_str(r, 2)?, p_str(r, 3)?, p_str(r, 4)?, p_str(r, 5)?,
-                        p_i64(r, 6)?, p_i64(r, 8)?, p_opt_str(r, 9)?, p_str(r, 10)?,
-                        p_i64(r, 11)?, p_str(r, 12)?,
-                    ],
-                )?;
-            }
-            for r in rows {
-                let p_uid = r.get_opt_string(1)?;
-                let esc = r.get_opt_string(7)?;
-                if p_uid.is_some() || esc.is_some() {
-                    tx.execute(
-                        "UPDATE authority_units
-                         SET parent_unit_id = COALESCE(?1, parent_unit_id),
-                             escalation_target_id = COALESCE(?2, escalation_target_id)
-                         WHERE id = ?3",
-                        &[SqlParam::from(p_uid), SqlParam::from(esc), p_str(r, 0)?],
-                    )?;
-                }
-            }
+            let au_cols = "id, parent_unit_id, name, branch, unit_kind, scope_level,
+                           can_receive_direct_dispatch, escalation_target_id, sla_days,
+                           policy_domain_code, official_channels_json, active, created_at";
+            stream_table_chunks(src_db, check_sqlite_master, au_cols, "authority_units", |rows| {
+                exec_batched_upsert(
+                    tx,
+                    "INSERT INTO authority_units (
+                        id, parent_unit_id, name, branch, unit_kind, scope_level,
+                        can_receive_direct_dispatch, escalation_target_id, sla_days,
+                        policy_domain_code, official_channels_json, active, created_at
+                     )",
+                    13,
+                    &conflict_sql,
+                    rows,
+                    |r, p| {
+                        p.extend([
+                            p_str(r, 0)?,
+                            SqlParam::Null,
+                            p_str(r, 2)?,
+                            p_str(r, 3)?,
+                            p_str(r, 4)?,
+                            p_str(r, 5)?,
+                            p_i64(r, 6)?,
+                            SqlParam::Null,
+                            p_i64(r, 8)?,
+                            p_opt_str(r, 9)?,
+                            p_str(r, 10)?,
+                            p_i64(r, 11)?,
+                            p_str(r, 12)?,
+                        ]);
+                        Ok(())
+                    },
+                )
+            })?;
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "id, parent_unit_id, escalation_target_id",
+                "authority_units",
+                |rows| {
+                    let mut updates: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+                    for r in rows {
+                        let p_uid = r.get_opt_string(1)?;
+                        let esc = r.get_opt_string(2)?;
+                        if p_uid.is_some() || esc.is_some() {
+                            updates.push((r.get_string(0)?, p_uid, esc));
+                        }
+                    }
+                    for chunk in updates.chunks(800) {
+                        let mut params: Vec<SqlParam> = Vec::with_capacity(chunk.len() * 3);
+                        let mut when_parent: Vec<String> = Vec::with_capacity(chunk.len());
+                        let mut when_esc: Vec<String> = Vec::with_capacity(chunk.len());
+                        let mut in_ids: Vec<String> = Vec::with_capacity(chunk.len());
+                        for (idx, (id, p_uid, esc)) in chunk.iter().enumerate() {
+                            let p_id = idx * 3 + 1;
+                            let p_puid = idx * 3 + 2;
+                            let p_esc = idx * 3 + 3;
+                            when_parent.push(format!("WHEN ?{p_id} THEN CAST(?{p_puid} AS TEXT)"));
+                            when_esc.push(format!("WHEN ?{p_id} THEN CAST(?{p_esc} AS TEXT)"));
+                            in_ids.push(format!("?{p_id}"));
+                            params.push(SqlParam::from(id.as_str()));
+                            params.push(SqlParam::from(p_uid.as_deref()));
+                            params.push(SqlParam::from(esc.as_deref()));
+                        }
+                        let sql = format!(
+                            "UPDATE authority_units
+                             SET parent_unit_id = COALESCE(CASE id {} END, parent_unit_id),
+                                 escalation_target_id = COALESCE(CASE id {} END, escalation_target_id)
+                             WHERE id IN ({})",
+                            when_parent.join(" "),
+                            when_esc.join(" "),
+                            in_ids.join(", ")
+                        );
+                        tx.execute(&sql, &params)?;
+                    }
+                    Ok(())
+                },
+            )?;
             merged.push(String::from("authority_units"));
         }
-        if let Some(ref rows) = authority_territories {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT DO NOTHING",
-                    &[p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?],
-                )?;
-            }
+        if has_table("authority_territories")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "authority_unit_id, territory_id, coverage_role",
+                "authority_territories",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role)",
+                        3,
+                        "ON CONFLICT DO NOTHING",
+                        rows,
+                        |r, p| {
+                            p.extend([p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("authority_territories"));
         }
-        if let Some(ref rows) = mandates {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO mandates (
-                        id, authority_unit_id, legislative_house_id, holder_name, role_title,
-                        tse_candidate_sq, party_acronym, term_start, term_end, status,
-                        election_year, term_status, public_source_url, created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                     ON CONFLICT(id) DO UPDATE SET
-                        authority_unit_id = excluded.authority_unit_id,
-                        legislative_house_id = excluded.legislative_house_id,
-                        holder_name = excluded.holder_name,
-                        role_title = excluded.role_title,
-                        tse_candidate_sq = COALESCE(excluded.tse_candidate_sq, mandates.tse_candidate_sq),
-                        party_acronym = COALESCE(excluded.party_acronym, mandates.party_acronym),
-                        term_start = excluded.term_start,
-                        term_end = excluded.term_end,
-                        status = excluded.status,
-                        election_year = COALESCE(excluded.election_year, mandates.election_year),
-                        term_status = excluded.term_status,
-                        public_source_url = COALESCE(excluded.public_source_url, mandates.public_source_url)",
-                    &[
-                        p_str(r, 0)?, p_str(r, 1)?, p_opt_str(r, 2)?, p_str(r, 3)?, p_str(r, 4)?,
-                        p_opt_str(r, 5)?, p_opt_str(r, 6)?, p_str(r, 7)?, p_opt_str(r, 8)?,
-                        p_str(r, 9)?, p_opt_i64(r, 10)?, p_str(r, 11)?, p_opt_str(r, 12)?, p_str(r, 13)?,
-                    ],
-                )?;
-            }
+        if has_table("mandates")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "id, authority_unit_id, legislative_house_id, holder_name, role_title,
+                 tse_candidate_sq, party_acronym, term_start, term_end, status,
+                 election_year, term_status, public_source_url, created_at",
+                "mandates",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO mandates (
+                            id, authority_unit_id, legislative_house_id, holder_name, role_title,
+                            tse_candidate_sq, party_acronym, term_start, term_end, status,
+                            election_year, term_status, public_source_url, created_at
+                         )",
+                        14,
+                        "ON CONFLICT(id) DO UPDATE SET
+                            authority_unit_id = excluded.authority_unit_id,
+                            legislative_house_id = excluded.legislative_house_id,
+                            holder_name = excluded.holder_name,
+                            role_title = excluded.role_title,
+                            tse_candidate_sq = COALESCE(excluded.tse_candidate_sq, mandates.tse_candidate_sq),
+                            party_acronym = COALESCE(excluded.party_acronym, mandates.party_acronym),
+                            term_start = excluded.term_start,
+                            term_end = excluded.term_end,
+                            status = excluded.status,
+                            election_year = COALESCE(excluded.election_year, mandates.election_year),
+                            term_status = excluded.term_status,
+                            public_source_url = COALESCE(excluded.public_source_url, mandates.public_source_url)",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_str(r, 1)?,
+                                p_opt_str(r, 2)?,
+                                p_str(r, 3)?,
+                                p_str(r, 4)?,
+                                p_opt_str(r, 5)?,
+                                p_opt_str(r, 6)?,
+                                p_str(r, 7)?,
+                                p_opt_str(r, 8)?,
+                                p_str(r, 9)?,
+                                p_opt_i64(r, 10)?,
+                                p_str(r, 11)?,
+                                p_opt_str(r, 12)?,
+                                p_str(r, 13)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("mandates"));
         }
-        if let Some(ref rows) = mandate_votes {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO mandate_territory_votes (
-                        mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(mandate_id, territory_id, election_year) DO UPDATE SET
-                        nominal_votes = excluded.nominal_votes,
-                        vote_share_ppm = excluded.vote_share_ppm,
-                        source_name = excluded.source_name",
-                    &[p_str(r, 0)?, p_str(r, 1)?, p_i64(r, 2)?, p_i64(r, 3)?, p_i64(r, 4)?, p_str(r, 5)?],
-                )?;
-            }
+        if has_table("mandate_territory_votes")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name",
+                "mandate_territory_votes",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO mandate_territory_votes (
+                            mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name
+                         )",
+                        6,
+                        "ON CONFLICT(mandate_id, territory_id, election_year) DO UPDATE SET
+                            nominal_votes = excluded.nominal_votes,
+                            vote_share_ppm = excluded.vote_share_ppm,
+                            source_name = excluded.source_name",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_str(r, 1)?,
+                                p_i64(r, 2)?,
+                                p_i64(r, 3)?,
+                                p_i64(r, 4)?,
+                                p_str(r, 5)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("mandate_territory_votes"));
         }
-        if let Some(ref rows) = routing_rules {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO competence_routing_rules (
-                        id, policy_domain_code, demand_nature, federative_sphere, target_unit_kind,
-                        target_scope_level, authority_unit_id, raci_role, activation_stage,
-                        include_top_k_legislators, notes
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                     ON CONFLICT(id) DO UPDATE SET
-                        policy_domain_code = excluded.policy_domain_code,
-                        demand_nature = excluded.demand_nature,
-                        federative_sphere = excluded.federative_sphere,
-                        target_unit_kind = excluded.target_unit_kind,
-                        target_scope_level = excluded.target_scope_level,
-                        authority_unit_id = excluded.authority_unit_id,
-                        raci_role = excluded.raci_role,
-                        activation_stage = excluded.activation_stage,
-                        include_top_k_legislators = excluded.include_top_k_legislators,
-                        notes = excluded.notes",
-                    &[
-                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?, p_str(r, 4)?,
-                        p_str(r, 5)?, p_str(r, 6)?, p_str(r, 7)?, p_i64(r, 8)?, p_i64(r, 9)?, p_str(r, 10)?,
-                    ],
-                )?;
-            }
+        if has_table("competence_routing_rules")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "id, policy_domain_code, demand_nature, federative_sphere, target_unit_kind,
+                 target_scope_level, authority_unit_id, raci_role, activation_stage,
+                 include_top_k_legislators, notes",
+                "competence_routing_rules",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO competence_routing_rules (
+                            id, policy_domain_code, demand_nature, federative_sphere, target_unit_kind,
+                            target_scope_level, authority_unit_id, raci_role, activation_stage,
+                            include_top_k_legislators, notes
+                         )",
+                        11,
+                        "ON CONFLICT(id) DO UPDATE SET
+                            policy_domain_code = excluded.policy_domain_code,
+                            demand_nature = excluded.demand_nature,
+                            federative_sphere = excluded.federative_sphere,
+                            target_unit_kind = excluded.target_unit_kind,
+                            target_scope_level = excluded.target_scope_level,
+                            authority_unit_id = excluded.authority_unit_id,
+                            raci_role = excluded.raci_role,
+                            activation_stage = excluded.activation_stage,
+                            include_top_k_legislators = excluded.include_top_k_legislators,
+                            notes = excluded.notes",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_str(r, 1)?,
+                                p_str(r, 2)?,
+                                p_str(r, 3)?,
+                                p_str(r, 4)?,
+                                p_str(r, 5)?,
+                                p_str(r, 6)?,
+                                p_str(r, 7)?,
+                                p_i64(r, 8)?,
+                                p_i64(r, 9)?,
+                                p_str(r, 10)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("competence_routing_rules"));
         }
-        if let Some(ref rows) = indicators {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO territory_indicators (
-                        territory_id, metric_key, metric_value_x10000, unit,
-                        reference_year, source_name, source_url, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-                        metric_value_x10000 = excluded.metric_value_x10000,
-                        unit = excluded.unit,
-                        source_url = COALESCE(excluded.source_url, territory_indicators.source_url),
-                        updated_at = excluded.updated_at",
-                    &[
-                        p_str(r, 0)?, p_str(r, 1)?, p_i64(r, 2)?, p_str(r, 3)?,
-                        p_i64(r, 4)?, p_str(r, 5)?, p_opt_str(r, 6)?, p_str(r, 7)?,
-                    ],
-                )?;
-            }
+        if has_table("territory_indicators")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "territory_id, metric_key, metric_value_x10000, unit,
+                 reference_year, source_name, source_url, updated_at",
+                "territory_indicators",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO territory_indicators (
+                            territory_id, metric_key, metric_value_x10000, unit,
+                            reference_year, source_name, source_url, updated_at
+                         )",
+                        8,
+                        "ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                            metric_value_x10000 = excluded.metric_value_x10000,
+                            unit = excluded.unit,
+                            source_url = COALESCE(excluded.source_url, territory_indicators.source_url),
+                            updated_at = excluded.updated_at",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_str(r, 1)?,
+                                p_i64(r, 2)?,
+                                p_str(r, 3)?,
+                                p_i64(r, 4)?,
+                                p_str(r, 5)?,
+                                p_opt_str(r, 6)?,
+                                p_str(r, 7)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("territory_indicators"));
         }
-        if let Some(ref rows) = facilities {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO public_facilities (
-                        id, territory_id, facility_type, managing_sphere, policy_domain_code,
-                        managing_authority_id, name, address, lat, lon, source_name,
-                        external_id, metadata_json, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                     ON CONFLICT(id) DO UPDATE SET
-                        territory_id = excluded.territory_id,
-                        facility_type = excluded.facility_type,
-                        managing_sphere = excluded.managing_sphere,
-                        policy_domain_code = COALESCE(excluded.policy_domain_code, public_facilities.policy_domain_code),
-                        managing_authority_id = COALESCE(excluded.managing_authority_id, public_facilities.managing_authority_id),
-                        name = excluded.name,
-                        address = COALESCE(excluded.address, public_facilities.address),
-                        lat = COALESCE(excluded.lat, public_facilities.lat),
-                        lon = COALESCE(excluded.lon, public_facilities.lon),
-                        source_name = excluded.source_name,
-                        external_id = COALESCE(excluded.external_id, public_facilities.external_id),
-                        metadata_json = excluded.metadata_json,
-                        updated_at = excluded.updated_at",
-                    &[
-                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?, p_opt_str(r, 4)?,
-                        p_opt_str(r, 5)?, p_str(r, 6)?, p_opt_str(r, 7)?, p_opt_f64(r, 8)?,
-                        p_opt_f64(r, 9)?, p_str(r, 10)?, p_opt_str(r, 11)?, p_str(r, 12)?, p_str(r, 13)?,
-                    ],
-                )?;
-            }
+        if has_table("public_facilities")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "id, territory_id, facility_type, managing_sphere, policy_domain_code,
+                 managing_authority_id, name, address, lat, lon, source_name,
+                 external_id, metadata_json, updated_at",
+                "public_facilities",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO public_facilities (
+                            id, territory_id, facility_type, managing_sphere, policy_domain_code,
+                            managing_authority_id, name, address, lat, lon, source_name,
+                            external_id, metadata_json, updated_at
+                         )",
+                        14,
+                        "ON CONFLICT(id) DO UPDATE SET
+                            territory_id = excluded.territory_id,
+                            facility_type = excluded.facility_type,
+                            managing_sphere = excluded.managing_sphere,
+                            policy_domain_code = COALESCE(excluded.policy_domain_code, public_facilities.policy_domain_code),
+                            managing_authority_id = COALESCE(excluded.managing_authority_id, public_facilities.managing_authority_id),
+                            name = excluded.name,
+                            address = COALESCE(excluded.address, public_facilities.address),
+                            lat = COALESCE(excluded.lat, public_facilities.lat),
+                            lon = COALESCE(excluded.lon, public_facilities.lon),
+                            source_name = excluded.source_name,
+                            external_id = COALESCE(excluded.external_id, public_facilities.external_id),
+                            metadata_json = excluded.metadata_json,
+                            updated_at = excluded.updated_at",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_str(r, 1)?,
+                                p_str(r, 2)?,
+                                p_str(r, 3)?,
+                                p_opt_str(r, 4)?,
+                                p_opt_str(r, 5)?,
+                                p_str(r, 6)?,
+                                p_opt_str(r, 7)?,
+                                p_opt_f64(r, 8)?,
+                                p_opt_f64(r, 9)?,
+                                p_str(r, 10)?,
+                                p_opt_str(r, 11)?,
+                                p_str(r, 12)?,
+                                p_str(r, 13)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("public_facilities"));
         }
-        if let Some(ref rows) = community_orgs {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO community_orgs (
-                        id, name, territory_id, org_type, verification_status,
-                        public_key_pem, contact_public_json, created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT DO NOTHING",
-                    &[
-                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?,
-                        p_str(r, 4)?, p_opt_str(r, 5)?, p_str(r, 6)?, p_str(r, 7)?,
-                    ],
-                )?;
-            }
+        if has_table("community_orgs")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "id, name, territory_id, org_type, verification_status,
+                 public_key_pem, contact_public_json, created_at",
+                "community_orgs",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO community_orgs (
+                            id, name, territory_id, org_type, verification_status,
+                            public_key_pem, contact_public_json, created_at
+                         )",
+                        8,
+                        "ON CONFLICT DO NOTHING",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_str(r, 1)?,
+                                p_str(r, 2)?,
+                                p_str(r, 3)?,
+                                p_str(r, 4)?,
+                                p_opt_str(r, 5)?,
+                                p_str(r, 6)?,
+                                p_str(r, 7)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("community_orgs"));
         }
-        if let Some(ref rows) = contractors {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO contractors (
-                        id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT DO NOTHING",
-                    &[
-                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_opt_str(r, 3)?,
-                        p_str(r, 4)?, p_str(r, 5)?, p_str(r, 6)?,
-                    ],
-                )?;
-            }
+        if has_table("contractors")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at",
+                "contractors",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO contractors (
+                            id, cnpj, legal_name, trade_name, entity_kind, source_name, created_at
+                         )",
+                        7,
+                        "ON CONFLICT DO NOTHING",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_str(r, 1)?,
+                                p_str(r, 2)?,
+                                p_opt_str(r, 3)?,
+                                p_str(r, 4)?,
+                                p_str(r, 5)?,
+                                p_str(r, 6)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("contractors"));
         }
-        if let Some(ref rows) = qsa {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO contractor_partners_qsa (
-                        contractor_id, partner_name, partner_doc_hash,
-                        role_description, reference_year, source_name
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT DO NOTHING",
-                    &[
-                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?,
-                        p_opt_str(r, 3)?, p_i64(r, 4)?, p_str(r, 5)?,
-                    ],
-                )?;
-            }
+        if has_table("contractor_partners_qsa")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "contractor_id, partner_name, partner_doc_hash,
+                 role_description, reference_year, source_name",
+                "contractor_partners_qsa",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO contractor_partners_qsa (
+                            contractor_id, partner_name, partner_doc_hash,
+                            role_description, reference_year, source_name
+                         )",
+                        6,
+                        "ON CONFLICT DO NOTHING",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_str(r, 1)?,
+                                p_str(r, 2)?,
+                                p_opt_str(r, 3)?,
+                                p_i64(r, 4)?,
+                                p_str(r, 5)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("contractor_partners_qsa"));
         }
-        if let Some(ref rows) = contracts {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO public_contracts (
-                        id, contract_number, contractor_id, authority_unit_id, territory_id,
-                        policy_domain_code, object_summary, initial_value_cents,
-                        amendments_value_cents, paid_value_cents, start_date, end_date,
-                        status, source_name, source_url, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-                     ON CONFLICT(id) DO UPDATE SET
-                        contract_number = excluded.contract_number,
-                        object_summary = excluded.object_summary,
-                        initial_value_cents = excluded.initial_value_cents,
-                        amendments_value_cents = excluded.amendments_value_cents,
-                        paid_value_cents = excluded.paid_value_cents,
-                        end_date = COALESCE(excluded.end_date, public_contracts.end_date),
-                        status = excluded.status,
-                        source_name = excluded.source_name,
-                        source_url = COALESCE(excluded.source_url, public_contracts.source_url),
-                        updated_at = excluded.updated_at",
-                    &[
-                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?, p_str(r, 4)?,
-                        p_str(r, 5)?, p_str(r, 6)?, p_i64(r, 7)?, p_i64(r, 8)?, p_i64(r, 9)?,
-                        p_str(r, 10)?, p_opt_str(r, 11)?, p_str(r, 12)?, p_str(r, 13)?,
-                        p_opt_str(r, 14)?, p_str(r, 15)?,
-                    ],
-                )?;
-            }
+        if has_table("public_contracts")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "id, contract_number, contractor_id, authority_unit_id, territory_id,
+                 policy_domain_code, object_summary, initial_value_cents,
+                 amendments_value_cents, paid_value_cents, start_date, end_date,
+                 status, source_name, source_url, updated_at",
+                "public_contracts",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO public_contracts (
+                            id, contract_number, contractor_id, authority_unit_id, territory_id,
+                            policy_domain_code, object_summary, initial_value_cents,
+                            amendments_value_cents, paid_value_cents, start_date, end_date,
+                            status, source_name, source_url, updated_at
+                         )",
+                        16,
+                        "ON CONFLICT(id) DO UPDATE SET
+                            contract_number = excluded.contract_number,
+                            object_summary = excluded.object_summary,
+                            initial_value_cents = excluded.initial_value_cents,
+                            amendments_value_cents = excluded.amendments_value_cents,
+                            paid_value_cents = excluded.paid_value_cents,
+                            end_date = COALESCE(excluded.end_date, public_contracts.end_date),
+                            status = excluded.status,
+                            source_name = excluded.source_name,
+                            source_url = COALESCE(excluded.source_url, public_contracts.source_url),
+                            updated_at = excluded.updated_at",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_str(r, 1)?,
+                                p_str(r, 2)?,
+                                p_str(r, 3)?,
+                                p_str(r, 4)?,
+                                p_str(r, 5)?,
+                                p_str(r, 6)?,
+                                p_i64(r, 7)?,
+                                p_i64(r, 8)?,
+                                p_i64(r, 9)?,
+                                p_str(r, 10)?,
+                                p_opt_str(r, 11)?,
+                                p_str(r, 12)?,
+                                p_str(r, 13)?,
+                                p_opt_str(r, 14)?,
+                                p_str(r, 15)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("public_contracts"));
         }
-        if let Some(ref rows) = contract_facilities {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO contract_facilities (contract_id, facility_id)
-                     VALUES (?1, ?2)
-                     ON CONFLICT DO NOTHING",
-                    &[p_str(r, 0)?, p_str(r, 1)?],
-                )?;
-            }
+        if has_table("contract_facilities")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "contract_id, facility_id",
+                "contract_facilities",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO contract_facilities (contract_id, facility_id)",
+                        2,
+                        "ON CONFLICT DO NOTHING",
+                        rows,
+                        |r, p| {
+                            p.extend([p_str(r, 0)?, p_str(r, 1)?]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("contract_facilities"));
         }
-        if let Some(ref rows) = loa {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO budget_execution_loa (
-                        territory_id, authority_unit_id, policy_domain_code, fiscal_year,
-                        loa_function_code, authorized_cents, committed_cents,
-                        liquidated_cents, paid_cents, source_name, source_url, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                     ON CONFLICT(territory_id, policy_domain_code, fiscal_year, source_name) DO UPDATE SET
-                        authority_unit_id = COALESCE(excluded.authority_unit_id, budget_execution_loa.authority_unit_id),
-                        loa_function_code = excluded.loa_function_code,
-                        authorized_cents = excluded.authorized_cents,
-                        committed_cents = excluded.committed_cents,
-                        liquidated_cents = excluded.liquidated_cents,
-                        paid_cents = excluded.paid_cents,
-                        source_url = COALESCE(excluded.source_url, budget_execution_loa.source_url),
-                        updated_at = excluded.updated_at",
-                    &[
-                        p_str(r, 0)?, p_opt_str(r, 1)?, p_str(r, 2)?, p_i64(r, 3)?,
-                        p_str(r, 4)?, p_i64(r, 5)?, p_i64(r, 6)?, p_i64(r, 7)?,
-                        p_i64(r, 8)?, p_str(r, 9)?, p_opt_str(r, 10)?, p_str(r, 11)?,
-                    ],
-                )?;
-            }
+        if has_table("budget_execution_loa")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "territory_id, authority_unit_id, policy_domain_code, fiscal_year,
+                 loa_function_code, authorized_cents, committed_cents,
+                 liquidated_cents, paid_cents, source_name, source_url, updated_at",
+                "budget_execution_loa",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO budget_execution_loa (
+                            territory_id, authority_unit_id, policy_domain_code, fiscal_year,
+                            loa_function_code, authorized_cents, committed_cents,
+                            liquidated_cents, paid_cents, source_name, source_url, updated_at
+                         )",
+                        12,
+                        "ON CONFLICT(territory_id, policy_domain_code, fiscal_year, source_name) DO UPDATE SET
+                            authority_unit_id = COALESCE(excluded.authority_unit_id, budget_execution_loa.authority_unit_id),
+                            loa_function_code = excluded.loa_function_code,
+                            authorized_cents = excluded.authorized_cents,
+                            committed_cents = excluded.committed_cents,
+                            liquidated_cents = excluded.liquidated_cents,
+                            paid_cents = excluded.paid_cents,
+                            source_url = COALESCE(excluded.source_url, budget_execution_loa.source_url),
+                            updated_at = excluded.updated_at",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_opt_str(r, 1)?,
+                                p_str(r, 2)?,
+                                p_i64(r, 3)?,
+                                p_str(r, 4)?,
+                                p_i64(r, 5)?,
+                                p_i64(r, 6)?,
+                                p_i64(r, 7)?,
+                                p_i64(r, 8)?,
+                                p_str(r, 9)?,
+                                p_opt_str(r, 10)?,
+                                p_str(r, 11)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("budget_execution_loa"));
         }
-        if let Some(ref rows) = amendments {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO parliamentary_amendments (
-                        id, mandate_id, territory_id, policy_domain_code, facility_id,
-                        fiscal_year, allocated_cents, paid_cents, purpose, source_name, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                     ON CONFLICT(id) DO UPDATE SET
-                        allocated_cents = excluded.allocated_cents,
-                        paid_cents = excluded.paid_cents,
-                        purpose = excluded.purpose,
-                        source_name = excluded.source_name,
-                        updated_at = excluded.updated_at",
-                    &[
-                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?, p_opt_str(r, 4)?,
-                        p_i64(r, 5)?, p_i64(r, 6)?, p_i64(r, 7)?, p_str(r, 8)?, p_str(r, 9)?, p_str(r, 10)?,
-                    ],
-                )?;
-            }
+        if has_table("parliamentary_amendments")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "id, mandate_id, territory_id, policy_domain_code, facility_id,
+                 fiscal_year, allocated_cents, paid_cents, purpose, source_name, updated_at",
+                "parliamentary_amendments",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO parliamentary_amendments (
+                            id, mandate_id, territory_id, policy_domain_code, facility_id,
+                            fiscal_year, allocated_cents, paid_cents, purpose, source_name, updated_at
+                         )",
+                        11,
+                        "ON CONFLICT(id) DO UPDATE SET
+                            allocated_cents = excluded.allocated_cents,
+                            paid_cents = excluded.paid_cents,
+                            purpose = excluded.purpose,
+                            source_name = excluded.source_name,
+                            updated_at = excluded.updated_at",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_str(r, 1)?,
+                                p_str(r, 2)?,
+                                p_str(r, 3)?,
+                                p_opt_str(r, 4)?,
+                                p_i64(r, 5)?,
+                                p_i64(r, 6)?,
+                                p_i64(r, 7)?,
+                                p_str(r, 8)?,
+                                p_str(r, 9)?,
+                                p_str(r, 10)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("parliamentary_amendments"));
         }
-        if let Some(ref rows) = provenance {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO territory_data_provenance (
-                        territory_id, axis_code, source_code, source_label, status,
-                        reference_year, records_count, source_url, payload_sha256, detail, checked_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                     ON CONFLICT(territory_id, source_code) DO UPDATE SET
-                        axis_code = excluded.axis_code,
-                        source_label = excluded.source_label,
-                        status = excluded.status,
-                        reference_year = excluded.reference_year,
-                        records_count = excluded.records_count,
-                        source_url = COALESCE(excluded.source_url, territory_data_provenance.source_url),
-                        payload_sha256 = COALESCE(excluded.payload_sha256, territory_data_provenance.payload_sha256),
-                        detail = excluded.detail,
-                        checked_at = excluded.checked_at",
-                    &[
-                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_str(r, 3)?, p_str(r, 4)?,
-                        p_opt_i64(r, 5)?, p_i64(r, 6)?, p_opt_str(r, 7)?, p_opt_str(r, 8)?,
-                        p_str(r, 9)?, p_str(r, 10)?,
-                    ],
-                )?;
-            }
+        if has_table("territory_data_provenance")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "territory_id, axis_code, source_code, source_label, status,
+                 reference_year, records_count, source_url, payload_sha256, detail, checked_at",
+                "territory_data_provenance",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO territory_data_provenance (
+                            territory_id, axis_code, source_code, source_label, status,
+                            reference_year, records_count, source_url, payload_sha256, detail, checked_at
+                         )",
+                        11,
+                        "ON CONFLICT(territory_id, source_code) DO UPDATE SET
+                            axis_code = excluded.axis_code,
+                            source_label = excluded.source_label,
+                            status = excluded.status,
+                            reference_year = excluded.reference_year,
+                            records_count = excluded.records_count,
+                            source_url = COALESCE(excluded.source_url, territory_data_provenance.source_url),
+                            payload_sha256 = COALESCE(excluded.payload_sha256, territory_data_provenance.payload_sha256),
+                            detail = excluded.detail,
+                            checked_at = excluded.checked_at",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_str(r, 1)?,
+                                p_str(r, 2)?,
+                                p_str(r, 3)?,
+                                p_str(r, 4)?,
+                                p_opt_i64(r, 5)?,
+                                p_i64(r, 6)?,
+                                p_opt_str(r, 7)?,
+                                p_opt_str(r, 8)?,
+                                p_str(r, 9)?,
+                                p_str(r, 10)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("territory_data_provenance"));
         }
-        if let Some(ref rows) = snapshots {
-            for r in rows {
-                tx.execute(
-                    "INSERT INTO territory_stoch_snapshots (
-                        territory_id, territory_name, territory_level, uf_code,
-                        level1_packed_byte, reputation_verdict, leontief_floor_ppm,
-                        official_score_ppm, s_epi_ppm, s_vital_ppm, s_gov_ppm,
-                        v_struct_ppm, v_op_ppm, critical_vital_alert,
-                        opacity_alert, blind_spot_warning, computed_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-                     ON CONFLICT(territory_id) DO UPDATE SET
-                        territory_name = excluded.territory_name,
-                        territory_level = excluded.territory_level,
-                        uf_code = excluded.uf_code,
-                        level1_packed_byte = excluded.level1_packed_byte,
-                        reputation_verdict = excluded.reputation_verdict,
-                        leontief_floor_ppm = excluded.leontief_floor_ppm,
-                        official_score_ppm = excluded.official_score_ppm,
-                        s_epi_ppm = excluded.s_epi_ppm,
-                        s_vital_ppm = excluded.s_vital_ppm,
-                        s_gov_ppm = excluded.s_gov_ppm,
-                        v_struct_ppm = excluded.v_struct_ppm,
-                        v_op_ppm = excluded.v_op_ppm,
-                        critical_vital_alert = excluded.critical_vital_alert,
-                        opacity_alert = excluded.opacity_alert,
-                        blind_spot_warning = excluded.blind_spot_warning,
-                        computed_at = excluded.computed_at",
-                    &[
-                        p_str(r, 0)?, p_str(r, 1)?, p_str(r, 2)?, p_opt_str(r, 3)?,
-                        p_i64(r, 4)?, p_str(r, 5)?, p_opt_i64(r, 6)?, p_opt_i64(r, 7)?,
-                        p_opt_i64(r, 8)?, p_opt_i64(r, 9)?, p_opt_i64(r, 10)?,
-                        p_opt_i64(r, 11)?, p_opt_i64(r, 12)?, p_i64(r, 13)?,
-                        p_i64(r, 14)?, p_i64(r, 15)?, p_str(r, 16)?,
-                    ],
-                )?;
-            }
+        if has_table("territory_stoch_snapshots")? {
+            stream_table_chunks(
+                src_db,
+                check_sqlite_master,
+                "territory_id, territory_name, territory_level, uf_code,
+                 level1_packed_byte, reputation_verdict, leontief_floor_ppm,
+                 official_score_ppm, s_epi_ppm, s_vital_ppm, s_gov_ppm,
+                 v_struct_ppm, v_op_ppm, critical_vital_alert,
+                 opacity_alert, blind_spot_warning, computed_at",
+                "territory_stoch_snapshots",
+                |rows| {
+                    exec_batched_upsert(
+                        tx,
+                        "INSERT INTO territory_stoch_snapshots (
+                            territory_id, territory_name, territory_level, uf_code,
+                            level1_packed_byte, reputation_verdict, leontief_floor_ppm,
+                            official_score_ppm, s_epi_ppm, s_vital_ppm, s_gov_ppm,
+                            v_struct_ppm, v_op_ppm, critical_vital_alert,
+                            opacity_alert, blind_spot_warning, computed_at
+                         )",
+                        17,
+                        "ON CONFLICT(territory_id) DO UPDATE SET
+                            territory_name = excluded.territory_name,
+                            territory_level = excluded.territory_level,
+                            uf_code = excluded.uf_code,
+                            level1_packed_byte = excluded.level1_packed_byte,
+                            reputation_verdict = excluded.reputation_verdict,
+                            leontief_floor_ppm = excluded.leontief_floor_ppm,
+                            official_score_ppm = excluded.official_score_ppm,
+                            s_epi_ppm = excluded.s_epi_ppm,
+                            s_vital_ppm = excluded.s_vital_ppm,
+                            s_gov_ppm = excluded.s_gov_ppm,
+                            v_struct_ppm = excluded.v_struct_ppm,
+                            v_op_ppm = excluded.v_op_ppm,
+                            critical_vital_alert = excluded.critical_vital_alert,
+                            opacity_alert = excluded.opacity_alert,
+                            blind_spot_warning = excluded.blind_spot_warning,
+                            computed_at = excluded.computed_at",
+                        rows,
+                        |r, p| {
+                            p.extend([
+                                p_str(r, 0)?,
+                                p_str(r, 1)?,
+                                p_str(r, 2)?,
+                                p_opt_str(r, 3)?,
+                                p_i64(r, 4)?,
+                                p_str(r, 5)?,
+                                p_opt_i64(r, 6)?,
+                                p_opt_i64(r, 7)?,
+                                p_opt_i64(r, 8)?,
+                                p_opt_i64(r, 9)?,
+                                p_opt_i64(r, 10)?,
+                                p_opt_i64(r, 11)?,
+                                p_opt_i64(r, 12)?,
+                                p_i64(r, 13)?,
+                                p_i64(r, 14)?,
+                                p_i64(r, 15)?,
+                                p_str(r, 16)?,
+                            ]);
+                            Ok(())
+                        },
+                    )
+                },
+            )?;
             merged.push(String::from("territory_stoch_snapshots"));
         }
         Ok(merged)

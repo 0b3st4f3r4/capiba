@@ -3,7 +3,7 @@
 //! Capiba API HTTP hardening: security headers (CSP, HSTS, Permissions-Policy)
 //! and lightweight in-memory rate-limiting per IP + category (`read` vs `write`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -273,11 +273,57 @@ pub fn build_cors_layer(cfg: &SecurityConfig) -> CorsLayer {
 
 #[derive(Clone, Debug)]
 struct BucketEntry {
-    timestamps: VecDeque<Instant>,
+    window_start: Instant,
+    prev_count: u32,
+    curr_count: u32,
     last_seen: Instant,
 }
 
+impl BucketEntry {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            prev_count: 0,
+            curr_count: 0,
+            last_seen: now,
+        }
+    }
+
+    fn advance(&mut self, now: Instant, window: Duration) {
+        let elapsed = now.duration_since(self.window_start);
+        if elapsed >= window.saturating_mul(2) {
+            self.prev_count = 0;
+            self.curr_count = 0;
+            self.window_start = now;
+        } else if elapsed >= window {
+            self.prev_count = self.curr_count;
+            self.curr_count = 0;
+            self.window_start += window;
+        }
+    }
+
+    fn effective_count(&self, now: Instant) -> u64 {
+        let window_ms = WINDOW_SECS * 1000;
+        let elapsed_ms = (now.duration_since(self.window_start).as_millis() as u64).min(window_ms);
+        let prev_weight = window_ms.saturating_sub(elapsed_ms);
+        let weighted_prev = (u64::from(self.prev_count) * prev_weight) / window_ms;
+        u64::from(self.curr_count) + weighted_prev
+    }
+}
+
 type RateBuckets = HashMap<(String, &'static str), BucketEntry>;
+
+fn shard_index(client_key: &str, category: &str, shard_count: usize) -> usize {
+    if shard_count <= 1 {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in client_key.as_bytes().iter().chain(&[0xff]).chain(category.as_bytes()) {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash as usize) % shard_count
+}
 
 /// Classifies the request into an isolated rate-limit bucket so `ServeDir` (PMTiles/PWA tiles)
 /// or mTLS federated traffic never shares quota with citizens.
@@ -303,8 +349,8 @@ pub fn classify_rate_limit_category(method: &Method, path: &str) -> &'static str
 #[derive(Clone)]
 pub struct RateLimiter {
     config: SecurityConfig,
-    max_tracked_keys: usize,
-    buckets: Arc<Mutex<RateBuckets>>,
+    max_keys_per_shard: usize,
+    shards: Arc<Vec<Mutex<RateBuckets>>>,
 }
 
 impl RateLimiter {
@@ -313,10 +359,16 @@ impl RateLimiter {
     }
 
     pub fn with_max_keys(config: SecurityConfig, max_tracked_keys: usize) -> Self {
+        let total = max_tracked_keys.max(1);
+        let shard_count = (total / 16).clamp(1, 16);
+        let max_keys_per_shard = total.div_ceil(shard_count).max(1);
+        let shards = (0..shard_count)
+            .map(|_| Mutex::new(HashMap::new()))
+            .collect();
         Self {
             config,
-            max_tracked_keys: max_tracked_keys.max(1),
-            buckets: Arc::new(Mutex::new(HashMap::new())),
+            max_keys_per_shard,
+            shards: Arc::new(shards),
         }
     }
 
@@ -340,31 +392,25 @@ impl RateLimiter {
 
         let now = Instant::now();
         let window = Duration::from_secs(WINDOW_SECS);
-        let mut map = self
-            .buckets
+        let s_idx = shard_index(client_key, category, self.shards.len());
+        let mut map = self.shards[s_idx]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let key = (client_key.to_owned(), category);
-        if !map.contains_key(&key) && map.len() >= self.max_tracked_keys {
+        if !map.contains_key(&key) && map.len() >= self.max_keys_per_shard {
             map.retain(|_, entry| {
-                while let Some(&front) = entry.timestamps.front() {
-                    if now.duration_since(front) >= window {
-                        entry.timestamps.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-                !entry.timestamps.is_empty()
+                entry.advance(now, window);
+                entry.prev_count > 0 || entry.curr_count > 0
             });
 
-            if map.len() >= self.max_tracked_keys {
-                let evict_count = (self.max_tracked_keys / 8)
-                    .max(map.len() - self.max_tracked_keys + 1)
+            if map.len() >= self.max_keys_per_shard {
+                let evict_count = (self.max_keys_per_shard / 8)
+                    .max(map.len() - self.max_keys_per_shard + 1)
                     .min(map.len());
-                let mut candidates: Vec<((String, &'static str), usize, Instant)> = map
+                let mut candidates: Vec<((String, &'static str), u64, Instant)> = map
                     .iter()
-                    .map(|(k, entry)| (k.clone(), entry.timestamps.len(), entry.last_seen))
+                    .map(|(k, entry)| (k.clone(), entry.effective_count(now), entry.last_seen))
                     .collect();
                 candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
                 for (victim, _, _) in candidates.into_iter().take(evict_count) {
@@ -373,33 +419,19 @@ impl RateLimiter {
             }
         }
 
-        let entry = map.entry(key).or_insert_with(|| BucketEntry {
-            timestamps: VecDeque::new(),
-            last_seen: now,
-        });
+        let entry = map.entry(key).or_insert_with(|| BucketEntry::new(now));
         entry.last_seen = now;
+        entry.advance(now, window);
 
-        while let Some(&front) = entry.timestamps.front() {
-            if now.duration_since(front) >= window {
-                entry.timestamps.pop_front();
-            } else {
-                break;
-            }
-        }
-
-        if entry.timestamps.len() >= limit as usize {
-            let retry_after = entry
-                .timestamps
-                .front()
-                .map(|oldest| {
-                    let elapsed = now.duration_since(*oldest);
-                    window.saturating_sub(elapsed).as_secs().max(1)
-                })
-                .unwrap_or(1);
+        if entry.effective_count(now) >= u64::from(limit) {
+            let window_ms = WINDOW_SECS * 1000;
+            let elapsed_ms =
+                (now.duration_since(entry.window_start).as_millis() as u64).min(window_ms);
+            let retry_after = ((window_ms - elapsed_ms) / 1000).max(1);
             return Err(retry_after);
         }
 
-        entry.timestamps.push_back(now);
+        entry.curr_count = entry.curr_count.saturating_add(1);
         Ok(())
     }
 
@@ -1290,9 +1322,9 @@ mod tests {
 
         // Poison the underlying mutex intentionally; limiter MUST recover active enforcement
         // rather than panic or bypass quotas, including for brand-new keys arriving post-poison.
-        let buckets_ref = Arc::clone(&limiter.buckets);
+        let shards_ref = Arc::clone(&limiter.shards);
         let _ = std::thread::spawn(move || {
-            let _guard = buckets_ref.lock().expect("lock before panic");
+            let _guard = shards_ref[0].lock().expect("lock before panic");
             panic!("simulated mutex poison");
         })
         .join();
@@ -1314,8 +1346,7 @@ mod tests {
             assert!(limiter.check_and_record(&spoofed, "read").is_ok());
         }
         {
-            let map = limiter
-                .buckets
+            let map = limiter.shards[0]
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             assert!(
@@ -1366,8 +1397,7 @@ mod tests {
         let tiny = RateLimiter::with_max_keys(tiny_cfg, 1);
         assert!(tiny.check_and_record("only-a", "write").is_ok());
         assert!(tiny.check_and_record("only-b", "write").is_ok());
-        let tiny_map = tiny
-            .buckets
+        let tiny_map = tiny.shards[0]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(tiny_map.len(), 1);
