@@ -603,3 +603,137 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn phase2_regulatory_inertia_parallel_gate_and_profile_enrichment() {
+    use capiba_store::db::open_connection;
+    use chrono::{Duration, Utc};
+
+    let tmp = std::env::temp_dir().join(format!("capiba_p2_reg_inertia_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("reg_inertia.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    {
+        let conn = open_connection(&db_path).expect("open db");
+        let old_ts = (Utc::now() - Duration::days(45)).to_rfc3339();
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO authority_units (
+                id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at
+             ) VALUES (
+                'reg-p2-arpe', 'ARPE Reguladora Teste', 'executive', 'regulatory_agency', 'state', 1, 15, '{}', 1, '2026-12-08T00:00:00Z'
+             );
+             INSERT OR IGNORE INTO authority_territories (authority_unit_id, territory_id, coverage_role) VALUES
+                ('reg-p2-arpe', 'br-pe-recife', 'primary');
+             INSERT OR IGNORE INTO policy_domains (code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description) VALUES
+                ('saneamento', 'Saneamento', '17', '512', 1, 'Saneamento');
+             INSERT OR IGNORE INTO contractors (id, cnpj, legal_name, entity_kind, source_name, cnpj_root_8, created_at) VALUES
+                ('ctr-reg-p2', '66778899000105', 'Concessionária Água Teste SA', 'empresa_privada', 'PNCP', '66778899', '2026-12-08T00:00:00Z');
+             INSERT OR IGNORE INTO regulated_concessions (
+                id, concession_code, concession_name, service_sector, policy_domain_code, contractor_id,
+                operator_cnpj, cnpj_root_8, operator_name, granting_authority_id, regulator_authority_id,
+                federative_sphere, status, source_name, metadata_json, updated_at
+             ) VALUES (
+                'conc-reg-p2', 'CONC-REG-01', 'Concessão Estadual Teste', 'saneamento', 'saneamento', 'ctr-reg-p2',
+                '66778899000105', '66778899', 'Concessionária Água Teste SA', 'sec-educ-recife', 'reg-p2-arpe',
+                'state', 'active', 'SNIS',
+                '{\"tariff_hike_under_stress\":true,\"fines_imposed_cents\":10000000,\"fines_collected_cents\":1000000}',
+                '2026-12-08T00:00:00Z'
+             );
+             INSERT OR IGNORE INTO field_audits_s3star (
+                id, territory_id, quorum_count, pep_witness_count, finding_status, summary, created_at
+             ) VALUES
+                ('s3-reg-1', 'br-pe-recife', 2, 0, 'irregularity_found', 'Irregularidade 1', '2026-12-08T00:00:00Z'),
+                ('s3-reg-2', 'br-pe-recife', 2, 0, 'access_denied', 'Recusa vistoria', '2026-12-08T00:00:00Z');",
+        )
+        .expect("seed regulatory inertia fixture");
+
+        conn.execute(
+            "INSERT INTO algedonic_signals (
+                id, protocol_code, territory_id, policy_domain_code, demand_nature, federative_sphere,
+                severity, summary, reporter_pseudonym_hash, primary_authority_unit_id, trust_tier,
+                current_escalation_stage, created_at, updated_at, author_corroborate_nullifier,
+                target_subject_kind, concession_id
+             ) VALUES (
+                'sig-reg-p2-1', 'CAP-2026-REG-P2-1', 'br-pe-recife', 'saneamento', 'service_or_infrastructure_gap', 'state',
+                4, 'Falha contínua no serviço regulado.', 'rep-reg-p2', 'reg-p2-arpe', 'corroborated',
+                1, ?1, ?1, 'null-reg-p2-1', 'concession_operator', 'conc-reg-p2'
+             )",
+            rusqlite::params![old_ts],
+        )
+        .expect("insert open signal for regulator");
+
+        conn.execute_batch(
+            "INSERT INTO authority_events (id, signal_id, authority_unit_id, event_kind, stage, summary, verified_by_authority, created_at) VALUES
+                ('ev-reg-1', 'sig-reg-p2-1', 'reg-p2-arpe', 'authority_response', 1, 'Protocolo recebido sem ação.', 0, '2026-12-08T00:00:00Z'),
+                ('ev-reg-2', 'sig-reg-p2-1', 'reg-p2-arpe', 'authority_response', 1, 'Aguardando parecer interno.', 0, '2026-12-08T00:01:00Z'),
+                ('ev-reg-3', 'sig-reg-p2-1', 'reg-p2-arpe', 'response_contested_by_community', 1, 'Comunidade contestou resposta protelatória.', 0, '2026-12-08T00:02:00Z');",
+        )
+        .expect("insert protelatory responses");
+    }
+
+    let state = AppState::new(
+        db_path,
+        static_dir,
+        web_dir,
+        String::from("p2-reg-salt"),
+        "p2-reg-seed",
+    )
+    .expect("state");
+    let app = create_router(state);
+
+    // 1. Direct regulatory-inertia endpoint
+    let (st, reg_in) = send(
+        &app,
+        Method::GET,
+        "/api/reputation/regulatory-inertia?authority_id=reg-p2-arpe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "regulatory-inertia failed: {reg_in}");
+    assert_eq!(reg_in["parallel_gate_triggered"], true);
+    assert_eq!(reg_in["parallel_gate_s1_to_s2_s3"]["triggered"], true);
+    assert_eq!(reg_in["tariff_hike_under_stress_flag"], true);
+    assert_eq!(reg_in["fines_imposed_cents"], 10_000_000);
+    assert_eq!(reg_in["fines_collected_cents"], 1_000_000);
+    assert!(reg_in["protelatory_response_ppm"].as_i64().unwrap() > 0);
+    assert!(reg_in["max_response_sla_days"].as_i64().unwrap() >= 44);
+
+    // 2. Authority profile enriches with regulatory_inertia
+    let (st_a, prof_a) = send(
+        &app,
+        Method::GET,
+        "/api/reputation/authority/reg-p2-arpe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::OK, "authority profile failed: {prof_a}");
+    assert_eq!(
+        prof_a["regulatory_inertia"]["parallel_gate_triggered"],
+        true
+    );
+
+    // 3. Territory profile enriches with both regulatory_inertia and intersectional_equity
+    let (st_t, prof_t) = send(
+        &app,
+        Method::GET,
+        "/api/reputation/territory/br-pe-recife",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_t, StatusCode::OK, "territory profile failed: {prof_t}");
+    assert_eq!(
+        prof_t["regulatory_inertia"]["parallel_gate_triggered"],
+        true
+    );
+    assert!(prof_t["intersectional_equity"].is_object());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+

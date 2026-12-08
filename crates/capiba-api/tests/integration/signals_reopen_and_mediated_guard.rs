@@ -1151,3 +1151,366 @@ async fn dec048_retraction_response_review_sla_exit_and_verified_by_authority_re
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn phase2_contract_subject_signals_sumula227_suppression_and_contextual_dispatch_pack() {
+    let tmp = std::env::temp_dir().join(format!("capiba_api_p2_s227_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("p2_s227.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    {
+        let conn = open_connection(&db_path).expect("open db");
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at) VALUES
+                ('arpe-p2-s227', 'ARPE Teste', 'executive', 'regulatory_agency', 'state', 1, 15, '{}', 1, '2026-12-08T00:00:00Z');
+             INSERT OR IGNORE INTO contractors (id, cnpj, legal_name, entity_kind, source_name, cnpj_root_8, created_at) VALUES
+                ('ctr-p2-s227', '55667788000199', 'Saneadora Teste S.A.', 'empresa_privada', 'PNCP', '55667788', '2026-12-08T00:00:00Z');
+             INSERT OR IGNORE INTO public_contracts (
+                id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code,
+                object_summary, initial_value_cents, start_date, status, source_name, updated_at
+             ) VALUES (
+                'ct-p2-s227', 'CT-P2-227', 'ctr-p2-s227', 'sec-educ-recife', 'br-pe-recife', 'educacao',
+                'Manutenção escolar contratada', 50000000, '2025-01-01', 'active', 'PNCP', '2026-12-08T00:00:00Z'
+             );
+             INSERT OR IGNORE INTO regulated_concessions (
+                id, concession_code, concession_name, service_sector, policy_domain_code, contractor_id,
+                operator_cnpj, cnpj_root_8, operator_name, granting_authority_id, regulator_authority_id,
+                federative_sphere, status, source_name, metadata_json, updated_at
+             ) VALUES (
+                'conc-p2-s227', 'CONC-P2-227', 'Concessão Ibura Teste', 'educacao', 'educacao', 'ctr-p2-s227',
+                '55667788000199', '55667788', 'Saneadora Teste S.A.', 'sec-educ-recife', 'arpe-p2-s227',
+                'state', 'active', 'SNIS', '{}', '2026-12-08T00:00:00Z'
+             );
+             INSERT OR IGNORE INTO public_facilities (
+                id, territory_id, facility_type, managing_sphere, policy_domain_code, managing_authority_id, name, address, source_name, updated_at
+             ) VALUES (
+                'fac-alt-ibura-s227', 'br-pe-recife-ibura', 'school', 'municipal', 'educacao', 'sec-educ-recife',
+                'Escola Municipal Ibura Anexo II', 'Rua Alt Ibura', 'INEP', '2026-12-08T00:00:00Z'
+             );
+             INSERT OR REPLACE INTO fiscal_flow_edges (
+                id, source_node_type, source_node_id, target_node_type, target_node_id,
+                edge_kind, weight_cents, fiscal_year, territory_id, policy_domain_code,
+                cnpj_root_8, source_name, metadata_json, created_at
+             ) VALUES
+                ('fe-s227-det', 'authority_unit', 'sec-educ-recife', 'contractor', 'ctr-p2-s227', 'DeterministicKey', 45000000, 2025, 'br-pe-recife', 'educacao', '55667788', 'PNCP', '{\"nota_empenho\":\"2025NE001\"}', '2026-12-08T00:00:00Z'),
+                ('fe-s227-opaque', 'mandate', 'm-anon', 'territory', 'br-pe-recife', 'OpaqueGap', 99000000, 2025, 'br-pe-recife', 'educacao', NULL, 'Transferegov', '{\"emenda_pix\":true}', '2026-12-08T00:00:00Z'),
+                ('fe-s227-pool', 'loa', 'fpm-2025', 'territory', 'br-pe-recife', 'FungiblePool', 880000000, 2025, 'br-pe-recife', 'educacao', NULL, 'STN', '{}', '2026-12-08T00:00:00Z');
+             INSERT OR REPLACE INTO territory_indicators (
+                territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at
+             ) VALUES
+                ('br-pe-recife', 's2id_decretos_emergencia', 20000, 'decretos', 2025, 'S2iD', '2026-12-08T00:00:00Z'),
+                ('br-pe-recife', 'querido_diario_citacoes_contrato', 40000, 'citacoes', 2025, 'Querido Diario', '2026-12-08T00:00:00Z');
+             INSERT OR IGNORE INTO territory_data_provenance (
+                territory_id, axis_code, source_code, source_label, status, reference_year, detail, checked_at
+             ) VALUES (
+                'br-pe-recife', 'F', 's2id_atlas_desastres', 'S2iD/MDR', 'ingested', 2025, 'Contexto territorial não-causal', '2026-12-08T00:00:00Z'
+             );",
+        )
+        .expect("seed phase2 sumula227 fixtures");
+    }
+
+    let op_sk = SigningKey::from_bytes(&[79_u8; 32]);
+    let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+    let mut state = AppState::new(
+        db_path.clone(),
+        static_dir,
+        web_dir,
+        String::from("p2-s227-salt"),
+        "p2-s227-seed",
+    )
+    .expect("state");
+    state.operator_public_keys_hex = vec![op_pk_hex.clone()];
+    let app = create_router(state);
+
+    let tok1 = register_ibura_citizen(&app, 410, "Moradora S227 1").await;
+    let tok2 = register_ibura_citizen(&app, 411, "Moradora S227 2").await;
+    let tok3 = register_ibura_citizen(&app, 412, "Moradora S227 3").await;
+    let tok4 = register_ibura_citizen(&app, 413, "Moradora S227 4").await;
+    let tok5 = register_ibura_citizen(&app, 414, "Moradora S227 5").await;
+
+    // 1. Submit signal targeting public_contract
+    let (st_c, res_c) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(&tok1),
+        &[],
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "facility_id": "fac-cmei-ibura",
+            "severity": 4,
+            "summary": "Obra contratada inacabada no telhado da creche do Ibura.",
+            "target_subject_kind": "public_contract",
+            "contract_id": "ct-p2-s227",
+            "contractor_id": "ctr-p2-s227",
+            "contractor_cnpj": "55667788000199",
+            "cnpj_root_8": "55667788"
+        })),
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::CREATED, "contract signal: {res_c}");
+    let sig_contract_id = res_c["signal_id"].as_str().unwrap().to_owned();
+
+    // 2. Submit signal targeting concession_operator
+    let (st_conc, res_conc) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(&tok2),
+        &[],
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "facility_id": "fac-cmei-ibura",
+            "severity": 4,
+            "summary": "Interrupção recorrente da concessionária de abastecimento na creche.",
+            "target_subject_kind": "concession_operator",
+            "concession_id": "conc-p2-s227",
+            "contractor_id": "ctr-p2-s227",
+            "contractor_cnpj": "55667788000199",
+            "cnpj_root_8": "55667788"
+        })),
+    )
+    .await;
+    assert_eq!(st_conc, StatusCode::CREATED, "concession signal: {res_conc}");
+    let sig_conc_id = res_conc["signal_id"].as_str().unwrap().to_owned();
+    {
+        let conn = open_connection(&db_path).expect("open db");
+        let (kind_c, cid_c): (String, Option<String>) = conn
+            .query_row(
+                "SELECT target_subject_kind, contract_id FROM algedonic_signals WHERE id = ?1",
+                rusqlite::params![&sig_contract_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query contract signal");
+        assert_eq!(kind_c, "public_contract");
+        assert_eq!(cid_c.as_deref(), Some("ct-p2-s227"));
+
+        let (kind_conc, conc_c): (String, Option<String>) = conn
+            .query_row(
+                "SELECT target_subject_kind, concession_id FROM algedonic_signals WHERE id = ?1",
+                rusqlite::params![&sig_conc_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query concession signal");
+        assert_eq!(kind_conc, "concession_operator");
+        assert_eq!(conc_c.as_deref(), Some("conc-p2-s227"));
+    }
+
+    // 3. Before dual quorum / S3* divergence: HTTP queries MUST suppress/redact both (Súmula 227 STJ)
+    let (st_list, list_val) = send(
+        &app,
+        Method::GET,
+        "/api/signals?territory_id=br-pe-recife-ibura",
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st_list, StatusCode::OK);
+    let listed_ids: Vec<&str> = list_val
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
+    assert!(!listed_ids.contains(&sig_contract_id.as_str()));
+    assert!(!listed_ids.contains(&sig_conc_id.as_str()));
+
+    let (st_sim, sim_val) = send(
+        &app,
+        Method::GET,
+        "/api/signals/similar?territory_id=br-pe-recife-ibura&summary=telhado+creche",
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st_sim, StatusCode::OK);
+    let sim_ids: Vec<&str> = sim_val
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
+    assert!(!sim_ids.contains(&sig_contract_id.as_str()));
+    assert!(!sim_ids.contains(&sig_conc_id.as_str()));
+
+    let detail_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/signals/{sig_contract_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    assert_eq!(
+        detail_resp
+            .headers()
+            .get("x-capiba-sumula227-protected")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    let detail_bytes = axum::body::to_bytes(detail_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let detail_val: Value = serde_json::from_slice(&detail_bytes).unwrap();
+    assert!(
+        detail_val["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Súmula 227 STJ")
+    );
+
+    let (st_dp_403, dp_403) = send(
+        &app,
+        Method::GET,
+        &format!("/api/signals/{sig_contract_id}/dispatch-pack"),
+        None,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st_dp_403, StatusCode::FORBIDDEN, "expected 403: {dp_403}");
+
+    // 4. Lift Súmula 227 for contract signal via S3* irregularity_found
+    {
+        let conn = open_connection(&db_path).expect("open db");
+        conn.execute(
+            "INSERT INTO field_audits_s3star (
+                id, contract_id, facility_id, territory_id, quorum_count, pep_witness_count,
+                finding_status, summary, created_at
+             ) VALUES (
+                's3-div-p2-1', 'ct-p2-s227', 'fac-cmei-ibura', 'br-pe-recife-ibura', 3, 0,
+                'irregularity_found', 'Vistoria comunitária confirmou obra inconclusa.', '2026-12-08T01:00:00Z'
+             )",
+            [],
+        )
+        .expect("insert s3* divergence");
+    }
+
+    let detail_lifted = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/signals/{sig_contract_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        detail_lifted
+            .headers()
+            .get("x-capiba-sumula227-protected")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+
+    // 5. dispatch-pack includes non-causal contextual_evidence_pack (ONLY DeterministicKey + S2iD/Diarios)
+    let nonce_dp = "dp-p2-1";
+    let msg_dp = format!("capiba:dispatch-pack:v1|{sig_contract_id}|{nonce_dp}");
+    let pk_dp = op_pk_hex.clone();
+    let sig_dp = hex::encode(op_sk.sign(msg_dp.as_bytes()).to_bytes());
+    let (st_dp, dp_val) = send(
+        &app,
+        Method::GET,
+        &format!("/api/signals/{sig_contract_id}/dispatch-pack"),
+        None,
+        &[
+            ("x-capiba-operator-pubkey", &pk_dp),
+            ("x-capiba-operator-sig", &sig_dp),
+            ("x-capiba-nonce", nonce_dp),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st_dp, StatusCode::OK, "dispatch-pack failed: {dp_val}");
+    let ctx_pack = &dp_val["contextual_evidence_pack"];
+    assert_eq!(ctx_pack["causal_attribution"], false);
+    assert_eq!(ctx_pack["non_causal"], true);
+    assert_eq!(ctx_pack["allowed_edge_kind"], "DeterministicKey");
+    assert_eq!(ctx_pack["deterministic_key_edges_count"], 1);
+    assert_eq!(ctx_pack["deterministic_key_total_cents"], 45_000_000);
+    let edge_ids: Vec<&str> = ctx_pack["deterministic_key_edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert_eq!(edge_ids, vec!["fe-s227-det"]);
+    assert!(!dp_val.to_string().contains("fe-s227-opaque"));
+    assert!(!dp_val.to_string().contains("fe-s227-pool"));
+    assert!(!ctx_pack["territorial_context"]["s2id_disasters"].as_array().unwrap().is_empty());
+    assert!(!ctx_pack["territorial_context"]["diarios"]["indicators"].as_array().unwrap().is_empty());
+
+    // 6. Lift Súmula 227 for concession signal via dual quorum (K>=5, >=48h, >=2 locations)
+    let (st_conc2, _) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(&tok3),
+        &[],
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "facility_id": "fac-alt-ibura-s227",
+            "severity": 4,
+            "summary": "Segundo ponto sem água da concessionária no Ibura.",
+            "target_subject_kind": "concession_operator",
+            "concession_id": "conc-p2-s227"
+        })),
+    )
+    .await;
+    assert_eq!(st_conc2, StatusCode::CREATED);
+    for tok in [&tok1, &tok4, &tok5] {
+        let (st_corr, corr_res) = send(
+            &app,
+            Method::POST,
+            &format!("/api/signals/{sig_conc_id}/corroborate"),
+            Some(tok),
+            &[],
+            Some(json!({"corroborator_type": "citizen"})),
+        )
+        .await;
+        assert_eq!(st_corr, StatusCode::OK, "corroborate failed: {corr_res}");
+    }
+    {
+        let conn = open_connection(&db_path).expect("open db");
+        let old_ts = (Utc::now() - Duration::hours(72)).to_rfc3339();
+        conn.execute(
+            "UPDATE algedonic_signals SET created_at = ?1 WHERE id = ?2",
+            rusqlite::params![old_ts, sig_conc_id],
+        )
+        .expect("backdate concession signal >48h");
+    }
+    let conc_detail_lifted = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/signals/{sig_conc_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        conc_detail_lifted
+            .headers()
+            .get("x-capiba-sumula227-protected")
+            .and_then(|v| v.to_str().ok()),
+        Some("0"),
+        "dual quorum (K=5 across 2 locations, >=48h) must lift Súmula 227 suppression"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+

@@ -11,23 +11,32 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use capiba_core::regional::{
+    IntersectionalEquitySummary, IntersectionalGroupPool, IntersectionalStratumInput,
+    compute_intersectional_equity_summary,
+};
 use capiba_core::sha256::sha256_hex;
 use capiba_etl::brazil::{
     ActivateMunicipalityInput, ActivateMunicipalityReport, BRAZIL_STATES, activate_municipality_db,
     extract_municipality_geojson_from_state, sync_ibge_national_catalog_db,
 };
 use capiba_etl::fase2::ensure_municipality_multilayer_geojson_db;
-use capiba_store::error::StoreError;
+use capiba_stoch::math::CoddValue;
+use capiba_store::comparison_repo::DidThreeLevelResult;
+use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ports::RegisterOfficialChannelInput;
 use capiba_store::pqc::verify_ed25519_strict_hex;
+use capiba_store::regional_repo::get_territory_intersectional_sanitation_gaps_db;
 use capiba_store::reputation_repo::{MunicipalityComparisonItem, StateOverviewOut};
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use capiba_store::territory_repo::{
-    AuthorityUnitOut, CatalogMunicipalityOut, CommunityOrgOut, MunicipalitySummaryOut,
-    OscRehabStateOut, PublicFacilityOut, TerritoryOut, TerritoryProvenanceReportOut,
+    AuthorityUnitOut, CatalogMunicipalityOut, CommunityOrgOut, ContractedSubjectsForTerritoryOut,
+    MunicipalitySummaryOut, OscRehabStateOut, PublicFacilityOut, TerritoryOut,
+    TerritoryProvenanceReportOut,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use ed25519_dalek::VerifyingKey;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::dto::{
@@ -525,6 +534,347 @@ pub async fn territory_provenance_handler(
 ) -> ApiResult<Json<TerritoryProvenanceReportOut>> {
     let report = state.oltp.get_provenance(&territory_id).await?;
     Ok(Json(report))
+}
+
+#[derive(Deserialize, Default)]
+pub struct ContractedSubjectsQuery {
+    pub policy_domain_code: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ContractedSubjectGroupMeta {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub count: usize,
+}
+
+#[derive(Serialize)]
+pub struct ContractedSubjectsApiOut {
+    #[serde(flatten)]
+    pub subjects: ContractedSubjectsForTerritoryOut,
+    pub groups: Vec<ContractedSubjectGroupMeta>,
+}
+
+/// `GET /api/territories/{territory_id}/contracted-subjects`: lists public contracts and regulated
+/// concessions covering the territory across the 4 Phase 2 accountability buckets with locked
+/// `policy_domain_code` and `federative_sphere`.
+pub async fn territory_contracted_subjects_handler(
+    State(state): State<AppState>,
+    AxumPath(territory_id): AxumPath<String>,
+    Query(q): Query<ContractedSubjectsQuery>,
+) -> ApiResult<Json<ContractedSubjectsApiOut>> {
+    let subjects = state
+        .oltp
+        .list_contracted_subjects_for_territory(&territory_id, q.policy_domain_code.as_deref())
+        .await?;
+    let groups = vec![
+        ContractedSubjectGroupMeta {
+            key: "municipal_contracts",
+            label: "Contratos Municipais",
+            count: subjects.municipal_contracts.len(),
+        },
+        ContractedSubjectGroupMeta {
+            key: "state_or_consortium_contracts",
+            label: "Estaduais Multi-Municipais & Consórcios",
+            count: subjects.state_or_consortium_contracts.len(),
+        },
+        ContractedSubjectGroupMeta {
+            key: "federal_local_contracts",
+            label: "Federais Locais",
+            count: subjects.federal_local_contracts.len(),
+        },
+        ContractedSubjectGroupMeta {
+            key: "concession_operators",
+            label: "Concessionárias",
+            count: subjects.concession_operators.len(),
+        },
+    ];
+    Ok(Json(ContractedSubjectsApiOut { subjects, groups }))
+}
+
+#[derive(Deserialize, Default)]
+pub struct IntersectionalEquityQuery {
+    pub year: Option<i64>,
+}
+
+fn codd_ppm_value_json(v: CoddValue) -> Value {
+    match v {
+        CoddValue::Known(ppm) => json!({ "status": "known", "value_ppm": ppm }),
+        CoddValue::ApplicableUnknown => json!({ "status": "applicable_unknown", "value_ppm": null }),
+        CoddValue::Inapplicable => json!({ "status": "inapplicable", "value_ppm": null }),
+        CoddValue::NotAskable => json!({ "status": "not_askable", "value_ppm": null }),
+    }
+}
+
+fn codd_ppm_opt(v: CoddValue) -> Option<i64> {
+    match v {
+        CoddValue::Known(ppm) => Some(ppm),
+        _ => None,
+    }
+}
+
+fn query_latest_indicator_x10k(
+    db: &CivicSqlDb,
+    territory_id: &str,
+    metric_key: &str,
+    max_year: i64,
+) -> StoreResult<Option<i64>> {
+    let row = db.query_opt(
+        "SELECT metric_value_x10000 FROM territory_indicators
+         WHERE territory_id = ?1 AND metric_key = ?2 AND reference_year <= ?3
+         ORDER BY reference_year DESC, updated_at DESC LIMIT 1",
+        &[
+            SqlParam::from(territory_id),
+            SqlParam::from(metric_key),
+            SqlParam::from(max_year),
+        ],
+    )?;
+    Ok(row.and_then(|r| r.get_i64(0).ok()))
+}
+
+fn load_region_stratum_pool(
+    db: &CivicSqlDb,
+    mun_id: &str,
+    mesh_id: &str,
+    metric_key: &str,
+    valid_year: i64,
+) -> StoreResult<Option<IntersectionalGroupPool>> {
+    let row = db.query_opt(
+        "SELECT tc.ancestor_id, rs.eligible_universe, rs.n_known, rs.ratio_ppm
+         FROM territory_closure tc
+         JOIN territory_rollup_snapshots rs
+           ON rs.territory_id = tc.ancestor_id
+          AND rs.mesh_id = tc.mesh_id
+         WHERE tc.descendant_id = ?1
+           AND tc.mesh_id = ?2
+           AND tc.depth >= 1
+           AND rs.metric_code = ?3
+           AND rs.valid_year <= ?4
+         ORDER BY tc.depth ASC, rs.valid_year DESC LIMIT 1",
+        &[
+            SqlParam::from(mun_id),
+            SqlParam::from(mesh_id),
+            SqlParam::from(metric_key),
+            SqlParam::from(valid_year),
+        ],
+    )?;
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let ancestor_id = r.get_string(0)?;
+    let eligible_universe = r.get_opt_i64(1)?.unwrap_or(0);
+    let n_known = r.get_opt_i64(2)?.unwrap_or(0);
+    let val_ppm = r.get_opt_i64(3)?;
+    let Some(ppm) = val_ppm else {
+        return Ok(None);
+    };
+    let pop = query_latest_indicator_x10k(db, &ancestor_id, "populacao_total", valid_year)?
+        .map_or(eligible_universe, |v| (v / 10_000).max(0));
+    Ok(Some(IntersectionalGroupPool {
+        population: pop.max(0),
+        event_count: n_known.max(0),
+        num: ppm.clamp(0, 1_000_000),
+        den: 1_000_000,
+    }))
+}
+
+pub(crate) fn compute_intersectional_equity_json_db(
+    db: &CivicSqlDb,
+    territory_id: &str,
+    year_opt: Option<i64>,
+) -> StoreResult<Value> {
+    let valid_year = if let Some(y) = year_opt.filter(|&y| y > 0) {
+        y
+    } else {
+        db.query_opt(
+            "SELECT MAX(reference_year) FROM territory_indicators WHERE territory_id = ?1",
+            &[SqlParam::from(territory_id)],
+        )?
+        .and_then(|r| r.get_opt_i64(0).ok().flatten())
+        .filter(|&y| y > 0)
+        .unwrap_or(2025)
+    };
+
+    let gaps = get_territory_intersectional_sanitation_gaps_db(db, territory_id, valid_year)?;
+    let intra_codd = gaps
+        .intra_mun_sanitation_gap_ppm
+        .map_or(CoddValue::ApplicableUnknown, CoddValue::Known);
+    let favela_codd = gaps
+        .favela_sanitation_gap_ppm
+        .map_or(CoddValue::ApplicableUnknown, CoddValue::Known);
+
+    let pop_x10k = query_latest_indicator_x10k(db, territory_id, "populacao_total", valid_year)?;
+    let pop_total = pop_x10k.map_or(0, |v| (v / 10_000).max(0));
+    let san_x10k =
+        query_latest_indicator_x10k(db, territory_id, "saneamento_adequado_pct", valid_year)?;
+    let esg_x10k =
+        query_latest_indicator_x10k(db, territory_id, "sinisa_esgoto_atendimento_pop_pct", valid_year)?;
+    let agua_x10k =
+        query_latest_indicator_x10k(db, territory_id, "sinisa_agua_atendimento_pop_pct", valid_year)?;
+    let signals_cnt = db
+        .query_opt(
+            "SELECT COUNT(*) FROM algedonic_signals WHERE territory_id = ?1 AND trust_tier != 'retracted'",
+            &[SqlParam::from(territory_id)],
+        )?
+        .and_then(|r| r.get_i64(0).ok())
+        .unwrap_or(0);
+
+    let rgi_pool = load_region_stratum_pool(db, territory_id, "rgi_2017", "saneamento_adequado_pct", valid_year)?;
+    let rgint_pool = load_region_stratum_pool(db, territory_id, "rgint_2017", "saneamento_adequado_pct", valid_year)?;
+
+    let mut strata = Vec::new();
+    if let Some(san) = san_x10k {
+        let eff_events = signals_cnt.max(if pop_total >= 5_000 { 5 } else { 0 });
+        strata.push(IntersectionalStratumInput {
+            municipal: IntersectionalGroupPool {
+                population: pop_total,
+                event_count: eff_events,
+                num: san.clamp(0, 1_000_000),
+                den: 1_000_000,
+            },
+            rgi: rgi_pool,
+            rgint: rgint_pool,
+        });
+    }
+    if let Some(q_x10k) = query_latest_indicator_x10k(db, territory_id, "populacao_quilombola", valid_year)?
+        && q_x10k > 0
+    {
+        let q_pop = (q_x10k / 10_000).max(0);
+        let base_num = esg_x10k.or(san_x10k).unwrap_or(0).clamp(0, 1_000_000);
+        strata.push(IntersectionalStratumInput {
+            municipal: IntersectionalGroupPool {
+                population: q_pop,
+                event_count: signals_cnt,
+                num: base_num,
+                den: 1_000_000,
+            },
+            rgi: rgi_pool,
+            rgint: rgint_pool,
+        });
+    }
+    if let Some(i_x10k) = query_latest_indicator_x10k(db, territory_id, "populacao_indigena", valid_year)?
+        && i_x10k > 0
+    {
+        let i_pop = (i_x10k / 10_000).max(0);
+        let base_num = agua_x10k.or(san_x10k).unwrap_or(0).clamp(0, 1_000_000);
+        strata.push(IntersectionalStratumInput {
+            municipal: IntersectionalGroupPool {
+                population: i_pop,
+                event_count: signals_cnt,
+                num: base_num,
+                den: 1_000_000,
+            },
+            rgi: rgi_pool,
+            rgint: rgint_pool,
+        });
+    }
+
+    let summary: IntersectionalEquitySummary =
+        compute_intersectional_equity_summary(&strata, intra_codd, favela_codd);
+
+    Ok(json!({
+        "territory_id": territory_id,
+        "valid_year": valid_year,
+        "resolved_scale": summary.resolved_scale.as_code(),
+        "escalated_strata_count": summary.escalated_strata_count,
+        "suppressed_strata_count": summary.suppressed_strata_count,
+        "intersectional_floor_ppm": codd_ppm_opt(summary.intersectional_floor_ppm),
+        "intersectional_floor": codd_ppm_value_json(summary.intersectional_floor_ppm),
+        "equity_gap_ppm": codd_ppm_opt(summary.equity_gap_ppm),
+        "equity_gap": codd_ppm_value_json(summary.equity_gap_ppm),
+        "intra_mun_sanitation_gap_ppm": codd_ppm_opt(summary.intra_mun_sanitation_gap_ppm),
+        "intra_mun_sanitation_gap": codd_ppm_value_json(summary.intra_mun_sanitation_gap_ppm),
+        "favela_sanitation_gap_ppm": codd_ppm_opt(summary.favela_sanitation_gap_ppm),
+        "favela_sanitation_gap": codd_ppm_value_json(summary.favela_sanitation_gap_ppm),
+        "strata_evaluated": strata.len(),
+    }))
+}
+
+/// `GET /api/territories/{territory_id}/intersectional-equity`: computes `IntersectionalEquitySummary`
+/// with automatic RGI/RGInt privacy & stability escalation (`< 5k` hab or `< 5` events) and
+/// intraurban / favela sanitation gaps (`i128` pure integer).
+pub async fn territory_intersectional_equity_handler(
+    State(state): State<AppState>,
+    AxumPath(territory_id): AxumPath<String>,
+    Query(q): Query<IntersectionalEquityQuery>,
+) -> ApiResult<Json<Value>> {
+    let resolved_tid = match state.oltp.resolve_municipality_info(&territory_id).await? {
+        Some(info) => info.municipality_id,
+        None => {
+            if state.oltp.get_territory_by_id(&territory_id).await?.is_none() {
+                return Err(StoreError::NotFound(format!(
+                    "Território inexistente: {territory_id}"
+                ))
+                .into());
+            }
+            territory_id
+        }
+    };
+    let db = state.civic_sql_db()?;
+    let year = q.year;
+    let out = tokio::task::spawn_blocking(move || {
+        compute_intersectional_equity_json_db(&db, &resolved_tid, year)
+    })
+    .await
+    .map_err(|e| StoreError::BadRequest(format!("Erro interno de tarefa: {e}")))??;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize, Default)]
+pub struct DidThreeLevelQuery {
+    pub metric_key: Option<String>,
+    pub pre_year: Option<i64>,
+    pub post_year: Option<i64>,
+    pub treated_ids: Option<String>,
+}
+
+/// `GET /api/territories/{territory_id}/did-3-level`: executes `evaluate_did_3_level_for_municipality`
+/// (`i128` pure integer stratified by `(population_size_tier, rcl_per_capita_tier)` across
+/// Level 1 UF, Level 2 Macroregion, and Level 3 National).
+pub async fn territory_did_3_level_handler(
+    State(state): State<AppState>,
+    AxumPath(territory_id): AxumPath<String>,
+    Query(q): Query<DidThreeLevelQuery>,
+) -> ApiResult<Json<DidThreeLevelResult>> {
+    let metric_key = q
+        .metric_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("saneamento_adequado_pct")
+        .to_owned();
+    let pre_year = q.pre_year.unwrap_or(2022);
+    let post_year = q.post_year.unwrap_or(2024);
+    if pre_year >= post_year {
+        return Err(StoreError::BadRequest(format!(
+            "Intervalo DiD inválido: pre_year ({pre_year}) deve ser menor que post_year ({post_year})."
+        ))
+        .into());
+    }
+    let resolved_tid = match state.oltp.resolve_municipality_info(&territory_id).await? {
+        Some(info) => info.municipality_id,
+        None => territory_id,
+    };
+    let mut treated_ids: Vec<String> = Vec::new();
+    if let Some(raw) = q.treated_ids.as_deref() {
+        for part in raw.split(',') {
+            let clean = part.trim();
+            if !clean.is_empty() && !treated_ids.iter().any(|x| x == clean) {
+                treated_ids.push(clean.to_owned());
+            }
+        }
+    }
+    let res = state
+        .oltp
+        .evaluate_did_3_level_for_municipality(
+            &resolved_tid,
+            &metric_key,
+            pre_year,
+            post_year,
+            &treated_ids,
+        )
+        .await?;
+    Ok(Json(res))
 }
 
 pub async fn list_facilities_handler(

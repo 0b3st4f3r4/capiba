@@ -180,6 +180,18 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             get(territories::territory_provenance_handler),
         )
         .route(
+            "/api/territories/{territory_id}/contracted-subjects",
+            get(territories::territory_contracted_subjects_handler),
+        )
+        .route(
+            "/api/territories/{territory_id}/intersectional-equity",
+            get(territories::territory_intersectional_equity_handler),
+        )
+        .route(
+            "/api/territories/{territory_id}/did-3-level",
+            get(territories::territory_did_3_level_handler),
+        )
+        .route(
             "/api/territories/{territory_id}/geojson",
             get(territories::territory_geojson_handler),
         )
@@ -275,6 +287,10 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             get(reputation::reputation_rankings_handler),
         )
         .route(
+            "/api/reputation/regulatory-inertia",
+            get(reputation::regulatory_inertia_handler),
+        )
+        .route(
             "/api/reputation/{entity_type}/{entity_id}",
             get(reputation::reputation_profile_handler),
         )
@@ -292,6 +308,14 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         .route(
             "/api/capital/equivocations",
             get(capital::capital_equivocations_handler),
+        )
+        .route(
+            "/api/capital/fiscal-flows",
+            get(capital::capital_fiscal_flows_handler),
+        )
+        .route(
+            "/api/capital/clientelism-risk",
+            get(capital::capital_clientelism_risk_handler),
         )
         .route(
             "/api/capital/forensic-pack/{territory_id}",
@@ -336,6 +360,10 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         .route(
             "/api/lakehouse/diagnostics",
             get(lakehouse::lakehouse_diagnostics_handler),
+        )
+        .route(
+            "/api/lakehouse/graph/regional-overlap",
+            get(lakehouse::lakehouse_regional_overlap_handler),
         )
         .route(
             "/api/lakehouse/graph/{entity_kind}/{entity_id}",

@@ -8,12 +8,14 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use capiba_core::sha256::{sha256, sha256_hex};
 use capiba_federation::{
-    CeremonyKey, CustodyHeads, FederatedCheckpointEnvelope, FederationError, FrostRound1Request,
+    CeremonyKey, CheckpointGovernanceKind, CustodyHeads, FROST_QUOTA_COMMITTEE_SIZE,
+    FROST_QUOTA_THRESHOLD, FederatedCheckpointEnvelope, FederationError, FrostRound1Request,
     FrostRound1Response, FrostRound2Request, FrostRound2Response, GuardianEpochState,
-    GuardianNodeInfo, SuperCheckpointEnvelope, aggregate_and_verify_super_checkpoint,
-    build_frost_signing_package, ceremony_attempt_key, guardian_frost_round1,
-    guardian_frost_round2, run_distributed_dkg_epoch, verify_federated_checkpoint,
-    verify_super_checkpoint,
+    GuardianNodeInfo, QuotaCommitteeRoster, QuorumEvaluationSummary, SeatRole,
+    SuperCheckpointEnvelope, aggregate_and_verify_super_checkpoint, build_frost_signing_package,
+    ceremony_attempt_key, guardian_frost_round1, guardian_frost_round2, run_distributed_dkg_epoch,
+    run_distributed_dkg_epoch_with_quotas, verify_federated_checkpoint, verify_super_checkpoint,
+    verify_super_checkpoint_with_quotas,
 };
 use capiba_store::error::StoreError;
 use serde::Deserialize;
@@ -111,8 +113,12 @@ pub async fn frost_ceremony_handler(
     let attempt_key = ceremony_attempt_key(&assembly_id, &ucan_cid);
 
     let fed_stage1 = Arc::clone(&state.federation);
-    let req_threshold = req.threshold;
-    let req_total_signers = req.total_signers;
+    let req_threshold = req
+        .threshold
+        .or_else(|| req.quota_committee.as_ref().map(|c| c.threshold));
+    let req_total_signers = req
+        .total_signers
+        .or_else(|| req.quota_committee.as_ref().map(|c| c.total_signers));
     let req_attempt = req.attempt;
     let (threshold, total, attempt) =
         tokio::task::spawn_blocking(move || -> ApiResult<(u16, u16, u64)> {
@@ -173,6 +179,49 @@ pub async fn frost_ceremony_handler(
         key: (assembly_id, ucan_cid, attempt),
     };
 
+    let is_quota_committee = req.quota_committee.is_some()
+        || (threshold == FROST_QUOTA_THRESHOLD
+            && usize::from(total) == FROST_QUOTA_COMMITTEE_SIZE);
+    let quota_plan = if is_quota_committee {
+        let committee = req.quota_committee.ok_or_else(|| {
+            ApiError(StoreError::BadRequest(String::from(
+                "Cerimônia FROST 12-de-20 exige quota_committee validado (§8.2).",
+            )))
+        })?;
+        if threshold != FROST_QUOTA_THRESHOLD
+            || usize::from(total) != FROST_QUOTA_COMMITTEE_SIZE
+        {
+            return Err(ApiError(StoreError::BadRequest(String::from(
+                "Comitê com cotas geopolíticas §8.2 exige exatamente threshold=12 e total_signers=20.",
+            ))));
+        }
+        committee.validate().map_err(ApiError::from)?;
+        let base_signers: Vec<u16> = match req.participating_signers {
+            Some(ref s) => s.clone(),
+            None => {
+                let mut primaries: Vec<u16> = committee
+                    .seats
+                    .iter()
+                    .filter(|s| s.seat_role == SeatRole::Primary)
+                    .map(|s| s.guardian.frost_identifier)
+                    .collect();
+                primaries.sort_unstable();
+                committee
+                    .resolve_effective_signers(&primaries, &req.intra_macroregion_substitutions)
+                    .map_err(ApiError::from)?
+            }
+        };
+        let kind = req
+            .checkpoint_kind
+            .unwrap_or(CheckpointGovernanceKind::Routine);
+        let _ = committee
+            .evaluate_signing_quorum(&base_signers, &req.intra_macroregion_substitutions, kind)
+            .map_err(ApiError::from)?;
+        Some((committee, base_signers, req.intra_macroregion_substitutions, kind))
+    } else {
+        None
+    };
+
     let cp = state
         .oltp
         .create_frost_checkpoint(
@@ -204,20 +253,40 @@ pub async fn frost_ceremony_handler(
                 attempt,
             };
             let now_ts = unix_now_secs();
-            let envelope = FederatedCheckpointEnvelope::seal_and_sign_local(
-                &cp_id_s3,
-                &scope_s3,
-                &merkle_root_s3,
-                u64::try_from(seq_end_s3.max(0)).unwrap_or(0),
-                now_ts,
-                now_ts,
-                threshold,
-                total,
-                &rt.custody_ledger,
-                ceremony_key,
-                &rt.pqc_seed,
-            )
-            .map_err(federation_err_to_store)?;
+            let seq_u64 = u64::try_from(seq_end_s3.max(0)).unwrap_or(0);
+            let envelope = if let Some((committee, signers, subs, kind)) = quota_plan {
+                FederatedCheckpointEnvelope::seal_and_sign_with_quota(
+                    &cp_id_s3,
+                    &scope_s3,
+                    &merkle_root_s3,
+                    seq_u64,
+                    now_ts,
+                    now_ts,
+                    &committee,
+                    &signers,
+                    &subs,
+                    kind,
+                    &rt.custody_ledger,
+                    ceremony_key,
+                    &rt.pqc_seed,
+                )
+                .map_err(federation_err_to_store)?
+            } else {
+                FederatedCheckpointEnvelope::seal_and_sign_local(
+                    &cp_id_s3,
+                    &scope_s3,
+                    &merkle_root_s3,
+                    seq_u64,
+                    now_ts,
+                    now_ts,
+                    threshold,
+                    total,
+                    &rt.custody_ledger,
+                    ceremony_key,
+                    &rt.pqc_seed,
+                )
+                .map_err(federation_err_to_store)?
+            };
             verify_federated_checkpoint(&envelope).map_err(federation_err_to_store)?;
             let _ = rt
                 .custody_ledger
@@ -237,12 +306,18 @@ pub async fn frost_ceremony_handler(
     drop(_in_flight_guard);
 
     let ver = state.oltp.verify_full_chain().await?;
+    let dkg_committee_root_sha256 = envelope.dkg_committee_root_sha256.clone();
+    let committee_quota_sha256 = envelope.committee_quota_sha256.clone();
+    let quota_validated = envelope.quota_attestation.is_some();
 
     Ok((
         StatusCode::CREATED,
         Json(json!({
             "envelope": envelope,
             "envelope_verified": true,
+            "quota_validated": quota_validated,
+            "dkg_committee_root_sha256": dkg_committee_root_sha256,
+            "committee_quota_sha256": committee_quota_sha256,
             "checkpoint": cp,
             "ledger_verification": {
                 "valid": ver.valid,
@@ -271,11 +346,13 @@ pub struct FrostDkgInitApiReq {
     #[serde(default)]
     pub include_per_guardian_states: bool,
     pub epoch_state: Option<GuardianEpochState>,
+    pub quota_committee: Option<QuotaCommitteeRoster>,
 }
 
 /// `POST /api/federation/frost/dkg/init` (protected by mTLS):
 /// initializes and seals FROST DKG keys for an epoch (`GUARDIAN_EPOCH_KEYS`) or provisions
-/// a received `GuardianEpochState`.
+/// a received `GuardianEpochState`. Supports §8.2 `12-of-20` [`QuotaCommitteeRoster`] validation
+/// emitting `dkg_committee_root_sha256` and `committee_quota_sha256`.
 pub async fn frost_dkg_init_handler(
     State(state): State<AppState>,
     OptionalPeerIp(peer_ip): OptionalPeerIp,
@@ -305,26 +382,56 @@ pub async fn frost_dkg_init_handler(
             }));
         }
 
-        let epoch = req.epoch.ok_or_else(|| {
-            ApiError(StoreError::BadRequest(String::from(
-                "epoch obrigatório para run_distributed_dkg_epoch.",
-            )))
-        })?;
-        let threshold = req.threshold.unwrap_or(rt.frost_threshold);
         let seed_opt = match req.deterministic_seed_hex.as_deref() {
             Some(h) if !h.trim().is_empty() => Some(decode_hex_32_store(h, "deterministic_seed_hex")?),
             _ => None,
         };
         let persist_ledger = req.local_guardian_id.map(|_| rt.custody_ledger.as_ref());
-        let result = run_distributed_dkg_epoch(
-            epoch,
-            threshold,
-            &req.guardians,
-            req.local_guardian_id,
-            persist_ledger,
-            seed_opt,
-        )
-        .map_err(ApiError::from)?;
+
+        let (result, dkg_committee_root_sha256, committee_quota_sha256) =
+            if let Some(committee) = req.quota_committee {
+                if let Some(ep) = req.epoch
+                    && ep != committee.epoch
+                {
+                    return Err(ApiError(StoreError::BadRequest(format!(
+                        "epoch ({ep}) diverge de quota_committee.epoch ({}).",
+                        committee.epoch
+                    ))));
+                }
+                if let Some(th) = req.threshold
+                    && th != committee.threshold
+                {
+                    return Err(ApiError(StoreError::BadRequest(format!(
+                        "threshold ({th}) diverge de quota_committee.threshold ({}).",
+                        committee.threshold
+                    ))));
+                }
+                let (res, dkg_root, quota_sha) = run_distributed_dkg_epoch_with_quotas(
+                    &committee,
+                    req.local_guardian_id,
+                    persist_ledger,
+                    seed_opt,
+                )
+                .map_err(ApiError::from)?;
+                (res, Some(dkg_root), Some(quota_sha))
+            } else {
+                let epoch = req.epoch.ok_or_else(|| {
+                    ApiError(StoreError::BadRequest(String::from(
+                        "epoch obrigatório para run_distributed_dkg_epoch.",
+                    )))
+                })?;
+                let threshold = req.threshold.unwrap_or(rt.frost_threshold);
+                let res = run_distributed_dkg_epoch(
+                    epoch,
+                    threshold,
+                    &req.guardians,
+                    req.local_guardian_id,
+                    persist_ledger,
+                    seed_opt,
+                )
+                .map_err(ApiError::from)?;
+                (res, None, None)
+            };
 
         let mut val = json!({
             "epoch": result.epoch,
@@ -334,6 +441,8 @@ pub async fn frost_dkg_init_handler(
             "public_key_package_hex": result.public_key_package_hex,
             "guardians": result.guardians,
             "persisted_guardian_id": req.local_guardian_id,
+            "dkg_committee_root_sha256": dkg_committee_root_sha256,
+            "committee_quota_sha256": committee_quota_sha256,
             "mtls_peer": peer,
         });
         if req.include_per_guardian_states
@@ -428,10 +537,27 @@ pub struct SuperCheckpointApiReq {
     #[serde(default)]
     pub round2_responses: Vec<FrostRound2Response>,
     pub envelope: Option<SuperCheckpointEnvelope>,
+    pub quota_committee: Option<QuotaCommitteeRoster>,
+    pub dkg_committee_root_sha256: Option<String>,
+    pub committee_quota_sha256: Option<String>,
+    #[serde(default)]
+    pub intra_macroregion_substitutions: Vec<(u16, u16)>,
+    pub checkpoint_kind: Option<CheckpointGovernanceKind>,
+}
+
+fn quorum_summary_json(s: &QuorumEvaluationSummary) -> Value {
+    json!({
+        "signer_count": s.signer_count,
+        "macroregion_count": s.macroregion_count,
+        "interior_signer_count": s.interior_signer_count,
+        "non_oversight_signer_count": s.non_oversight_signer_count,
+        "minority_class_count": s.minority_class_count,
+    })
 }
 
 /// `POST /api/federation/frost/super-checkpoint` (protected by mTLS):
-/// - If `envelope` is provided: strictly verifies `SuperCheckpointEnvelope` (`FROST t-of-n` + `>= t` `ML-DSA-65`).
+/// - If `envelope` is provided: strictly verifies `SuperCheckpointEnvelope` (`FROST t-of-n` + `>= t` `ML-DSA-65`,
+///   and §8.2 `verify_super_checkpoint_with_quotas` when `12-of-20` or `quota_committee` is supplied).
 /// - If `draft` + `round1_responses` + `round2_responses` are provided: aggregates and verifies `SuperCheckpointEnvelope`.
 /// - Otherwise: seals draft onto `CONTROL_TAPE` (`prepare_draft`) and returns `draft` + `canonical_message_hex`.
 pub async fn frost_super_checkpoint_handler(
@@ -457,12 +583,57 @@ pub async fn frost_super_checkpoint_handler(
                         envelope.epoch
                     )))
                 })?;
+            let requires_quotas = req.quota_committee.is_some()
+                || (envelope.threshold == FROST_QUOTA_THRESHOLD
+                    && usize::from(envelope.total_signers) == FROST_QUOTA_COMMITTEE_SIZE);
+            if requires_quotas {
+                let committee = req.quota_committee.ok_or_else(|| {
+                    ApiError(StoreError::BadRequest(String::from(
+                        "SuperCheckpoint 12-de-20 exige quota_committee para verificação §8.2.",
+                    )))
+                })?;
+                let dkg_root = req.dkg_committee_root_sha256.ok_or_else(|| {
+                    ApiError(StoreError::BadRequest(String::from(
+                        "SuperCheckpoint 12-de-20 exige dkg_committee_root_sha256.",
+                    )))
+                })?;
+                let quota_sha = req.committee_quota_sha256.ok_or_else(|| {
+                    ApiError(StoreError::BadRequest(String::from(
+                        "SuperCheckpoint 12-de-20 exige committee_quota_sha256.",
+                    )))
+                })?;
+                let summary = verify_super_checkpoint_with_quotas(
+                    &envelope,
+                    &epoch_state,
+                    &committee,
+                    &dkg_root,
+                    &quota_sha,
+                    &req.intra_macroregion_substitutions,
+                    req.checkpoint_kind
+                        .unwrap_or(CheckpointGovernanceKind::Routine),
+                )
+                .map_err(ApiError::from)?;
+                return Ok((
+                    StatusCode::OK,
+                    json!({
+                        "phase": "verified",
+                        "verified": true,
+                        "quota_verified": true,
+                        "dkg_committee_root_sha256": dkg_root,
+                        "committee_quota_sha256": quota_sha,
+                        "quota_summary": quorum_summary_json(&summary),
+                        "envelope": envelope,
+                        "mtls_peer": peer,
+                    }),
+                ));
+            }
             verify_super_checkpoint(&envelope, &epoch_state).map_err(ApiError::from)?;
             return Ok((
                 StatusCode::OK,
                 json!({
                     "phase": "verified",
                     "verified": true,
+                    "quota_verified": false,
                     "envelope": envelope,
                     "mtls_peer": peer,
                 }),
@@ -492,6 +663,50 @@ pub async fn frost_super_checkpoint_handler(
                 Some(rt.custody_ledger.as_ref()),
             )
             .map_err(ApiError::from)?;
+
+            let requires_quotas = req.quota_committee.is_some()
+                || (finalized.threshold == FROST_QUOTA_THRESHOLD
+                    && usize::from(finalized.total_signers) == FROST_QUOTA_COMMITTEE_SIZE);
+            let (quota_verified, dkg_root_opt, quota_sha_opt, quota_summary_opt) =
+                if requires_quotas {
+                    let committee = req.quota_committee.ok_or_else(|| {
+                        ApiError(StoreError::BadRequest(String::from(
+                            "Finalização 12-de-20 exige quota_committee para verificação §8.2.",
+                        )))
+                    })?;
+                    let dkg_root = match req.dkg_committee_root_sha256 {
+                        Some(r) => r,
+                        None => committee
+                            .dkg_committee_root_sha256(&epoch_state.group_verifying_key_hex)
+                            .map_err(ApiError::from)?,
+                    };
+                    let quota_sha = match req.committee_quota_sha256 {
+                        Some(q) => q,
+                        None => committee
+                            .committee_quota_sha256()
+                            .map_err(ApiError::from)?,
+                    };
+                    let summary = verify_super_checkpoint_with_quotas(
+                        &finalized,
+                        &epoch_state,
+                        &committee,
+                        &dkg_root,
+                        &quota_sha,
+                        &req.intra_macroregion_substitutions,
+                        req.checkpoint_kind
+                            .unwrap_or(CheckpointGovernanceKind::Routine),
+                    )
+                    .map_err(ApiError::from)?;
+                    (
+                        true,
+                        Some(dkg_root),
+                        Some(quota_sha),
+                        Some(quorum_summary_json(&summary)),
+                    )
+                } else {
+                    (false, None, None, None)
+                };
+
             rt.metrics
                 .redb_checkpoints_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -500,6 +715,10 @@ pub async fn frost_super_checkpoint_handler(
                 json!({
                     "phase": "finalized",
                     "verified": true,
+                    "quota_verified": quota_verified,
+                    "dkg_committee_root_sha256": dkg_root_opt,
+                    "committee_quota_sha256": quota_sha_opt,
+                    "quota_summary": quota_summary_opt,
                     "envelope": finalized,
                     "mtls_peer": peer,
                 }),
@@ -518,6 +737,27 @@ pub async fn frost_super_checkpoint_handler(
                     "Época FROST {epoch} não provisionada na custódia local."
                 )))
             })?;
+
+        let (dkg_root_opt, quota_sha_opt) = if let Some(committee) = req.quota_committee {
+            committee.validate().map_err(ApiError::from)?;
+            if committee.epoch != epoch_state.epoch
+                || committee.threshold != epoch_state.threshold
+                || committee.total_signers != epoch_state.total_signers
+            {
+                return Err(ApiError(StoreError::BadRequest(String::from(
+                    "quota_committee diverge da época/threshold/total_signers provisionados.",
+                ))));
+            }
+            let dkg_root = committee
+                .dkg_committee_root_sha256(&epoch_state.group_verifying_key_hex)
+                .map_err(ApiError::from)?;
+            let quota_sha = committee
+                .committee_quota_sha256()
+                .map_err(ApiError::from)?;
+            (Some(dkg_root), Some(quota_sha))
+        } else {
+            (None, None)
+        };
 
         let now_ts = unix_now_secs();
         let valid_ts = req.valid_ts.unwrap_or(now_ts);
@@ -609,6 +849,8 @@ pub async fn frost_super_checkpoint_handler(
                     "draft": draft,
                     "canonical_message_hex": canonical_message_hex,
                     "signing_package_hex": signing_package_hex,
+                    "dkg_committee_root_sha256": dkg_root_opt,
+                    "committee_quota_sha256": quota_sha_opt,
                     "mtls_peer": peer,
                 }),
             ));
@@ -620,6 +862,8 @@ pub async fn frost_super_checkpoint_handler(
                 "phase": "draft",
                 "draft": draft,
                 "canonical_message_hex": canonical_message_hex,
+                "dkg_committee_root_sha256": dkg_root_opt,
+                "committee_quota_sha256": quota_sha_opt,
                 "mtls_peer": peer,
             }),
         ))

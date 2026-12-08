@@ -545,3 +545,364 @@ async fn evo_c04_peaceful_fork_reproducible_boot_without_origin_identity_vault()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn phase2_frost_12_of_20_quotas_dkg_ceremony_and_super_checkpoint_http() {
+    use capiba_federation::{
+        AntiSybilDossier, CheckpointGovernanceKind, FrostRound1Request, FrostRound2Request,
+        GuardianClass, MacroRegion, QuotaCommitteeRoster, QuotaGuardianSeat, RegionalAttestation,
+        SeatGeography, SeatRole, SingleUseNonceStore, SuperCheckpointEnvelope,
+        SybilAffiliationRecord, build_frost_signing_package, guardian_frost_round1,
+        guardian_frost_round2,
+    };
+    use capiba_store::pqc::HybridKeypair;
+
+    let tmp = std::env::temp_dir().join(format!("capiba_api_p2_frost20_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let db_path = tmp.join("fed20.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    let op_sk = SigningKey::from_bytes(&[88_u8; 32]);
+    let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+    let mut state = AppState::new(
+        db_path,
+        static_dir,
+        web_dir,
+        String::from("p2-frost20-salt"),
+        "p2-frost20-seed",
+    )
+    .expect("state");
+    state.operator_public_keys_hex = vec![op_pk_hex];
+    let app = create_router(state);
+
+    let epoch = 12_u64;
+    let published_ts = 1_700_000_000_u64;
+    let activation_ts = published_ts + 15 * 86_400 + 1;
+    let att_sk1 = SigningKey::from_bytes(&[91_u8; 32]);
+    let att_sk2 = SigningKey::from_bytes(&[92_u8; 32]);
+    let mut seats = Vec::with_capacity(20);
+    let mut pqc_seeds = std::collections::HashMap::new();
+
+    for r_idx in 0..5_usize {
+        let region = MacroRegion::ALL[r_idx];
+        let uf = match region {
+            MacroRegion::N => "PA",
+            MacroRegion::NE => "PE",
+            MacroRegion::CO => "GO",
+            MacroRegion::SE => "MG",
+            MacroRegion::S => "RS",
+        };
+        for slot in 0..4_usize {
+            let id = (r_idx * 4 + slot + 1) as u16;
+            let role = if slot < 3 {
+                SeatRole::Primary
+            } else {
+                SeatRole::Alternate
+            };
+            let geo = if slot == 0 {
+                SeatGeography::CapitalOrMetro {
+                    metropolitan_region_id: format!("RM-{uf}"),
+                }
+            } else {
+                SeatGeography::Interior {
+                    municipality_code: format!("26000{id:02}"),
+                }
+            };
+            let class = match slot {
+                0 if r_idx == 4 => GuardianClass::TraditionalPeople,
+                0 => GuardianClass::OversightOrUnion,
+                1 => GuardianClass::TraditionalPeople,
+                2 => GuardianClass::TerritorialMovement,
+                _ => GuardianClass::InteriorUniversity,
+            };
+            let node_id = format!("guardian-{id:02}");
+            let ed_sk = SigningKey::from_bytes(&[(100 + id) as u8; 32]);
+            let ed_pk_hex = hex::encode(ed_sk.verifying_key().to_bytes());
+            let seat_seed = format!("p2-seat-{id}");
+            let hybrid = HybridKeypair::from_seed_material(&seat_seed).expect("hybrid keypair");
+            let ml_pk_hex = hybrid.public_key_info().ml_dsa_65_public_key_hex;
+            let pqc_seed = hmac_sha256(seat_seed.as_bytes(), b"capiba:ml-dsa-65:v1");
+            pqc_seeds.insert(id, pqc_seed);
+
+            let cnpj_root = format!("{:08}", 10_000_000 + u32::from(id));
+            let cnpj = format!("{cnpj_root}000199");
+            let att1 = RegionalAttestation::sign(
+                epoch,
+                id,
+                &node_id,
+                region,
+                &cnpj,
+                "org-att-1",
+                &att_sk1,
+            );
+            let att2 = RegionalAttestation::sign(
+                epoch,
+                id,
+                &node_id,
+                region,
+                &cnpj,
+                "org-att-2",
+                &att_sk2,
+            );
+
+            seats.push(QuotaGuardianSeat {
+                guardian: GuardianNodeInfo {
+                    node_id,
+                    frost_identifier: id,
+                    endpoint_url: format!("https://guardian-{id:02}.capiba.example"),
+                    ed25519_public_key_hex: ed_pk_hex,
+                    ml_dsa_65_public_key_hex: Some(ml_pk_hex),
+                    region_uf: Some(uf.to_owned()),
+                    active: true,
+                },
+                macro_region: region,
+                seat_role: role,
+                geography: geo,
+                guardian_class: class,
+                anti_sybil: AntiSybilDossier {
+                    entity_cnpj: cnpj,
+                    continuous_activity_months: 36,
+                    dormant_cnpj: false,
+                    officers: vec![SybilAffiliationRecord::current(format!("off-{id}"))],
+                    accountants: vec![SybilAffiliationRecord::current(format!("acc-{id}"))],
+                    addresses: vec![SybilAffiliationRecord::current(format!("addr-{id}"))],
+                    asns: vec![SybilAffiliationRecord::current(format!("AS645{id:02}"))],
+                    regional_attestations: vec![att1, att2],
+                },
+            });
+        }
+    }
+
+    let committee = QuotaCommitteeRoster {
+        epoch,
+        threshold: 12,
+        total_signers: 20,
+        published_ts,
+        activation_ts,
+        challenges: Vec::new(),
+        seats,
+    };
+
+    // 1. DKG init with 12-of-20 quota committee
+    let (st_dkg, _, dkg_res) = send(
+        &app,
+        Method::POST,
+        "/api/federation/frost/dkg/init",
+        &[],
+        Some(json!({
+            "epoch": epoch,
+            "threshold": 12,
+            "local_guardian_id": 1,
+            "deterministic_seed_hex": hex::encode([7_u8; 32]),
+            "include_per_guardian_states": true,
+            "quota_committee": committee,
+        })),
+    )
+    .await;
+    assert_eq!(st_dkg, StatusCode::CREATED, "dkg init 12-of-20 failed: {dkg_res}");
+    assert_eq!(dkg_res["threshold"], 12);
+    assert_eq!(dkg_res["total_signers"], 20);
+    let dkg_root = dkg_res["dkg_committee_root_sha256"]
+        .as_str()
+        .expect("dkg_committee_root_sha256")
+        .to_owned();
+    let quota_sha = dkg_res["committee_quota_sha256"]
+        .as_str()
+        .expect("committee_quota_sha256")
+        .to_owned();
+
+    // 2. FROST ceremony with QuotaCommitteeRoster (intra-macroregion substitution: seat 1 replaced by alternate 4)
+    let n_cer = "frost-quota-1";
+    let msg_cer = format!("capiba:federation:frost:v1|BR|ipfs://quota-anchor|{n_cer}");
+    let (pk_h, sig_h) = sign_op_headers(&op_sk, &msg_cer);
+    let (st_cer, _, cer_res) = send(
+        &app,
+        Method::POST,
+        "/api/federation/frost/ceremony",
+        &[
+            ("x-capiba-operator-pubkey", &pk_h),
+            ("x-capiba-operator-sig", &sig_h),
+            ("x-capiba-nonce", n_cer),
+        ],
+        Some(json!({
+            "territory_scope": "BR",
+            "checkpoint_id": "cp-frost-12of20-1",
+            "external_anchor_ref": "ipfs://quota-anchor",
+            "threshold": 12,
+            "total_signers": 20,
+            "assembly_id_hex": hex::encode([0x11_u8; 32]),
+            "ucan_cid_hex": hex::encode([0x22_u8; 32]),
+            "attempt": 1,
+            "quota_committee": committee,
+            "intra_macroregion_substitutions": [[1, 4]],
+            "checkpoint_kind": "Routine",
+        })),
+    )
+    .await;
+    assert_eq!(st_cer, StatusCode::CREATED, "ceremony 12-of-20 failed: {cer_res}");
+    assert_eq!(cer_res["quota_validated"], true);
+    let cer_gvk = cer_res["envelope"]["frost_group_verifying_key_hex"]
+        .as_str()
+        .expect("ceremony frost_group_verifying_key_hex");
+    assert_eq!(
+        cer_res["dkg_committee_root_sha256"],
+        committee
+            .dkg_committee_root_sha256(cer_gvk)
+            .expect("ceremony dkg root")
+    );
+    assert_eq!(cer_res["committee_quota_sha256"], quota_sha);
+    assert_eq!(cer_res["envelope"]["threshold"], 12);
+    assert_eq!(cer_res["envelope"]["total_signers"], 20);
+
+    // 3. SuperCheckpoint prepare -> round1/round2 -> aggregate -> verify_super_checkpoint_with_quotas
+    let sc_asm_hex = hex::encode([0x33_u8; 32]);
+    let sc_ucan_hex = hex::encode([0x44_u8; 32]);
+    let (st_prep, _, prep_res) = send(
+        &app,
+        Method::POST,
+        "/api/federation/frost/super-checkpoint",
+        &[],
+        Some(json!({
+            "checkpoint_id": "sc-12of20-1",
+            "epoch": epoch,
+            "territory_scope": "BR",
+            "ledger_seq": 5,
+            "valid_ts": 1_700_000_500_u64,
+            "tx_ts": 1_700_000_500_u64,
+            "assembly_id_hex": sc_asm_hex,
+            "ucan_cid_hex": sc_ucan_hex,
+            "attempt": 1,
+        })),
+    )
+    .await;
+    assert_eq!(st_prep, StatusCode::OK, "prepare super-checkpoint failed: {prep_res}");
+    let draft: SuperCheckpointEnvelope =
+        serde_json::from_value(prep_res["draft"].clone()).expect("draft envelope");
+
+    let guardian_states: std::collections::BTreeMap<u16, capiba_federation::GuardianEpochState> =
+        serde_json::from_value(dkg_res["per_guardian_states"].clone()).expect("per_guardian_states");
+    let effective_signers = committee
+        .resolve_effective_signers(
+            &[1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 18, 19],
+            &[(1, 4)],
+        )
+        .expect("resolve signers with intra-macroregion substitution");
+    assert!(effective_signers.contains(&4));
+    assert!(!effective_signers.contains(&1));
+
+    let msg_bytes = draft.canonical_message();
+    let msg_hex = hex::encode(&msg_bytes);
+    let mut g_stores = Vec::new();
+    let mut r1_resps = Vec::new();
+    for &sid in &effective_signers {
+        let gs = guardian_states.get(&sid).expect("guardian state");
+        let g_custody = CustodyLedger::open_with_key(
+            tmp.join(format!("g_{sid}.redb")),
+            [sid as u8; 32],
+        )
+        .expect("custody");
+        gs.save_to_custody(&g_custody).expect("save guardian epoch");
+        let mut g_nonces = SingleUseNonceStore::new();
+        let r1 = guardian_frost_round1(
+            &FrostRound1Request {
+                epoch,
+                ceremony_id_hex: draft.ceremony_id_hex.clone(),
+                assembly_id_hex: sc_asm_hex.clone(),
+                ucan_cid_hex: sc_ucan_hex.clone(),
+                attempt: 1,
+                guardian_id: sid,
+            },
+            &g_custody,
+            &mut g_nonces,
+        )
+        .expect("frost round1");
+        g_stores.push((sid, g_custody, g_nonces));
+        r1_resps.push(r1);
+    }
+
+    let (_, pkg_hex) = build_frost_signing_package(&r1_resps, &msg_bytes).expect("signing pkg");
+    let mut r2_resps = Vec::new();
+    for (sid, g_custody, mut g_nonces) in g_stores {
+        let pqc_seed = pqc_seeds.get(&sid).expect("pqc_seed");
+        let r2 = guardian_frost_round2(
+            &FrostRound2Request {
+                epoch,
+                ceremony_id_hex: draft.ceremony_id_hex.clone(),
+                assembly_id_hex: sc_asm_hex.clone(),
+                ucan_cid_hex: sc_ucan_hex.clone(),
+                attempt: 1,
+                guardian_id: sid,
+                message_hex: msg_hex.clone(),
+                signing_package_hex: pkg_hex.clone(),
+            },
+            &g_custody,
+            &mut g_nonces,
+            pqc_seed,
+        )
+        .expect("frost round2");
+        r2_resps.push(r2);
+    }
+
+    let (st_agg, _, agg_res) = send(
+        &app,
+        Method::POST,
+        "/api/federation/frost/super-checkpoint",
+        &[],
+        Some(json!({
+            "draft": draft,
+            "round1_responses": r1_resps,
+            "round2_responses": r2_resps,
+            "quota_committee": committee,
+            "dkg_committee_root_sha256": dkg_root,
+            "committee_quota_sha256": quota_sha,
+            "intra_macroregion_substitutions": [[1, 4]],
+            "checkpoint_kind": CheckpointGovernanceKind::Routine,
+        })),
+    )
+    .await;
+    assert_eq!(st_agg, StatusCode::CREATED, "aggregate super-checkpoint failed: {agg_res}");
+    assert_eq!(agg_res["quota_verified"], true);
+    assert_eq!(agg_res["quota_summary"]["macroregion_count"], 5);
+    let sealed_env = agg_res["envelope"].clone();
+
+    // 4. Verify super-checkpoint succeeds with matching hashes and fails on tampered committee_quota_sha256
+    let (st_ver, _, ver_res) = send(
+        &app,
+        Method::POST,
+        "/api/federation/frost/super-checkpoint",
+        &[],
+        Some(json!({
+            "envelope": sealed_env,
+            "quota_committee": committee,
+            "dkg_committee_root_sha256": dkg_root,
+            "committee_quota_sha256": quota_sha,
+            "intra_macroregion_substitutions": [[1, 4]],
+            "checkpoint_kind": "Routine",
+        })),
+    )
+    .await;
+    assert_eq!(st_ver, StatusCode::OK, "verify super-checkpoint failed: {ver_res}");
+    assert_eq!(ver_res["verified"], true);
+    assert_eq!(ver_res["quota_verified"], true);
+
+    let (st_bad, _, _) = send(
+        &app,
+        Method::POST,
+        "/api/federation/frost/super-checkpoint",
+        &[],
+        Some(json!({
+            "envelope": agg_res["envelope"],
+            "quota_committee": committee,
+            "dkg_committee_root_sha256": dkg_root,
+            "committee_quota_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "intra_macroregion_substitutions": [[1, 4]],
+        })),
+    )
+    .await;
+    assert!(st_bad.is_client_error(), "tampered quota digest must be rejected: {st_bad}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+

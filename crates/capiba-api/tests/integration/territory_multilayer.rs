@@ -301,3 +301,211 @@ async fn enrich_real_jatauba_local_db() {
         res["features"].as_array().map(|a| a.len()).unwrap_or(0),
     );
 }
+
+#[tokio::test]
+async fn phase2_contracted_subjects_intersectional_equity_and_did_3_level_http() {
+    let tmp = std::env::temp_dir().join(format!("capiba_p2_terr_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("p2_terr.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    capiba_etl::run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    {
+        let conn = open_connection(&db_path).expect("open db");
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO policy_domains (code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description) VALUES
+                ('saneamento', 'Saneamento', '17', '512', 1, 'Saneamento');
+             INSERT OR IGNORE INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                ('br-ba', 'br', 'state', 'Bahia', '29', '{\"uf\":\"BA\"}', '2026-12-08T00:00:00Z'),
+                ('br-pe-small', 'br-pe', 'municipality', 'Itamaracá Teste', '2607604', '{\"uf\":\"PE\"}', '2026-12-08T00:00:00Z'),
+                ('rgi-pe-1', 'br-pe', 'immediate_region', 'RGI Teste PE', NULL, '{\"uf\":\"PE\"}', '2026-12-08T00:00:00Z'),
+                ('br-pe-ctrl1', 'br-pe', 'municipality', 'Ctrl PE 1', '2600104', '{\"uf\":\"PE\"}', '2026-12-08T00:00:00Z'),
+                ('br-pe-ctrl2', 'br-pe', 'municipality', 'Ctrl PE 2', '2600203', '{\"uf\":\"PE\"}', '2026-12-08T00:00:00Z'),
+                ('br-ba-ctrl1', 'br-ba', 'municipality', 'Ctrl BA 1', '2900108', '{\"uf\":\"BA\"}', '2026-12-08T00:00:00Z');
+             INSERT OR IGNORE INTO territory_meshes (mesh_id, mesh_kind, vintage_year, valid_from, is_exact_partition, source_name, created_at) VALUES
+                ('rgi_2017', 'rgi_2017', 2017, '2017-01-01', 1, 'IBGE', '2026-12-08T00:00:00Z');
+             INSERT OR IGNORE INTO territory_closure (mesh_id, ancestor_id, descendant_id, depth) VALUES
+                ('rgi_2017', 'rgi-pe-1', 'br-pe-small', 1);
+             INSERT OR IGNORE INTO territory_rollup_snapshots (
+                mesh_id, territory_id, territory_level, valid_year, metric_code, n_total, n_known,
+                n_applicable_unknown, n_inapplicable, n_not_askable, eligible_universe, coverage_ppm,
+                num_sum_text, den_sum_text, ratio_ppm, ratio_codd_tag,
+                p10_ppm, p50_ppm, p90_ppm,
+                intra_mun_sanitation_gap_ppm, favela_sanitation_gap_ppm, computed_at
+             ) VALUES (
+                'rgi_2017', 'rgi-pe-1', 'immediate_region', 2024, 'saneamento_adequado_pct', 10, 10, 0, 0, 0, 10, 1000000,
+                '680000', '1000000', 680000, 1, 500000, 680000, 850000, 120000, 200000, '2026-12-08T00:00:00Z'
+             );
+             INSERT OR REPLACE INTO territory_indicators (
+                territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at
+             ) VALUES
+                ('rgi-pe-1', 'populacao_total', 1800000000, 'habitantes', 2024, 'IBGE', '2026-12-08T00:00:00Z'),
+                ('br-pe-small', 'populacao_total', 35000000, 'habitantes', 2024, 'IBGE', '2026-12-08T00:00:00Z'),
+                ('br-pe-small', 'saneamento_adequado_pct', 420000, 'pct', 2024, 'IBGE', '2026-12-08T00:00:00Z'),
+                ('br-pe-small', 'intra_mun_sanitation_gap_ppm', 2500000000, 'ppm', 2024, 'IBGE', '2026-12-08T00:00:00Z'),
+                ('br-pe-recife', 'populacao_total', 15000000000, 'habitantes', 2024, 'IBGE', '2026-12-08T00:00:00Z'),
+                ('br-pe-recife', 'capag_rcl_brl', 60000000000000, 'BRL', 2024, 'STN', '2026-12-08T00:00:00Z'),
+                ('br-pe-recife', 'saneamento_adequado_pct', 700000, 'pct', 2022, 'SNIS', '2026-12-08T00:00:00Z'),
+                ('br-pe-recife', 'saneamento_adequado_pct', 840000, 'pct', 2024, 'SNIS', '2026-12-08T00:00:00Z'),
+                ('br-pe-ctrl1', 'populacao_total', 12000000000, 'habitantes', 2024, 'IBGE', '2026-12-08T00:00:00Z'),
+                ('br-pe-ctrl1', 'capag_rcl_brl', 48000000000000, 'BRL', 2024, 'STN', '2026-12-08T00:00:00Z'),
+                ('br-pe-ctrl1', 'saneamento_adequado_pct', 680000, 'pct', 2022, 'SNIS', '2026-12-08T00:00:00Z'),
+                ('br-pe-ctrl1', 'saneamento_adequado_pct', 720000, 'pct', 2024, 'SNIS', '2026-12-08T00:00:00Z'),
+                ('br-pe-ctrl2', 'populacao_total', 9000000000, 'habitantes', 2024, 'IBGE', '2026-12-08T00:00:00Z'),
+                ('br-pe-ctrl2', 'capag_rcl_brl', 36000000000000, 'BRL', 2024, 'STN', '2026-12-08T00:00:00Z'),
+                ('br-pe-ctrl2', 'saneamento_adequado_pct', 650000, 'pct', 2022, 'SNIS', '2026-12-08T00:00:00Z'),
+                ('br-pe-ctrl2', 'saneamento_adequado_pct', 690000, 'pct', 2024, 'SNIS', '2026-12-08T00:00:00Z'),
+                ('br-ba-ctrl1', 'populacao_total', 11000000000, 'habitantes', 2024, 'IBGE', '2026-12-08T00:00:00Z'),
+                ('br-ba-ctrl1', 'capag_rcl_brl', 44000000000000, 'BRL', 2024, 'STN', '2026-12-08T00:00:00Z'),
+                ('br-ba-ctrl1', 'saneamento_adequado_pct', 600000, 'pct', 2022, 'SNIS', '2026-12-08T00:00:00Z'),
+                ('br-ba-ctrl1', 'saneamento_adequado_pct', 620000, 'pct', 2024, 'SNIS', '2026-12-08T00:00:00Z');
+             INSERT OR IGNORE INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at) VALUES
+                ('cons-rmr-1', 'Consórcio RMR', 'executive', 'public_consortium', 'intermunicipal', 1, 15, '{}', 1, '2026-12-08T00:00:00Z'),
+                ('dnit-pe', 'DNIT Pernambuco', 'executive', 'secretariat_or_ministry', 'federal', 1, 15, '{}', 1, '2026-12-08T00:00:00Z'),
+                ('arpe-pe', 'ARPE', 'executive', 'regulatory_agency', 'state', 1, 15, '{}', 1, '2026-12-08T00:00:00Z');
+             INSERT OR IGNORE INTO contractors (id, cnpj, legal_name, entity_kind, source_name, cnpj_root_8, created_at) VALUES
+                ('ctr-cons-1', '22334455000101', 'Consorcio Obras Sul SA', 'empresa_privada', 'PNCP', '22334455', '2026-12-08T00:00:00Z'),
+                ('ctr-fed-1', '33445566000102', 'Rodovias Brasil LTDA', 'empresa_privada', 'PNCP', '33445566', '2026-12-08T00:00:00Z'),
+                ('ctr-conc-1', '44556677000103', 'Concessionária Águas PE SA', 'empresa_privada', 'PNCP', '44556677', '2026-12-08T00:00:00Z');
+             INSERT OR IGNORE INTO public_contracts (
+                id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code,
+                object_summary, initial_value_cents, start_date, status, source_name, updated_at
+             ) VALUES
+                ('ct-cons-rec', 'CT-CONS-01', 'ctr-cons-1', 'cons-rmr-1', 'br-pe-recife', 'saneamento', 'Drenagem metropolitana', 80000000, '2025-01-01', 'active', 'PNCP', '2026-12-08T00:00:00Z'),
+                ('ct-fed-rec', 'CT-FED-01', 'ctr-fed-1', 'dnit-pe', 'br-pe-recife', 'saneamento', 'Obra federal local', 90000000, '2025-01-01', 'active', 'PNCP', '2026-12-08T00:00:00Z');
+             INSERT OR IGNORE INTO regulated_concessions (
+                id, concession_code, concession_name, service_sector, policy_domain_code, contractor_id,
+                operator_cnpj, cnpj_root_8, operator_name, granting_authority_id, regulator_authority_id,
+                federative_sphere, status, source_name, metadata_json, updated_at
+             ) VALUES (
+                'conc-aguas-rec', 'CONC-01', 'Concessão Saneamento RMR', 'saneamento', 'saneamento', 'ctr-conc-1',
+                '44556677000103', '44556677', 'Concessionária Águas PE SA', 'sec-educ-recife', 'arpe-pe',
+                'state', 'active', 'SNIS', '{}', '2026-12-08T00:00:00Z'
+             );
+             INSERT OR IGNORE INTO municipality_concessions (concession_id, territory_id, policy_domain_code) VALUES
+                ('conc-aguas-rec', 'br-pe-recife', 'saneamento');",
+        )
+        .expect("seed phase 2 territory endpoints");
+    }
+
+    let state = AppState::new(
+        db_path,
+        static_dir,
+        web_dir,
+        String::from("p2-terr-salt"),
+        "p2-terr-seed",
+    )
+    .expect("state");
+    let app = create_router(state);
+
+    // 1. GET /api/territories/br-pe-recife/contracted-subjects
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/territories/br-pe-recife/contracted-subjects")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("contracted subjects");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let cs: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(cs["territory_id"], "br-pe-recife");
+    let groups = cs["groups"].as_array().expect("groups array");
+    assert_eq!(groups.len(), 4);
+    assert_eq!(groups[0]["label"], "Contratos Municipais");
+    assert_eq!(groups[1]["label"], "Estaduais Multi-Municipais & Consórcios");
+    assert_eq!(groups[2]["label"], "Federais Locais");
+    assert_eq!(groups[3]["label"], "Concessionárias");
+    assert!(!cs["municipal_contracts"].as_array().unwrap().is_empty());
+    assert!(!cs["state_or_consortium_contracts"].as_array().unwrap().is_empty());
+    assert!(!cs["federal_local_contracts"].as_array().unwrap().is_empty());
+    assert!(!cs["concession_operators"].as_array().unwrap().is_empty());
+    assert_eq!(cs["concession_operators"][0]["policy_domain_code"], "saneamento");
+    assert_eq!(cs["concession_operators"][0]["federative_sphere"], "state");
+    assert_eq!(cs["concession_operators"][0]["policy_domain_locked"], true);
+    assert_eq!(cs["concession_operators"][0]["federative_sphere_locked"], true);
+
+    // Domain filter works cleanly
+    let resp_san = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/territories/br-pe-recife/contracted-subjects?policy_domain_code=saneamento")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("contracted subjects filtered");
+    assert_eq!(resp_san.status(), StatusCode::OK);
+    let cs_san: Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp_san.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(cs_san["policy_domain_filter"], "saneamento");
+    assert!(cs_san["total_count"].as_u64().unwrap() >= 3);
+
+    // 2. GET /api/territories/br-pe-small/intersectional-equity (<5k pop -> escalates to RGI!)
+    let resp_eq = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/territories/br-pe-small/intersectional-equity?year=2024")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("intersectional equity");
+    assert_eq!(resp_eq.status(), StatusCode::OK);
+    let eq_val: Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp_eq.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(eq_val["resolved_scale"], "immediate_region");
+    assert_eq!(eq_val["escalated_strata_count"], 1);
+    assert_eq!(eq_val["intersectional_floor_ppm"], 680_000);
+    assert_eq!(eq_val["intra_mun_sanitation_gap_ppm"], 250_000);
+
+    // 3. GET /api/territories/br-pe-recife/did-3-level
+    let resp_did = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/territories/br-pe-recife/did-3-level?metric_key=saneamento_adequado_pct&pre_year=2022&post_year=2024")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("did 3 level");
+    assert_eq!(resp_did.status(), StatusCode::OK);
+    let did_val: Value =
+        serde_json::from_slice(&axum::body::to_bytes(resp_did.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    assert_eq!(did_val["territory_id"], "br-pe-recife");
+    assert_eq!(did_val["level_1_state"]["control_count"], 2);
+    assert_eq!(did_val["level_2_macroregion"]["control_count"], 3);
+    assert_eq!(did_val["level_3_national"]["control_count"], 3);
+    assert_eq!(did_val["selected_level"], 2);
+
+    let resp_bad_did = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/territories/br-pe-recife/did-3-level?pre_year=2025&post_year=2024")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("bad did");
+    assert_eq!(resp_bad_did.status(), StatusCode::BAD_REQUEST);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

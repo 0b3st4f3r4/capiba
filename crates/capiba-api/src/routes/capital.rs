@@ -8,18 +8,23 @@ use std::collections::BTreeMap;
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use capiba_core::capital::evaluate_stewardship_funder_cap;
+use capiba_core::capital::{
+    ClientelismRiskInput, HIGH_DISCRETIONARY_AMENDMENT_RCL_PPM, HIGH_ELECTORAL_HHI_10000,
+    clientelism_risk_alert, evaluate_clientelism_risk, evaluate_stewardship_funder_cap,
+};
 use capiba_core::sha256::{parse_sha256_hex, sha256_hex};
+use capiba_stoch::math::CoddValue;
 use capiba_store::auth_repo::{
     current_epoch_day, verify_territorial_eligibility_pass_against_trusted,
 };
 use capiba_store::capital_repo::{
-    ContractAuditOut, ContractTailQuantilesOut, EquivocationCertificateOut, LoaExecutionOut,
-    ParliamentaryAmendmentOut, QsaRiskAlertOut, RecordFieldAuditInput,
+    ContractAuditOut, ContractTailQuantilesOut, EquivocationCertificateOut, FiscalEdgeKind,
+    LoaExecutionOut, ParliamentaryAmendmentOut, QsaRiskAlertOut, RecordFieldAuditInput,
     build_contract_tail_quantiles_from_indicators, extract_contract_year, s3star_action_scope,
     select_primary_tail_quantiles,
 };
-use capiba_store::error::StoreError;
+use capiba_store::error::{StoreError, StoreResult};
+use capiba_store::sql_db::SqlParam;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::Deserialize;
 
@@ -191,6 +196,226 @@ pub async fn capital_equivocations_handler(
         )
         .await?;
     Ok(Json(items))
+}
+
+#[derive(Deserialize, Default)]
+pub struct FiscalFlowsQuery {
+    pub territory_id: Option<String>,
+    pub fiscal_year: Option<i64>,
+    pub edge_kind: Option<String>,
+}
+
+/// `GET /api/capital/fiscal-flows`: exposes `list_fiscal_flow_edges` and `summarize_fiscal_flow_edges`
+/// (`hub_capture_ratio_ppm` computed strictly in `i128` over `DeterministicKey` edges).
+pub async fn capital_fiscal_flows_handler(
+    State(state): State<AppState>,
+    Query(q): Query<FiscalFlowsQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let tid = q
+        .territory_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| StoreError::BadRequest(String::from("territory_id é obrigatório.")))?
+        .to_owned();
+    let kind_opt = q
+        .edge_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(FiscalEdgeKind::parse_str)
+        .transpose()?;
+    let edges = state
+        .oltp
+        .list_fiscal_flow_edges(&tid, q.fiscal_year, kind_opt)
+        .await?;
+    let summary = state
+        .oltp
+        .summarize_fiscal_flow_edges(&tid, q.fiscal_year)
+        .await?;
+    Ok(Json(serde_json::json!({
+        "territory_id": tid,
+        "fiscal_year": q.fiscal_year,
+        "edge_kind_filter": kind_opt.map(FiscalEdgeKind::as_str),
+        "summary": summary,
+        "edges": edges,
+        "epistemic_rule": "Apenas arestas DeterministicKey somam weight_cents ou acionam capital_divergence_alert; FungiblePool e OpaqueGap permanecem contexto não-causal.",
+    })))
+}
+
+#[derive(Deserialize, Default)]
+pub struct ClientelismRiskQuery {
+    pub territory_id: Option<String>,
+    pub fiscal_year: Option<i64>,
+}
+
+async fn compute_clientelism_risk_json(
+    state: &AppState,
+    territory_id: &str,
+    fiscal_year: Option<i64>,
+) -> StoreResult<serde_json::Value> {
+    let summary = state
+        .oltp
+        .summarize_fiscal_flow_edges(territory_id, fiscal_year)
+        .await?;
+    let div_contracts = state
+        .oltp
+        .list_contracts_with_audit_scoped(None, None, None, Some(territory_id), true)
+        .await?;
+    let amendments = state
+        .oltp
+        .list_parliamentary_amendments(Some(territory_id), None, fiscal_year, 500)
+        .await?;
+
+    let amendments_cents: i64 = amendments
+        .iter()
+        .map(|a| a.allocated_cents.max(a.paid_cents).max(0))
+        .fold(0_i64, |acc, v| acc.saturating_add(v));
+
+    let db = state.civic_sql_db()?;
+    let tid_owned = territory_id.to_owned();
+    let (hhi_10000, rcl_cents, emendas_fallback_cents, s3_div_audits) =
+        tokio::task::spawn_blocking(move || -> StoreResult<(i64, i64, i64, i64)> {
+            let latest_elec_yr = db
+                .query_opt(
+                    "SELECT MAX(election_year) FROM mandate_territory_votes WHERE territory_id = ?1",
+                    &[SqlParam::from(tid_owned.as_str())],
+                )?
+                .and_then(|r| r.get_opt_i64(0).ok().flatten());
+            let hhi = if let Some(yr) = latest_elec_yr {
+                let rows = db.query_rows(
+                    "SELECT nominal_votes, vote_share_ppm FROM mandate_territory_votes
+                     WHERE territory_id = ?1 AND election_year = ?2",
+                    &[SqlParam::from(tid_owned.as_str()), SqlParam::from(yr)],
+                )?;
+                let mut votes: Vec<i128> = Vec::with_capacity(rows.len());
+                let mut shares: Vec<i128> = Vec::with_capacity(rows.len());
+                for r in rows {
+                    votes.push(i128::from(r.get_i64(0)?.max(0)));
+                    shares.push(i128::from(r.get_i64(1)?.max(0)));
+                }
+                let total_votes: i128 = votes.iter().copied().sum();
+                if total_votes > 0 {
+                    let sum_sq: i128 = votes.iter().map(|&v| v * v).sum();
+                    let hhi_val = (sum_sq * 10_000_i128) / (total_votes * total_votes);
+                    i64::try_from(hhi_val.clamp(0, 10_000)).unwrap_or(10_000)
+                } else {
+                    let sum_share_sq: i128 = shares.iter().map(|&s| s * s).sum();
+                    let hhi_val = sum_share_sq / 100_000_000_i128;
+                    i64::try_from(hhi_val.clamp(0, 10_000)).unwrap_or(0)
+                }
+            } else {
+                0
+            };
+
+            let rcl_x10k = db
+                .query_opt(
+                    "SELECT metric_value_x10000 FROM territory_indicators
+                     WHERE territory_id = ?1 AND metric_key = 'capag_rcl_brl'
+                     ORDER BY reference_year DESC LIMIT 1",
+                    &[SqlParam::from(tid_owned.as_str())],
+                )?
+                .and_then(|r| r.get_i64(0).ok())
+                .unwrap_or(0);
+            let rcl_cents = (i128::from(rcl_x10k.max(0)) / 100_i128)
+                .try_into()
+                .unwrap_or(i64::MAX);
+
+            let em_x10k = db
+                .query_opt(
+                    "SELECT metric_value_x10000 FROM territory_indicators
+                     WHERE territory_id = ?1 AND metric_key = 'emendas_cgu_pago_brl'
+                     ORDER BY reference_year DESC LIMIT 1",
+                    &[SqlParam::from(tid_owned.as_str())],
+                )?
+                .and_then(|r| r.get_i64(0).ok())
+                .unwrap_or(0);
+            let em_cents = (i128::from(em_x10k.max(0)) / 100_i128)
+                .try_into()
+                .unwrap_or(i64::MAX);
+
+            let s3_cnt = db
+                .query_opt(
+                    "SELECT COUNT(*) FROM field_audits_s3star
+                     WHERE territory_id = ?1
+                       AND finding_status IN ('irregularity_found', 'access_denied')",
+                    &[SqlParam::from(tid_owned.as_str())],
+                )?
+                .and_then(|r| r.get_i64(0).ok())
+                .unwrap_or(0);
+
+            Ok((hhi, rcl_cents, em_cents, s3_cnt))
+        })
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao calcular risco de clientelismo: {e}")))??;
+
+    let emendas_cents = if amendments_cents > 0 {
+        amendments_cents
+    } else {
+        emendas_fallback_cents
+    };
+    let has_opaque_gap = summary.opaque_gap_edges > 0;
+    let has_s3star_divergence = s3_div_audits > 0 || !div_contracts.is_empty();
+
+    let input = ClientelismRiskInput {
+        electoral_hhi_10000: hhi_10000,
+        emendas_pix_plus_individuais_cents: emendas_cents,
+        rcl_cents,
+        has_opaque_gap,
+        has_s3star_divergence,
+    };
+    let assessment = evaluate_clientelism_risk(input);
+    let alert_flag = clientelism_risk_alert(input);
+    let (ratio_ppm, ratio_status) = match assessment.discretionary_rcl_ratio_ppm {
+        CoddValue::Known(v) => (Some(v), "known"),
+        CoddValue::ApplicableUnknown => (None, "applicable_unknown"),
+        CoddValue::Inapplicable => (None, "inapplicable"),
+        CoddValue::NotAskable => (None, "not_askable"),
+    };
+
+    Ok(serde_json::json!({
+        "territory_id": territory_id,
+        "fiscal_year": fiscal_year,
+        "clientelism_risk_alert": alert_flag,
+        "high_electoral_hhi": assessment.high_electoral_hhi,
+        "high_discretionary_rcl_ratio": assessment.high_discretionary_rcl_ratio,
+        "has_opaque_gap_or_s3star": assessment.has_opaque_gap_or_s3star,
+        "discretionary_rcl_ratio_ppm": ratio_ppm,
+        "discretionary_rcl_ratio_status": ratio_status,
+        "inputs": {
+            "electoral_hhi_10000": hhi_10000,
+            "emendas_pix_plus_individuais_cents": emendas_cents,
+            "rcl_cents": rcl_cents,
+            "has_opaque_gap": has_opaque_gap,
+            "has_s3star_divergence": has_s3star_divergence,
+            "opaque_gap_edges_count": summary.opaque_gap_edges,
+        },
+        "thresholds": {
+            "min_hhi_10000": HIGH_ELECTORAL_HHI_10000,
+            "min_discretionary_rcl_ratio_ppm": HIGH_DISCRETIONARY_AMENDMENT_RCL_PPM,
+        },
+    }))
+}
+
+/// `GET /api/capital/clientelism-risk`: evaluates `clientelism_risk_alert` requiring co-occurrence
+/// of high electoral HHI (`>= 2,500`), high `(Emenda Pix + individuais) / RCL` (`>= 50,000 ppm`),
+/// and `OpaqueGap` or verified `S3*` divergence.
+pub async fn capital_clientelism_risk_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ClientelismRiskQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let raw_tid = q
+        .territory_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| StoreError::BadRequest(String::from("territory_id é obrigatório.")))?;
+    let resolved_tid = match state.oltp.resolve_municipality_info(raw_tid).await? {
+        Some(info) => info.municipality_id,
+        None => raw_tid.to_owned(),
+    };
+    let out = compute_clientelism_risk_json(&state, &resolved_tid, q.fiscal_year).await?;
+    Ok(Json(out))
 }
 
 pub async fn audit_silent_queue_handler(
@@ -489,6 +714,11 @@ pub async fn capital_forensic_pack_handler(
     let ledger_verify = state.oltp.verify_full_chain().await?;
     let latest_checkpoint = state.oltp.latest_checkpoint().await?;
     let fork_manifest = state.lakehouse.build_full_fork_manifest().await.ok();
+    let fiscal_flow_summary = state
+        .oltp
+        .summarize_fiscal_flow_edges(&resolved_tid, None)
+        .await?;
+    let clientelism_risk = compute_clientelism_risk_json(&state, &resolved_tid, None).await?;
 
     let evidence = serde_json::json!({
         "territory_id": resolved_tid,
@@ -504,6 +734,8 @@ pub async fn capital_forensic_pack_handler(
         "equivocation_certificates": equivocations,
         "silent_high_value_queue_count": silent_queue.len(),
         "silent_high_value_queue": silent_queue,
+        "fiscal_flow_summary": fiscal_flow_summary,
+        "clientelism_risk": clientelism_risk,
         "ledger_verification": {
             "valid": ledger_verify.valid,
             "checked_entries": ledger_verify.checked_entries,

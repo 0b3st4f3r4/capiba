@@ -11,7 +11,9 @@ use axum::response::{IntoResponse, Response};
 use capiba_lakehouse::diagnostics::{GoldDiagnosticsReport, load_gold_diagnostics_report};
 use capiba_lakehouse::error::LakehouseError;
 use capiba_lakehouse::geo::GeoLakehousePort;
-use capiba_lakehouse::graph::{CivicGraphPort, CsrCivicGraph, GraphEntityKind, GraphRiskReport};
+use capiba_lakehouse::graph::{
+    CivicGraphPort, CsrCivicGraph, GraphEntityKind, GraphRiskReport, RegionalOverlapReport,
+};
 use capiba_lakehouse::iceberg::{
     GoldTerritorySnapshot, IcebergLakehousePort, LakehouseForkManifest, TerritoryTrajectoryReport,
 };
@@ -36,6 +38,12 @@ fn map_lakehouse_err(err: LakehouseError) -> ApiError {
 #[derive(Deserialize, Default)]
 pub struct GraphQuery {
     pub max_hops: Option<u8>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct RegionalOverlapQuery {
+    pub mesh_id: Option<String>,
+    pub territory_ids: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -116,12 +124,7 @@ pub async fn lakehouse_manifest_handler(
     Ok(Json(manifest))
 }
 
-pub async fn lakehouse_graph_handler(
-    State(state): State<AppState>,
-    AxumPath((entity_kind_raw, entity_id)): AxumPath<(String, String)>,
-    Query(q): Query<GraphQuery>,
-) -> ApiResult<Json<GraphRiskReport>> {
-    let kind = GraphEntityKind::parse(&entity_kind_raw).map_err(map_lakehouse_err)?;
+async fn ensure_csr_graph_loaded(state: &AppState) -> ApiResult<()> {
     if state.lakehouse.graph.stats().node_count == 0 {
         let snap_path = CsrCivicGraph::default_snapshot_path(state.lakehouse.root_dir());
         let loaded_from_snap = snap_path.is_file()
@@ -139,11 +142,47 @@ pub async fn lakehouse_graph_handler(
             .map_err(ApiError)?;
         }
     }
+    Ok(())
+}
+
+pub async fn lakehouse_graph_handler(
+    State(state): State<AppState>,
+    AxumPath((entity_kind_raw, entity_id)): AxumPath<(String, String)>,
+    Query(q): Query<GraphQuery>,
+) -> ApiResult<Json<GraphRiskReport>> {
+    let kind = GraphEntityKind::parse(&entity_kind_raw).map_err(map_lakehouse_err)?;
+    ensure_csr_graph_loaded(&state).await?;
     let hops = q.max_hops.unwrap_or(3);
     let report = state
         .lakehouse
         .graph
         .analyze_entity_neighborhood(kind, &entity_id, hops)
+        .map_err(map_lakehouse_err)?;
+    Ok(Json(report))
+}
+
+/// `GET /api/lakehouse/graph/regional-overlap?mesh_id=...&territory_ids=...`:
+/// executes `analyze_regional_overlap` on `CsrCivicGraph` (`RegionalOverlapReport`)
+/// enforcing strict `DeterministicKey` monetary summation and `StructuralAffiliation` isolation.
+pub async fn lakehouse_regional_overlap_handler(
+    State(state): State<AppState>,
+    Query(q): Query<RegionalOverlapQuery>,
+) -> ApiResult<Json<RegionalOverlapReport>> {
+    ensure_csr_graph_loaded(&state).await?;
+    let mesh_id = q.mesh_id.as_deref().unwrap_or("");
+    let mut territory_ids = Vec::new();
+    if let Some(raw) = q.territory_ids.as_deref() {
+        for part in raw.split(',') {
+            let clean = part.trim();
+            if !clean.is_empty() && !territory_ids.iter().any(|x| x == clean) {
+                territory_ids.push(clean.to_owned());
+            }
+        }
+    }
+    let report = state
+        .lakehouse
+        .graph
+        .analyze_regional_overlap(mesh_id, &territory_ids)
         .map_err(map_lakehouse_err)?;
     Ok(Json(report))
 }

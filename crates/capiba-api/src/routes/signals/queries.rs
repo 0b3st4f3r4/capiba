@@ -2,17 +2,24 @@
 
 //! Signal queries, verifiable PQC dossier generation, and official dispatch packs (Axis F / Fala.BR).
 
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::HeaderMap;
-use capiba_store::algedonia_repo::{SignalDetailOut, SignalSummaryOut};
-use capiba_store::error::StoreError;
+use capiba_core::algedonia::{
+    DualQuorumInput, SignalTargetSubjectKind, evaluate_anti_sabotage_dual_quorum,
+};
+use capiba_store::algedonia_repo::{CorroborationCountsOut, SignalDetailOut, SignalSummaryOut};
+use capiba_store::capital_repo::{FiscalEdgeKind, FiscalFlowEdgeOut};
+use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::pqc::{HybridPublicKeyInfo, HybridSignatureEnvelope};
 use capiba_store::reputation_repo::{SimilarSignalOut, StructuralLoadOut};
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use capiba_store::territory_repo::TopMandateOut;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use crate::dto::{ListSignalsQuery, SimilarQuery};
@@ -26,6 +33,265 @@ use crate::security::{
     authorize_operator_or_citizen_async, header_str, verify_operator_headers_async,
 };
 use crate::state::AppState;
+
+pub(crate) const SUMULA_227_SUPPRESSION_MESSAGE: &str =
+    "Sinal contra contratada ou concessionária em sigilo preventivo até atingir quórum dual ou divergência S3* verificada (Súmula 227 STJ).";
+
+struct Sumula227Candidate {
+    id: String,
+    target_subject_kind: String,
+    trust_tier: String,
+    created_at: String,
+    contract_id: Option<String>,
+    concession_id: Option<String>,
+    facility_id: Option<String>,
+}
+
+fn check_sumula227_candidate_db(db: &CivicSqlDb, cand: &Sumula227Candidate) -> StoreResult<bool> {
+    let Some(subject_kind) = SignalTargetSubjectKind::parse(&cand.target_subject_kind) else {
+        return Ok(false);
+    };
+    if !subject_kind.is_contract_or_concession() {
+        return Ok(false);
+    }
+    if !matches!(
+        cand.trust_tier.trim(),
+        "logged" | "flagged_anomaly" | "mediated_institutional"
+    ) {
+        return Ok(false);
+    }
+
+    let now = Utc::now();
+    let elapsed_secs = DateTime::parse_from_rfc3339(&cand.created_at)
+        .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds().max(0))
+        .unwrap_or(0);
+
+    let mut has_s3_div = false;
+    if let Some(ref cid) = cand.contract_id {
+        let cnt = db
+            .query_opt(
+                "SELECT COUNT(*) FROM field_audits_s3star
+                 WHERE contract_id = ?1
+                   AND finding_status IN ('irregularity_found', 'access_denied')",
+                &[SqlParam::from(cid.as_str())],
+            )?
+            .and_then(|r| r.get_i64(0).ok())
+            .unwrap_or(0);
+        if cnt > 0 {
+            has_s3_div = true;
+        }
+    }
+    if !has_s3_div && let Some(ref fid) = cand.facility_id {
+        let cnt = db
+            .query_opt(
+                "SELECT COUNT(*) FROM field_audits_s3star
+                 WHERE facility_id = ?1
+                   AND finding_status IN ('irregularity_found', 'access_denied')",
+                &[SqlParam::from(fid.as_str())],
+            )?
+            .and_then(|r| r.get_i64(0).ok())
+            .unwrap_or(0);
+        if cnt > 0 {
+            has_s3_div = true;
+        }
+    }
+    if !has_s3_div && let Some(ref conc_id) = cand.concession_id {
+        let cnt = db
+            .query_opt(
+                "SELECT COUNT(*) FROM field_audits_s3star fa
+                 JOIN public_contracts pc ON pc.id = fa.contract_id
+                 JOIN regulated_concessions rc ON rc.contractor_id = pc.contractor_id
+                 WHERE rc.id = ?1
+                   AND fa.finding_status IN ('irregularity_found', 'access_denied')",
+                &[SqlParam::from(conc_id.as_str())],
+            )?
+            .and_then(|r| r.get_i64(0).ok())
+            .unwrap_or(0);
+        if cnt > 0 {
+            has_s3_div = true;
+        }
+    }
+
+    let is_continuous_or_concession =
+        subject_kind == SignalTargetSubjectKind::ConcessionOperator
+            || cand.concession_id.is_some()
+            || if let Some(ref cid) = cand.contract_id {
+                let meta_opt = db
+                    .query_opt(
+                        "SELECT metadata_json FROM public_contracts WHERE id = ?1",
+                        &[SqlParam::from(cid.as_str())],
+                    )?
+                    .and_then(|r| r.get_opt_string(0).ok().flatten());
+                let fac_cnt = db
+                    .query_opt(
+                        "SELECT COUNT(*) FROM contract_facilities WHERE contract_id = ?1",
+                        &[SqlParam::from(cid.as_str())],
+                    )?
+                    .and_then(|r| r.get_i64(0).ok())
+                    .unwrap_or(0);
+                fac_cnt >= 2
+                    || meta_opt.as_deref().is_some_and(|m| {
+                        m.contains("\"continuous\":true")
+                            || m.contains("\"continuous\": true")
+                            || m.contains("\"is_continuous\":true")
+                    })
+            } else {
+                false
+            };
+
+    let (distinct_nullifiers, distinct_locations) = if let Some(ref conc_id) = cand.concession_id {
+        let k_authors = db
+            .query_opt(
+                "SELECT COUNT(DISTINCT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash))
+                 FROM algedonic_signals WHERE concession_id = ?1 AND trust_tier != 'retracted'",
+                &[SqlParam::from(conc_id.as_str())],
+            )?
+            .and_then(|r| r.get_i64(0).ok())
+            .unwrap_or(0);
+        let k_corr = db
+            .query_opt(
+                "SELECT COUNT(DISTINCT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash))
+                 FROM signal_corroborations sc
+                 JOIN algedonic_signals s ON s.id = sc.signal_id
+                 WHERE s.concession_id = ?1 AND s.trust_tier != 'retracted'",
+                &[SqlParam::from(conc_id.as_str())],
+            )?
+            .and_then(|r| r.get_i64(0).ok())
+            .unwrap_or(0);
+        let locs = db
+            .query_opt(
+                "SELECT COUNT(DISTINCT CASE WHEN facility_id IS NOT NULL THEN 'f:' || facility_id ELSE 't:' || territory_id END)
+                 FROM algedonic_signals WHERE concession_id = ?1 AND trust_tier != 'retracted'",
+                &[SqlParam::from(conc_id.as_str())],
+            )?
+            .and_then(|r| r.get_i64(0).ok())
+            .unwrap_or(0);
+        (k_authors.saturating_add(k_corr), locs)
+    } else if let Some(ref cid) = cand.contract_id {
+        let k_authors = db
+            .query_opt(
+                "SELECT COUNT(DISTINCT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash))
+                 FROM algedonic_signals WHERE contract_id = ?1 AND trust_tier != 'retracted'",
+                &[SqlParam::from(cid.as_str())],
+            )?
+            .and_then(|r| r.get_i64(0).ok())
+            .unwrap_or(0);
+        let k_corr = db
+            .query_opt(
+                "SELECT COUNT(DISTINCT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash))
+                 FROM signal_corroborations sc
+                 JOIN algedonic_signals s ON s.id = sc.signal_id
+                 WHERE s.contract_id = ?1 AND s.trust_tier != 'retracted'",
+                &[SqlParam::from(cid.as_str())],
+            )?
+            .and_then(|r| r.get_i64(0).ok())
+            .unwrap_or(0);
+        let locs = db
+            .query_opt(
+                "SELECT COUNT(DISTINCT CASE WHEN facility_id IS NOT NULL THEN 'f:' || facility_id ELSE 't:' || territory_id END)
+                 FROM algedonic_signals WHERE contract_id = ?1 AND trust_tier != 'retracted'",
+                &[SqlParam::from(cid.as_str())],
+            )?
+            .and_then(|r| r.get_i64(0).ok())
+            .unwrap_or(0);
+        (k_authors.saturating_add(k_corr), locs)
+    } else {
+        let k_corr = db
+            .query_opt(
+                "SELECT COUNT(DISTINCT COALESCE(action_nullifier, corroborator_ref_hash))
+                 FROM signal_corroborations WHERE signal_id = ?1",
+                &[SqlParam::from(cand.id.as_str())],
+            )?
+            .and_then(|r| r.get_i64(0).ok())
+            .unwrap_or(0);
+        (1_i64.saturating_add(k_corr), 1)
+    };
+
+    let decision = evaluate_anti_sabotage_dual_quorum(DualQuorumInput {
+        subject_kind,
+        is_continuous_or_concession,
+        distinct_nullifiers,
+        distinct_locations,
+        elapsed_window_secs: elapsed_secs,
+        has_verified_s3star_divergence: has_s3_div,
+    });
+    Ok(decision.is_suppressed_for(subject_kind, &cand.trust_tier))
+}
+
+async fn find_sumula227_suppressed_ids(
+    state: &AppState,
+    candidates: Vec<Sumula227Candidate>,
+) -> StoreResult<HashSet<String>> {
+    let relevant: Vec<Sumula227Candidate> = candidates
+        .into_iter()
+        .filter(|c| {
+            SignalTargetSubjectKind::parse(&c.target_subject_kind)
+                .is_some_and(|k| k.is_contract_or_concession())
+                && matches!(
+                    c.trust_tier.trim(),
+                    "logged" | "flagged_anomaly" | "mediated_institutional"
+                )
+        })
+        .collect();
+    if relevant.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let db = state.civic_sql_db()?;
+    tokio::task::spawn_blocking(move || {
+        let mut suppressed = HashSet::new();
+        for cand in &relevant {
+            if check_sumula227_candidate_db(&db, cand)? {
+                suppressed.insert(cand.id.clone());
+            }
+        }
+        Ok(suppressed)
+    })
+    .await
+    .map_err(|e| StoreError::BadRequest(format!("Erro ao validar Súmula 227 STJ: {e}")))?
+}
+
+async fn is_signal_sumula227_suppressed(
+    state: &AppState,
+    sig: &SignalSummaryOut,
+) -> StoreResult<bool> {
+    let cand = Sumula227Candidate {
+        id: sig.id.clone(),
+        target_subject_kind: sig.target_subject_kind.clone(),
+        trust_tier: sig.trust_tier.clone(),
+        created_at: sig.created_at.clone(),
+        contract_id: sig.contract_id.clone(),
+        concession_id: sig.concession_id.clone(),
+        facility_id: sig.facility_id.clone(),
+    };
+    let suppressed = find_sumula227_suppressed_ids(state, vec![cand]).await?;
+    Ok(suppressed.contains(&sig.id))
+}
+
+fn redact_sumula227_signal_detail(detail: &mut SignalDetailOut) {
+    detail.signal.summary = String::from(SUMULA_227_SUPPRESSION_MESSAGE);
+    detail.signal.contract_id = None;
+    detail.signal.contractor_id = None;
+    detail.signal.contractor_cnpj = None;
+    detail.signal.cnpj_root_8 = None;
+    detail.signal.concession_id = None;
+    detail.signal.facility_id = None;
+    detail.signal.citizen_corroborations = 0;
+    detail.signal.org_corroborations = 0;
+    detail.signal.pep_corroborations = 0;
+    detail.signal.pep_attestations = 0;
+    detail.targets.clear();
+    detail.events.clear();
+    detail.corroborations = CorroborationCountsOut {
+        citizens: 0,
+        community_orgs: 0,
+        total: 0,
+        pep_citizens: 0,
+    };
+    detail.contest_quorum_count = 0;
+    detail.confirm_quorum_count = 0;
+    detail.pep_contest_attestations = 0;
+    detail.pep_confirm_attestations = 0;
+}
 
 pub async fn list_signals_handler(
     State(state): State<AppState>,
@@ -46,7 +312,7 @@ pub async fn list_signals_handler(
     } else {
         q.offset.unwrap_or(0)
     };
-    let (mut items, total_count) = state
+    let (mut items, mut total_count) = state
         .oltp
         .list_signals_page(
             q.territory_id.as_deref(),
@@ -57,6 +323,26 @@ pub async fn list_signals_handler(
             offset,
         )
         .await?;
+
+    let cands: Vec<Sumula227Candidate> = items
+        .iter()
+        .map(|s| Sumula227Candidate {
+            id: s.id.clone(),
+            target_subject_kind: s.target_subject_kind.clone(),
+            trust_tier: s.trust_tier.clone(),
+            created_at: s.created_at.clone(),
+            contract_id: s.contract_id.clone(),
+            concession_id: s.concession_id.clone(),
+            facility_id: s.facility_id.clone(),
+        })
+        .collect();
+    let sumula_suppressed = find_sumula227_suppressed_ids(&state, cands).await?;
+    if !sumula_suppressed.is_empty() {
+        let before = items.len();
+        items.retain(|s| !sumula_suppressed.contains(&s.id));
+        let removed = i64::try_from(before.saturating_sub(items.len())).unwrap_or(0);
+        total_count = total_count.saturating_sub(removed);
+    }
 
     let (supp_contexts, _) = load_suppression_contexts_batch(
         &state,
@@ -105,6 +391,39 @@ pub async fn similar_signals_handler(
             limit,
         )
         .await?;
+    if !items.is_empty() {
+        let db = state.civic_sql_db()?;
+        let ids: Vec<String> = items.iter().map(|s| s.id.clone()).collect();
+        let sumula_suppressed = tokio::task::spawn_blocking(move || -> StoreResult<HashSet<String>> {
+            let mut suppressed = HashSet::new();
+            for sid in ids {
+                if let Some(row) = db.query_opt(
+                    "SELECT target_subject_kind, trust_tier, created_at, contract_id, concession_id, facility_id
+                     FROM algedonic_signals WHERE id = ?1",
+                    &[SqlParam::from(sid.as_str())],
+                )? {
+                    let cand = Sumula227Candidate {
+                        id: sid.clone(),
+                        target_subject_kind: row.get_string(0)?,
+                        trust_tier: row.get_string(1)?,
+                        created_at: row.get_string(2)?,
+                        contract_id: row.get_opt_string(3)?,
+                        concession_id: row.get_opt_string(4)?,
+                        facility_id: row.get_opt_string(5)?,
+                    };
+                    if check_sumula227_candidate_db(&db, &cand)? {
+                        suppressed.insert(sid);
+                    }
+                }
+            }
+            Ok(suppressed)
+        })
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao filtrar Súmula 227: {e}")))??;
+        if !sumula_suppressed.is_empty() {
+            items.retain(|s| !sumula_suppressed.contains(&s.id));
+        }
+    }
     let (supp_contexts, embargoed_ids) = load_suppression_contexts_batch(
         &state,
         items.iter().map(|s| s.territory_id.clone()),
@@ -126,10 +445,18 @@ pub async fn get_signal_detail_handler(
     let mut detail = state.oltp.get_signal_detail(&signal_id).await?;
     let ctx = load_suppression_context(&state, &detail.signal.territory_id).await?;
     let protected = redact_signal_detail(&mut detail, &ctx);
+    let sumula_protected = is_signal_sumula227_suppressed(&state, &detail.signal).await?;
+    if sumula_protected {
+        redact_sumula227_signal_detail(&mut detail);
+    }
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-capiba-small-cell-protected",
         axum::http::HeaderValue::from_static(if protected { "1" } else { "0" }),
+    );
+    headers.insert(
+        "x-capiba-sumula227-protected",
+        axum::http::HeaderValue::from_static(if sumula_protected { "1" } else { "0" }),
     );
     Ok((headers, Json(detail)))
 }
@@ -375,7 +702,9 @@ pub async fn signal_dispatch_pack_handler(
 ) -> ApiResult<Json<Value>> {
     let ctx = state.oltp.get_signal_dispatch_context(&signal_id).await?;
     let supp_ctx = load_suppression_context(&state, &ctx.detail.signal.territory_id).await?;
-    if should_redact_signal(&supp_ctx, &ctx.detail.signal.embargo_status) {
+    let small_cell_redacted = should_redact_signal(&supp_ctx, &ctx.detail.signal.embargo_status);
+    let sumula_suppressed = is_signal_sumula227_suppressed(&state, &ctx.detail.signal).await?;
+    if small_cell_redacted || sumula_suppressed {
         let nonce = header_str(&headers, "x-capiba-nonce");
         let msg = format!(
             "capiba:dispatch-pack:v1|{}|{}",
@@ -393,9 +722,14 @@ pub async fn signal_dispatch_pack_handler(
         .await?
         .is_some();
         if !is_operator {
+            let msg_text = if sumula_suppressed {
+                SUMULA_227_SUPPRESSION_MESSAGE
+            } else {
+                PUBLIC_SMALL_CELL_SUPPRESSION_MESSAGE
+            };
             return Err(StoreError::Auth {
                 status: 403,
-                message: String::from(PUBLIC_SMALL_CELL_SUPPRESSION_MESSAGE),
+                message: String::from(msg_text),
             }
             .into());
         }
@@ -406,6 +740,7 @@ pub async fn signal_dispatch_pack_handler(
 
     let mut direct_targets = Vec::new();
     let mut judicial_refs = Vec::new();
+    let mut diario_urls: BTreeSet<String> = BTreeSet::new();
 
     for t in &detail.targets {
         let channels = ctx
@@ -413,6 +748,22 @@ pub async fn signal_dispatch_pack_handler(
             .get(&t.authority_unit_id)
             .cloned()
             .unwrap_or_else(|| json!({}));
+        if let Some(u) = channels.get("diario_oficial_url").and_then(Value::as_str) {
+            let clean = u.trim();
+            if !clean.is_empty() {
+                diario_urls.insert(clean.to_owned());
+            }
+        }
+        if let Some(arr) = channels
+            .get("diario_oficial_urls_oficiais")
+            .and_then(Value::as_array)
+        {
+            for item_url in arr {
+                if let Some(u) = item_url.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    diario_urls.insert(u.to_owned());
+                }
+            }
+        }
         let item = json!({
             "authority_unit_id": t.authority_unit_id,
             "authority_name": t.authority_name,
@@ -427,6 +778,146 @@ pub async fn signal_dispatch_pack_handler(
             direct_targets.push(item);
         }
     }
+
+    let mun_id_opt = state
+        .oltp
+        .resolve_municipality_info(&detail.signal.territory_id)
+        .await?
+        .map(|info| info.municipality_id);
+    let mut scope_tids = vec![detail.signal.territory_id.clone()];
+    if let Some(ref mid) = mun_id_opt
+        && mid != &detail.signal.territory_id
+    {
+        scope_tids.push(mid.clone());
+    }
+    let mut deterministic_edges: Vec<FiscalFlowEdgeOut> = Vec::new();
+    let mut seen_edge_ids: HashSet<String> = HashSet::new();
+    for tid in &scope_tids {
+        let edges = state
+            .oltp
+            .list_fiscal_flow_edges(tid, None, Some(FiscalEdgeKind::DeterministicKey))
+            .await?;
+        for edge in edges {
+            // Defense-in-depth: strictly allow DeterministicKey (never OpaqueGap or FungiblePool).
+            if edge.edge_kind == FiscalEdgeKind::DeterministicKey && seen_edge_ids.insert(edge.id.clone())
+            {
+                deterministic_edges.push(edge);
+            }
+        }
+    }
+    let deterministic_key_total_cents: i128 = deterministic_edges
+        .iter()
+        .map(|e| i128::from(e.weight_cents.max(0)))
+        .sum();
+
+    let db = state.civic_sql_db()?;
+    let scope_tids_for_db = scope_tids.clone();
+    let (s2id_disasters, diario_indicators, ctx_provenance) =
+        tokio::task::spawn_blocking(move || -> StoreResult<(Vec<Value>, Vec<Value>, Vec<Value>)> {
+            let mut s2id_out = Vec::new();
+            let mut diario_out = Vec::new();
+            let mut prov_out = Vec::new();
+            let mut seen_ind = HashSet::new();
+            let mut seen_prov = HashSet::new();
+
+            for tid in &scope_tids_for_db {
+                let s2id_rows = db.query_rows(
+                    "SELECT metric_key, metric_value_x10000, unit, reference_year, source_name
+                     FROM territory_indicators
+                     WHERE territory_id = ?1 AND metric_key LIKE 's2id_%'
+                     ORDER BY reference_year DESC, metric_key ASC LIMIT 20",
+                    &[SqlParam::from(tid.as_str())],
+                )?;
+                for r in s2id_rows {
+                    let mk = r.get_string(0)?;
+                    let yr = r.get_i64(3)?;
+                    if seen_ind.insert((tid.clone(), mk.clone(), yr)) {
+                        s2id_out.push(json!({
+                            "territory_id": tid,
+                            "metric_key": mk,
+                            "metric_value_x10000": r.get_i64(1)?,
+                            "unit": r.get_string(2)?,
+                            "reference_year": yr,
+                            "source_name": r.get_string(4)?,
+                            "non_causal": true,
+                        }));
+                    }
+                }
+
+                let qd_rows = db.query_rows(
+                    "SELECT metric_key, metric_value_x10000, unit, reference_year, source_name
+                     FROM territory_indicators
+                     WHERE territory_id = ?1 AND metric_key LIKE 'querido_diario_%'
+                     ORDER BY reference_year DESC, metric_key ASC LIMIT 10",
+                    &[SqlParam::from(tid.as_str())],
+                )?;
+                for r in qd_rows {
+                    let mk = r.get_string(0)?;
+                    let yr = r.get_i64(3)?;
+                    if seen_ind.insert((tid.clone(), mk.clone(), yr)) {
+                        diario_out.push(json!({
+                            "territory_id": tid,
+                            "metric_key": mk,
+                            "metric_value_x10000": r.get_i64(1)?,
+                            "unit": r.get_string(2)?,
+                            "reference_year": yr,
+                            "source_name": r.get_string(4)?,
+                            "non_causal": true,
+                        }));
+                    }
+                }
+
+                let prov_rows = db.query_rows(
+                    "SELECT source_code, source_label, status, reference_year, detail
+                     FROM territory_data_provenance
+                     WHERE territory_id = ?1
+                       AND source_code IN ('s2id_atlas_desastres', 'querido_diario_municipios', 'querido_diario_gazettes')
+                     ORDER BY reference_year DESC, source_code ASC",
+                    &[SqlParam::from(tid.as_str())],
+                )?;
+                for r in prov_rows {
+                    let sc = r.get_string(0)?;
+                    let yr = r.get_opt_i64(3)?;
+                    if seen_prov.insert((tid.clone(), sc.clone(), yr)) {
+                        prov_out.push(json!({
+                            "territory_id": tid,
+                            "source_code": sc,
+                            "source_label": r.get_string(1)?,
+                            "status": r.get_string(2)?,
+                            "reference_year": yr,
+                            "detail": r.get_string(4)?,
+                            "non_causal": true,
+                        }));
+                    }
+                }
+            }
+            Ok((s2id_out, diario_out, prov_out))
+        })
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao carregar contexto territorial: {e}")))??;
+
+    let contextual_evidence_pack = json!({
+        "territory_id": detail.signal.territory_id,
+        "municipality_id": mun_id_opt,
+        "causal_attribution": false,
+        "non_causal": true,
+        "epistemic_classification": "non_causal_contextual_evidence",
+        "epistemic_label": "Contexto territorial não-causal (S2iD/Diários) e apenas arestas DeterministicKey; jamais atribui fontes fungíveis ou transferências opacas.",
+        "allowed_edge_kind": "DeterministicKey",
+        "excluded_edge_kinds": ["OpaqueGap", "FungiblePool", "StructuralAffiliation"],
+        "deterministic_key_edges_count": deterministic_edges.len(),
+        "deterministic_key_total_cents": deterministic_key_total_cents,
+        "deterministic_key_edges": deterministic_edges,
+        "territorial_context": {
+            "non_causal": true,
+            "s2id_disasters": s2id_disasters,
+            "diarios": {
+                "indicators": diario_indicators,
+                "official_urls": diario_urls.into_iter().collect::<Vec<_>>(),
+            },
+            "provenance": ctx_provenance,
+        },
+    });
 
     let target_names: Vec<String> = direct_targets
         .iter()
@@ -507,6 +998,7 @@ pub async fn signal_dispatch_pack_handler(
         "structural_load": structural_load,
         "top_legislators": top_legislators,
         "legal_packs": legal_packs,
+        "contextual_evidence_pack": contextual_evidence_pack,
         "generated_at": utc_now_iso(),
     })))
 }

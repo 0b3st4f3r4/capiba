@@ -9,7 +9,10 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use capiba_core::cpf::pseudonymize_actor;
 use capiba_core::sha256::sha256_hex;
-use capiba_store::algedonia_repo::{MediatedSignalInput, SignalReceiptOut, SubmitSignalInput};
+use capiba_store::algedonia_repo::{
+    ContractSubjectTargetInput, MediatedSignalInput, SignalReceiptOut, SubmitSignalInput,
+    SubmitSignalWithTargetInput,
+};
 use capiba_store::auth_repo::{
     TerritorialEligibilityPass, verify_territorial_eligibility_pass_against_trusted,
     verify_territorial_eligibility_pass_with_public_key,
@@ -278,30 +281,60 @@ pub async fn create_signal_handler(
     });
 
     let outbox_ctx = state.outbox_ctx();
-    let receipt = state
-        .oltp
-        .submit_signal(
-            &SubmitSignalInput {
-                territory_id: body.territory_id,
-                summary: body.summary,
-                severity: body.severity,
-                reporter_pseudonym_hash: pseudonym,
-                reporter_pep_declared,
-                policy_domain_code: body.policy_domain_code,
-                demand_nature: body.demand_nature,
-                federative_sphere: body.federative_sphere,
-                facility_id: body.facility_id,
-                external_protocol_channel: body.external_protocol_channel,
-                external_protocol_code: body.external_protocol_code,
-                location_verification_status: String::from(loc_ver.status.as_code()),
-                preassigned_signal_id: Some(signal_id),
-                author_corroborate_nullifier,
-                author_attest_nullifier,
-                protective_mode: body.protective_mode,
-            },
-            Some(&outbox_ctx),
-        )
-        .await?;
+    let base_input = SubmitSignalInput {
+        territory_id: body.territory_id,
+        summary: body.summary,
+        severity: body.severity,
+        reporter_pseudonym_hash: pseudonym,
+        reporter_pep_declared,
+        policy_domain_code: body.policy_domain_code,
+        demand_nature: body.demand_nature,
+        federative_sphere: body.federative_sphere,
+        facility_id: body.facility_id,
+        external_protocol_channel: body.external_protocol_channel,
+        external_protocol_code: body.external_protocol_code,
+        location_verification_status: String::from(loc_ver.status.as_code()),
+        preassigned_signal_id: Some(signal_id),
+        author_corroborate_nullifier,
+        author_attest_nullifier,
+        protective_mode: body.protective_mode,
+    };
+    let subject_input = ContractSubjectTargetInput {
+        target_subject_kind: body.target_subject_kind,
+        contract_id: body.contract_id,
+        contractor_id: body.contractor_id,
+        contractor_cnpj: body.contractor_cnpj,
+        cnpj_root_8: body.cnpj_root_8,
+        concession_id: body.concession_id,
+    };
+    let has_subject_target = [
+        &subject_input.target_subject_kind,
+        &subject_input.contract_id,
+        &subject_input.contractor_id,
+        &subject_input.contractor_cnpj,
+        &subject_input.cnpj_root_8,
+        &subject_input.concession_id,
+    ]
+    .into_iter()
+    .any(|opt| opt.as_deref().is_some_and(|s| !s.trim().is_empty()));
+
+    let receipt = if has_subject_target {
+        state
+            .oltp
+            .submit_signal_with_target(
+                &SubmitSignalWithTargetInput {
+                    base: base_input,
+                    subject: subject_input,
+                },
+                Some(&outbox_ctx),
+            )
+            .await?
+    } else {
+        state
+            .oltp
+            .submit_signal(&base_input, Some(&outbox_ctx))
+            .await?
+    };
 
     Ok((StatusCode::CREATED, Json(receipt)))
 }

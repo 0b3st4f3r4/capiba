@@ -472,3 +472,86 @@ async fn sync_lakehouse_e2e_populates_manifest_pmtiles_200_and_vector_hits() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn phase2_lakehouse_regional_overlap_http_enforces_deterministic_keys() {
+    let tmp = std::env::temp_dir().join(format!("capiba_p2_lk_overlap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("lk_overlap.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    {
+        let conn = capiba_store::db::open_connection(&db_path).expect("open db");
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', '{\"uf\":\"PE\"}', '2026-12-08T00:00:00Z');
+             INSERT OR IGNORE INTO contractors (id, cnpj, legal_name, entity_kind, source_name, cnpj_root_8, created_at) VALUES
+                ('ctr-ov-1', '55667788000101', 'Regional Serviços A LTDA', 'empresa_privada', 'PNCP', '55667788', '2026-12-08T00:00:00Z'),
+                ('ctr-ov-2', '55667788000282', 'Regional Serviços Filial LTDA', 'empresa_privada', 'PNCP', '55667788', '2026-12-08T00:00:00Z');
+             INSERT OR IGNORE INTO contractor_partners_qsa (contractor_id, partner_name, partner_doc_hash, role_description, reference_year, source_name) VALUES
+                ('ctr-ov-1', 'Sócio Regional Compartilhado', 'hash-socio-reg-1', 'Sócio-Administrador', 2025, 'RFB'),
+                ('ctr-ov-2', 'Sócio Regional Compartilhado', 'hash-socio-reg-1', 'Sócio-Administrador', 2025, 'RFB');
+             INSERT OR IGNORE INTO public_contracts (
+                id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code,
+                object_summary, initial_value_cents, amendments_value_cents, paid_value_cents,
+                start_date, status, source_name, updated_at
+             ) VALUES
+                ('ct-ov-rec', 'CT-OV-1', 'ctr-ov-1', 'sec-educ-recife', 'br-pe-recife', 'educacao', 'Transporte escolar Recife', 40000000, 0, 20000000, '2025-01-01', 'active', 'PNCP', '2026-12-08T00:00:00Z'),
+                ('ct-ov-oli', 'CT-OV-2', 'ctr-ov-1', 'sec-educ-recife', 'br-pe-olinda', 'educacao', 'Transporte escolar Olinda', 30000000, 0, 15000000, '2025-01-01', 'active', 'PNCP', '2026-12-08T00:00:00Z'),
+                ('ct-ov-r8',  'CT-OV-3', 'ctr-ov-2', 'sec-educ-recife', 'br-pe-olinda', 'educacao', 'Filial Olinda', 10000000, 0, 5000000, '2025-01-01', 'active', 'PNCP', '2026-12-08T00:00:00Z');",
+        )
+        .expect("seed overlap");
+    }
+
+    let state = AppState::new(
+        db_path,
+        static_dir,
+        web_dir,
+        String::from("lk-ov-salt"),
+        "lk-ov-seed",
+    )
+    .expect("state");
+    let app = create_router(state);
+
+    let (st_ok, ov_bytes) = send_raw(
+        &app,
+        Method::GET,
+        "/api/lakehouse/graph/regional-overlap?mesh_id=sus_cir&territory_ids=br-pe-recife,br-pe-olinda",
+        None,
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+    let ov: Value = serde_json::from_slice(&ov_bytes).unwrap();
+    assert_eq!(ov["mesh_id"], "sus_cir");
+    assert!(
+        !ov["overlapping_contractors"].as_array().unwrap().is_empty(),
+        "expected shared contractor across Recife and Olinda: {ov}"
+    );
+    assert!(
+        !ov["overlapping_cnpj_root8_groups"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "expected cnpj_root_8 group overlap: {ov}"
+    );
+    assert!(
+        ov["total_regional_deterministic_flow_cents"]
+            .as_i64()
+            .unwrap()
+            >= 80_000_000
+    );
+
+    let (st_bad, _) = send_raw(
+        &app,
+        Method::GET,
+        "/api/lakehouse/graph/regional-overlap?mesh_id=",
+        None,
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

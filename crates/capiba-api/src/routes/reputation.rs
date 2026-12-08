@@ -2,16 +2,28 @@
 
 //! 4D Anti-Shadow Reputation Engine and Official Outcomes & Transparency Index routes.
 
+use std::collections::BTreeSet;
+
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
+use capiba_core::capital::{
+    REGULATOR_PARALLEL_GATE_MIN_S3_DIVERGENCES, REGULATOR_PARALLEL_GATE_SLA_DAYS,
+    RegulatoryInertiaInput, compute_regulatory_inertia_metrics,
+};
 use capiba_stoch::disclosure::{BindingAxisTag, Level1Cue, RegimeTag};
+use capiba_stoch::math::CoddValue;
+use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::reputation_repo::{
     ReputationProfileOut, ReputationRankingItemOut, compute_level1_cue_from_profile,
 };
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::dto::RankingQuery;
 use crate::error::ApiResult;
+use crate::routes::territories::compute_intersectional_equity_json_db;
 use crate::state::AppState;
 
 fn build_level1_disclosure(profile: &ReputationProfileOut) -> Value {
@@ -113,6 +125,281 @@ pub async fn reputation_rankings_handler(
     Ok(Json(items))
 }
 
+#[derive(Deserialize, Default)]
+pub struct RegulatoryInertiaQuery {
+    pub authority_id: Option<String>,
+    pub territory_id: Option<String>,
+}
+
+fn codd_status_and_ppm(v: CoddValue) -> (&'static str, Option<i64>) {
+    match v {
+        CoddValue::Known(p) => ("known", Some(p)),
+        CoddValue::ApplicableUnknown => ("applicable_unknown", None),
+        CoddValue::Inapplicable => ("inapplicable", None),
+        CoddValue::NotAskable => ("not_askable", None),
+    }
+}
+
+fn compute_regulatory_inertia_json_db(
+    db: &CivicSqlDb,
+    authority_id: Option<&str>,
+    territory_id: Option<&str>,
+) -> StoreResult<Value> {
+    let mut regulator_ids: BTreeSet<String> = BTreeSet::new();
+    let mut covered_territories: BTreeSet<String> = BTreeSet::new();
+    let mut is_regulatory_authority = false;
+
+    if let Some(aid) = authority_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(row) = db.query_opt(
+            "SELECT unit_kind FROM authority_units WHERE id = ?1",
+            &[SqlParam::from(aid)],
+        )? {
+            let uk = row.get_string(0)?;
+            is_regulatory_authority = uk == "regulatory_agency";
+            regulator_ids.insert(aid.to_owned());
+        } else {
+            return Err(StoreError::NotFound(format!("Autoridade inexistente: {aid}")));
+        }
+        let terr_rows = db.query_rows(
+            "SELECT territory_id FROM authority_territories WHERE authority_unit_id = ?1",
+            &[SqlParam::from(aid)],
+        )?;
+        for r in terr_rows {
+            covered_territories.insert(r.get_string(0)?);
+        }
+        let mc_rows = db.query_rows(
+            "SELECT DISTINCT mc.territory_id
+             FROM municipality_concessions mc
+             JOIN regulated_concessions rc ON rc.id = mc.concession_id
+             WHERE rc.regulator_authority_id = ?1",
+            &[SqlParam::from(aid)],
+        )?;
+        for r in mc_rows {
+            covered_territories.insert(r.get_string(0)?);
+        }
+    }
+
+    if let Some(tid) = territory_id.map(str::trim).filter(|s| !s.is_empty()) {
+        covered_territories.insert(tid.to_owned());
+        let anc_rows = db.query_rows(
+            "WITH RECURSIVE anc(id, parent_id, depth) AS (
+                SELECT id, parent_id, 0 FROM territories WHERE id = ?1
+                UNION ALL
+                SELECT t.id, t.parent_id, a.depth + 1
+                FROM territories t JOIN anc a ON t.id = a.parent_id
+                WHERE a.depth < 16
+             )
+             SELECT id FROM anc",
+            &[SqlParam::from(tid)],
+        )?;
+        let mut anc_ids: Vec<String> = Vec::new();
+        for r in anc_rows {
+            let id = r.get_string(0)?;
+            anc_ids.push(id);
+        }
+        for aid_row in db.query_rows(
+            "SELECT DISTINCT rc.regulator_authority_id
+             FROM municipality_concessions mc
+             JOIN regulated_concessions rc ON rc.id = mc.concession_id
+             WHERE mc.territory_id = ?1",
+            &[SqlParam::from(tid)],
+        )? {
+            regulator_ids.insert(aid_row.get_string(0)?);
+            is_regulatory_authority = true;
+        }
+        for anc_id in &anc_ids {
+            for r in db.query_rows(
+                "SELECT DISTINCT u.id
+                 FROM authority_units u
+                 JOIN authority_territories at ON at.authority_unit_id = u.id
+                 WHERE at.territory_id = ?1
+                   AND u.unit_kind = 'regulatory_agency'
+                   AND u.active = 1",
+                &[SqlParam::from(anc_id.as_str())],
+            )? {
+                regulator_ids.insert(r.get_string(0)?);
+                is_regulatory_authority = true;
+            }
+        }
+    }
+
+    let mut total_responses: i64 = 0;
+    let mut protelatory_responses: i64 = 0;
+    let mut contested_responses: i64 = 0;
+    let mut max_response_sla_days: i64 = 0;
+    let mut tariff_hike_under_stress_flag = false;
+    let mut fines_imposed_cents: i64 = 0;
+    let mut fines_collected_cents: i64 = 0;
+    let now = Utc::now();
+
+    for rid in &regulator_ids {
+        let resp_rows = db.query_rows(
+            "SELECT event_kind, evidence_hash, verified_by_authority
+             FROM authority_events
+             WHERE authority_unit_id = ?1
+               AND event_kind IN ('authority_response', 'response_contested', 'response_contested_by_community')",
+            &[SqlParam::from(rid.as_str())],
+        )?;
+        for r in resp_rows {
+            let ek = r.get_string(0)?;
+            let ev = r.get_opt_string(1)?;
+            let verified = r.get_i64(2)? != 0;
+            if ek == "authority_response" {
+                total_responses += 1;
+                let has_ev = ev.as_deref().is_some_and(|s| !s.trim().is_empty());
+                if !has_ev || !verified {
+                    protelatory_responses += 1;
+                }
+            } else if matches!(
+                ek.as_str(),
+                "response_contested" | "response_contested_by_community"
+            ) {
+                contested_responses += 1;
+            }
+        }
+
+        let open_sigs = db.query_rows(
+            "SELECT DISTINCT s.created_at
+             FROM algedonic_signals s
+             LEFT JOIN signal_authority_targets sat
+               ON sat.signal_id = s.id AND sat.authority_unit_id = ?1
+             WHERE s.trust_tier NOT IN ('resolved_confirmed', 'retracted')
+               AND (s.primary_authority_unit_id = ?1 OR (sat.authority_unit_id = ?1 AND sat.status != 'reference_only'))",
+            &[SqlParam::from(rid.as_str())],
+        )?;
+        for r in open_sigs {
+            let created_at = r.get_string(0)?;
+            if let Ok(dt) = DateTime::parse_from_rfc3339(&created_at) {
+                let days = (now - dt.with_timezone(&Utc)).num_days().max(0);
+                if days > max_response_sla_days {
+                    max_response_sla_days = days;
+                }
+            }
+        }
+
+        let conc_rows = db.query_rows(
+            "SELECT metadata_json FROM regulated_concessions WHERE regulator_authority_id = ?1",
+            &[SqlParam::from(rid.as_str())],
+        )?;
+        for r in conc_rows {
+            let meta_raw = r.get_string(0)?;
+            if let Ok(meta) = serde_json::from_str::<Value>(&meta_raw) {
+                if meta
+                    .get("tariff_hike_under_stress")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    tariff_hike_under_stress_flag = true;
+                }
+                if let Some(imposed) = meta.get("fines_imposed_cents").and_then(Value::as_i64) {
+                    fines_imposed_cents = fines_imposed_cents.saturating_add(imposed.max(0));
+                }
+                if let Some(collected) = meta.get("fines_collected_cents").and_then(Value::as_i64) {
+                    fines_collected_cents = fines_collected_cents.saturating_add(collected.max(0));
+                }
+            }
+        }
+    }
+    protelatory_responses = protelatory_responses.saturating_add(contested_responses);
+
+    let mut total_s3_audits: i64 = 0;
+    let mut regulator_s3_divergences: i64 = 0;
+    let mut seen_audit_ids: BTreeSet<String> = BTreeSet::new();
+    for tid in &covered_territories {
+        let rows = db.query_rows(
+            "SELECT id, finding_status FROM field_audits_s3star WHERE territory_id = ?1",
+            &[SqlParam::from(tid.as_str())],
+        )?;
+        for r in rows {
+            let aid = r.get_string(0)?;
+            if seen_audit_ids.insert(aid) {
+                total_s3_audits += 1;
+                let st = r.get_string(1)?;
+                if matches!(st.as_str(), "irregularity_found" | "access_denied") {
+                    regulator_s3_divergences += 1;
+                }
+            }
+        }
+    }
+
+    let metrics = compute_regulatory_inertia_metrics(RegulatoryInertiaInput {
+        total_responses,
+        protelatory_responses,
+        total_s3_audits,
+        regulator_s3_divergences,
+        tariff_hike_under_stress_flag,
+        fines_imposed_cents,
+        fines_collected_cents,
+        max_response_sla_days,
+    });
+    let parallel_gate = metrics.should_trigger_parallel_gate();
+    let (prot_status, prot_ppm) = codd_status_and_ppm(metrics.protelatory_response_ppm);
+    let (div_status, div_ppm) = codd_status_and_ppm(metrics.regulator_s3_divergence_ppm);
+    let (fine_status, fine_ppm) = codd_status_and_ppm(metrics.fine_collection_ppm);
+
+    Ok(json!({
+        "authority_id": authority_id,
+        "territory_id": territory_id,
+        "is_regulatory_authority": is_regulatory_authority,
+        "regulator_ids": regulator_ids.into_iter().collect::<Vec<_>>(),
+        "total_responses": total_responses,
+        "protelatory_responses": protelatory_responses,
+        "protelatory_response_ppm": prot_ppm,
+        "protelatory_response_status": prot_status,
+        "total_s3_audits": total_s3_audits,
+        "regulator_s3_divergences": metrics.regulator_s3_divergences,
+        "regulator_s3_divergence_ppm": div_ppm,
+        "regulator_s3_divergence_status": div_status,
+        "tariff_hike_under_stress_flag": metrics.tariff_hike_under_stress_flag,
+        "fines_imposed_cents": fines_imposed_cents,
+        "fines_collected_cents": fines_collected_cents,
+        "fine_collection_ppm": fine_ppm,
+        "fine_collection_status": fine_status,
+        "max_response_sla_days": metrics.max_response_sla_days,
+        "parallel_gate_triggered": parallel_gate,
+        "parallel_gate_s1_to_s2_s3": {
+            "triggered": parallel_gate,
+            "min_s3_divergences_threshold": REGULATOR_PARALLEL_GATE_MIN_S3_DIVERGENCES,
+            "sla_days_threshold": REGULATOR_PARALLEL_GATE_SLA_DAYS,
+            "bypass_targets": ["PROCON", "DPE/DPU", "MP", "TCE/TCU", "CADE"],
+        },
+    }))
+}
+
+/// `GET /api/reputation/regulatory-inertia?authority_id=...&territory_id=...`:
+/// exposes regulatory capture/inertia metrics (`protelatory_response_ppm`, `regulator_s3_divergence_ppm`,
+/// `tariff_hike_under_stress_flag`, `fine_collection_ppm`) and the parallel `S1 -> S2/S3` gate status.
+pub async fn regulatory_inertia_handler(
+    State(state): State<AppState>,
+    Query(q): Query<RegulatoryInertiaQuery>,
+) -> ApiResult<Json<Value>> {
+    let auth_opt = q
+        .authority_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let terr_opt = q
+        .territory_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if auth_opt.is_none() && terr_opt.is_none() {
+        return Err(StoreError::BadRequest(String::from(
+            "Informe authority_id e/ou territory_id para avaliar inércia regulatória.",
+        ))
+        .into());
+    }
+    let db = state.civic_sql_db()?;
+    let out = tokio::task::spawn_blocking(move || {
+        compute_regulatory_inertia_json_db(&db, auth_opt.as_deref(), terr_opt.as_deref())
+    })
+    .await
+    .map_err(|e| StoreError::BadRequest(format!("Erro interno de tarefa: {e}")))??;
+    Ok(Json(out))
+}
+
 pub async fn reputation_profile_handler(
     State(state): State<AppState>,
     AxumPath((entity_type, entity_id)): AxumPath<(String, String)>,
@@ -137,6 +424,33 @@ pub async fn reputation_profile_handler(
             .list_equivocation_certificates(Some(&entity_type), Some(&entity_id), None)
             .await?
     };
+
+    let (regulatory_inertia, intersectional_equity) = if matches!(
+        entity_type.as_str(),
+        "authority" | "territory"
+    ) {
+        let db = state.civic_sql_db()?;
+        let et = entity_type.clone();
+        let eid = entity_id.clone();
+        tokio::task::spawn_blocking(move || -> StoreResult<(Option<Value>, Option<Value>)> {
+            let inertia = if et == "authority" {
+                Some(compute_regulatory_inertia_json_db(&db, Some(&eid), None)?)
+            } else {
+                Some(compute_regulatory_inertia_json_db(&db, None, Some(&eid))?)
+            };
+            let equity = if et == "territory" {
+                Some(compute_intersectional_equity_json_db(&db, &eid, None)?)
+            } else {
+                None
+            };
+            Ok((inertia, equity))
+        })
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro interno de tarefa: {e}")))??
+    } else {
+        (None, None)
+    };
+
     let mut val = serde_json::to_value(&profile).map_err(capiba_store::error::StoreError::from)?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert(String::from("disclosure_level1"), disclosure_level1);
@@ -148,6 +462,12 @@ pub async fn reputation_profile_handler(
             String::from("equivocation_certificates"),
             serde_json::to_value(equivocations).map_err(capiba_store::error::StoreError::from)?,
         );
+        if let Some(inertia) = regulatory_inertia {
+            obj.insert(String::from("regulatory_inertia"), inertia);
+        }
+        if let Some(equity) = intersectional_equity {
+            obj.insert(String::from("intersectional_equity"), equity);
+        }
     }
     Ok(Json(val))
 }

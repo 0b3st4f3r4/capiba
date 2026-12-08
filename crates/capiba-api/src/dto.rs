@@ -339,6 +339,18 @@ pub struct SubmitSignalReq {
     pub actor_pubkey_hex: Option<String>,
     #[serde(default)]
     pub protective_mode: bool,
+    #[serde(default)]
+    pub target_subject_kind: Option<String>,
+    #[serde(default)]
+    pub contract_id: Option<String>,
+    #[serde(default)]
+    pub contractor_id: Option<String>,
+    #[serde(default)]
+    pub contractor_cnpj: Option<String>,
+    #[serde(default)]
+    pub cnpj_root_8: Option<String>,
+    #[serde(default)]
+    pub concession_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -605,6 +617,11 @@ pub struct FrostCeremonyApiReq {
     pub assembly_id_hex: Option<String>,
     pub ucan_cid_hex: Option<String>,
     pub attempt: Option<u64>,
+    pub quota_committee: Option<capiba_federation::QuotaCommitteeRoster>,
+    pub participating_signers: Option<Vec<u16>>,
+    #[serde(default)]
+    pub intra_macroregion_substitutions: Vec<(u16, u16)>,
+    pub checkpoint_kind: Option<capiba_federation::CheckpointGovernanceKind>,
 }
 
 #[derive(Deserialize, Default)]

@@ -565,3 +565,105 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn phase2_fiscal_flows_and_clientelism_risk_alert_http() {
+    let tmp = std::env::temp_dir().join(format!("capiba_p2_cap_flow_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("cap_flow.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    {
+        let conn = open_connection(&db_path).expect("open db");
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO mandates (id, authority_unit_id, holder_name, role_title, party_acronym, term_start, status, election_year, term_status, created_at) VALUES
+                ('m-cli-1', 'sec-educ-recife', 'Parlamentar Concentrado', 'Deputado Federal', 'PART', '2023-02-01', 'active', 2022, 'in_office', '2026-12-08T00:00:00Z');
+             INSERT OR REPLACE INTO mandate_territory_votes (mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name) VALUES
+                ('m-cli-1', 'br-pe-recife', 2022, 80000, 800000, 'TSE');
+             INSERT OR REPLACE INTO territory_indicators (
+                territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at
+             ) VALUES (
+                'br-pe-recife', 'capag_rcl_brl', 10000000000, 'BRL', 2025, 'STN', '2026-12-08T00:00:00Z'
+             );
+             INSERT OR IGNORE INTO parliamentary_amendments (
+                id, mandate_id, territory_id, policy_domain_code, fiscal_year, allocated_cents, paid_cents, purpose, source_name, updated_at
+             ) VALUES (
+                'am-cli-1', 'm-cli-1', 'br-pe-recife', 'saude', 2025, 10000000, 10000000, 'Emenda individual', 'Transferegov', '2026-12-08T00:00:00Z'
+             );
+             INSERT OR REPLACE INTO fiscal_flow_edges (
+                id, source_node_type, source_node_id, target_node_type, target_node_id,
+                edge_kind, weight_cents, fiscal_year, territory_id, policy_domain_code,
+                cnpj_root_8, source_name, metadata_json, created_at
+             ) VALUES
+                ('fe-det-1', 'authority_unit', 'sec-educ-recife', 'hub_municipality', 'br-pe-recife', 'DeterministicKey', 60000000, 2025, 'br-pe-recife', 'educacao', '11223344', 'PNCP', '{\"is_hub\":true}', '2026-12-08T00:00:00Z'),
+                ('fe-det-2', 'authority_unit', 'sec-educ-recife', 'contractor', 'ctr-2', 'DeterministicKey', 40000000, 2025, 'br-pe-recife', 'educacao', '99887766', 'PNCP', '{}', '2026-12-08T00:00:00Z'),
+                ('fe-pool-1', 'loa', 'fpm-2025', 'territory', 'br-pe-recife', 'FungiblePool', 900000000, 2025, 'br-pe-recife', 'saude', NULL, 'STN', '{}', '2026-12-08T00:00:00Z'),
+                ('fe-op-1', 'mandate', 'm-cli-1', 'territory', 'br-pe-recife', 'OpaqueGap', 10000000, 2025, 'br-pe-recife', 'saude', NULL, 'Transferegov', '{}', '2026-12-08T00:00:00Z');",
+        )
+        .expect("seed fiscal flows and clientelism");
+    }
+
+    let state = AppState::new(
+        db_path.clone(),
+        static_dir,
+        web_dir,
+        String::from("p2-cap-salt"),
+        "p2-cap-seed",
+    )
+    .expect("state");
+    let app = create_router(state);
+
+    // 1. GET /api/capital/fiscal-flows sums ONLY DeterministicKey
+    let (st_ff, ff) = send(
+        &app,
+        Method::GET,
+        "/api/capital/fiscal-flows?territory_id=br-pe-recife&fiscal_year=2025",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_ff, StatusCode::OK, "fiscal-flows failed: {ff}");
+    assert_eq!(ff["summary"]["deterministic_weight_cents"], 100_000_000);
+    assert_eq!(ff["summary"]["hub_weight_cents"], 60_000_000);
+    assert_eq!(ff["summary"]["hub_capture_ratio_ppm"], 600_000);
+    assert_eq!(ff["summary"]["fungible_pool_edges"], 1);
+    assert_eq!(ff["summary"]["opaque_gap_edges"], 1);
+    assert_eq!(ff["edges"].as_array().unwrap().len(), 4);
+
+    // 2. GET /api/capital/clientelism-risk co-occurs HHI + discretionary/RCL + OpaqueGap => true
+    let (st_cl, cl) = send(
+        &app,
+        Method::GET,
+        "/api/capital/clientelism-risk?territory_id=br-pe-recife&fiscal_year=2025",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_cl, StatusCode::OK, "clientelism-risk failed: {cl}");
+    assert_eq!(cl["clientelism_risk_alert"], true);
+    assert_eq!(cl["high_electoral_hhi"], true);
+    assert_eq!(cl["high_discretionary_rcl_ratio"], true);
+    assert_eq!(cl["has_opaque_gap_or_s3star"], true);
+
+    // Removing OpaqueGap without S3* divergence drops clientelism_risk_alert to false
+    {
+        let conn = open_connection(&db_path).expect("open db");
+        conn.execute("DELETE FROM fiscal_flow_edges WHERE id = 'fe-op-1'", [])
+            .expect("delete opaque gap");
+    }
+    let (st_cl2, cl2) = send(
+        &app,
+        Method::GET,
+        "/api/capital/clientelism-risk?territory_id=br-pe-recife&fiscal_year=2025",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_cl2, StatusCode::OK);
+    assert_eq!(cl2["clientelism_risk_alert"], false);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
