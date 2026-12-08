@@ -318,10 +318,16 @@ async fn pep_declaration_validation_zero_pii_and_anonymous_civic_indicators_e2e(
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    // Sub-municipal neighborhood (br-pe-recife-ibura) fails closed: corroborations redacted publicly
     assert_eq!(sig_detail["reporter_pep_declared"], true);
-    assert_eq!(sig_detail["corroborations"]["citizens"], 1);
-    assert_eq!(sig_detail["corroborations"]["pep_citizens"], 1);
-    assert_eq!(sig_detail["pep_corroborations"], 1);
+    assert_eq!(sig_detail["corroborations"]["total"], 0);
+    assert_eq!(sig_detail["territory_id"], "br-pe-recife");
+    assert!(
+        sig_detail["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Relato protegido por sigilo local")
+    );
 
     // Advance signal to response_under_review in public DB to test PEP community attestation
     {
@@ -385,8 +391,56 @@ async fn pep_declaration_validation_zero_pii_and_anonymous_civic_indicators_e2e(
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(sig_detail_after["pep_attestations"], 1);
-    assert_eq!(sig_detail_after["pep_contest_attestations"], 1);
+    assert_eq!(sig_detail_after["corroborations"]["total"], 0);
+
+    // Promote municipal quorum in br-pe-recife (K >= 5, >= 5k pop) and verify unredacted PEP counts
+    {
+        let mut pub_conn = capiba_store::db::open_connection(&db_path).expect("open pub db");
+        pub_conn
+            .execute(
+                "UPDATE algedonic_signals SET territory_id = 'br-pe-recife' WHERE id = ?1",
+                [&signal_id],
+            )
+            .expect("move sig to municipal");
+        for i in 0..4 {
+            let s = capiba_store::algedonia_repo::submit_signal(
+                &mut pub_conn,
+                &capiba_store::algedonia_repo::SubmitSignalInput {
+                    territory_id: String::from("br-pe-recife"),
+                    summary: format!("Sinal municipal auxiliar {i} para atingir K >= 5."),
+                    severity: 3,
+                    reporter_pseudonym_hash: format!("pep-aux-k5-{i}"),
+                    policy_domain_code: Some(String::from("saude")),
+                    demand_nature: String::from("service_or_infrastructure_gap"),
+                    federative_sphere: Some(String::from("municipal")),
+                    location_verification_status: String::from("not_provided"),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("aux sig");
+            pub_conn
+                .execute(
+                    "UPDATE algedonic_signals SET trust_tier = 'corroborated' WHERE id = ?1",
+                    [&s.signal_id],
+                )
+                .expect("promote aux sig");
+        }
+    }
+    let (st, recife_detail) = send(
+        &app,
+        Method::GET,
+        &format!("/api/signals/{signal_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(recife_detail["corroborations"]["citizens"], 1);
+    assert_eq!(recife_detail["corroborations"]["pep_citizens"], 1);
+    assert_eq!(recife_detail["pep_corroborations"], 1);
+    assert_eq!(recife_detail["pep_attestations"], 1);
+    assert_eq!(recife_detail["pep_contest_attestations"], 1);
 
     // 7. S3* field audit by PEP citizen propagates actor_pep_declared and pep_witness_count
     let s3_scope = s3star_action_scope(None, Some("fac-cmei-ibura"));

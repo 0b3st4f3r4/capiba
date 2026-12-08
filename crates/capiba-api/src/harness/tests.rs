@@ -969,12 +969,165 @@ fn provisional_rollup_receipt_stamping_and_anti_alibi_both_preserve() {
     let h_after = compute_harness_receipt_hash("nominal", "accepted", None, "prompt1", &refs);
     assert_ne!(h_before, h_after);
 
-    let fde_after = merge_anti_alibi_vector_fde(
+    let fde_unpaired = merge_anti_alibi_vector_fde(
         VectorCollection::ResponsesAndS3Star,
         FdeState::True,
         "VEC:RESP:99",
         EvidenceProvenanceClass::CorroboratedField,
+        Some("ter_reg_macro_ne"),
+        "Resposta regular sem vínculo com CT-1",
         &bundle,
     );
-    assert_eq!(fde_after, FdeState::Both);
+    assert_eq!(
+        fde_unpaired,
+        FdeState::True,
+        "unpaired conflict must NOT globally invert unrelated ResponsesAndS3Star"
+    );
+
+    let fde_paired_ref = merge_anti_alibi_vector_fde(
+        VectorCollection::ResponsesAndS3Star,
+        FdeState::True,
+        "VEC:s3star:CT-1",
+        EvidenceProvenanceClass::CorroboratedField,
+        Some("ter_reg_macro_ne"),
+        "Vistoria no contrato CT-1 aponta irregularidade",
+        &bundle,
+    );
+    assert_eq!(fde_paired_ref, FdeState::Both);
+
+    // Paired PROV measured_zero <-> S3* irregularity_found in same (territory_id, domain)
+    bundle.territory_id = Some(String::from("br-pe-recife"));
+    bundle.sources_consulted.push(EvidenceSourceRef {
+        ref_id: String::from("PROV:sinisa"),
+        label: String::from("SINISA Saneamento"),
+        fde: String::from(FdeState::True.as_str()),
+        sha256: None,
+    });
+    bundle.context_lines.push(String::from(
+        "[PROV:sinisa] fonte=SINISA, status=measured_zero, fde=true, registros=0, detalhe=Zero oficial",
+    ));
+    let fde_paired_prov = merge_anti_alibi_vector_fde(
+        VectorCollection::ResponsesAndS3Star,
+        FdeState::True,
+        "VEC:s3star:saneamento:12",
+        EvidenceProvenanceClass::CorroboratedField,
+        Some("br-pe-recife"),
+        "s3star irregularity_found em saneamento e esgoto",
+        &bundle,
+    );
+    assert_eq!(fde_paired_prov, FdeState::Both);
+
+    // Cross-territory hit must NOT merge into Both
+    let fde_other_terr = merge_anti_alibi_vector_fde(
+        VectorCollection::ResponsesAndS3Star,
+        FdeState::True,
+        "VEC:s3star:saneamento:13",
+        EvidenceProvenanceClass::CorroboratedField,
+        Some("br-ba-salvador"),
+        "s3star irregularity_found em saneamento",
+        &bundle,
+    );
+    assert_eq!(fde_other_terr, FdeState::True);
+}
+
+#[test]
+fn strict_prov1_inheritance_excludes_transversal_meshes_and_honors_nuclear_municipal() {
+    use super::filter::resolve_provisional_rollup_provenance_db;
+    use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+
+    let db = CivicSqlDb::open_sqlite(std::path::Path::new(":memory:")).expect("mem db");
+    db.init_schema().expect("init schema");
+    let now = "2026-12-08T00:00:00Z";
+    db.in_transaction(|tx| {
+        tx.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+             ('br', NULL, 'country', 'Brasil', NULL, ?1),
+             ('br-uf-pe', 'br', 'state', 'Pernambuco', '26', ?1),
+             ('br-pe-recife', 'br-uf-pe', 'municipality', 'Recife', '2611606', ?1),
+             ('ter_reg_macro_ne', NULL, 'macroregion', 'Nordeste', NULL, ?1),
+             ('cir-pe-01', NULL, 'health_region', 'CIR I PE', NULL, ?1)",
+            &[SqlParam::from(now)],
+        )?;
+        tx.execute(
+            "INSERT INTO territory_meshes (mesh_id, mesh_kind, vintage_year, valid_from, is_exact_partition, source_name, created_at) VALUES
+             ('ibge_macro_5', 'macroregion', 2020, '2020-01-01', 1, 'ibge', ?1),
+             ('sus_cir', 'health_region', 2024, '2024-01-01', 0, 'datasus', ?1)",
+            &[SqlParam::from(now)],
+        )?;
+        tx.execute(
+            "INSERT INTO territory_closure (mesh_id, ancestor_id, descendant_id, depth) VALUES
+             ('ibge_macro_5', 'ter_reg_macro_ne', 'br-pe-recife', 2),
+             ('sus_cir', 'cir-pe-01', 'br-pe-recife', 1)",
+            &[],
+        )?;
+        tx.execute(
+            "INSERT INTO territory_rollup_snapshots (
+                mesh_id, territory_id, territory_level, valid_year, metric_code,
+                n_total, n_known, n_applicable_unknown, n_inapplicable, n_not_askable,
+                eligible_universe, coverage_ppm, num_sum_text, den_sum_text, ratio_codd_tag,
+                is_provisional, local_membership_manifest_sha256, data_epoch_sha256, computed_at
+             ) VALUES
+             ('sus_cir', 'cir-pe-01', 'health_region', 2025, 'saneamento_adequado_pct', 1, 1, 0, 0, 0, 1, 1000000, '500000', '1000000', 0, 1, 'cir_local', 'ep_cir', ?1),
+             ('ibge_macro_5', 'ter_reg_macro_ne', 'macroregion', 2025, 'saneamento_adequado_pct', 1, 1, 0, 0, 0, 1, 1000000, '500000', '1000000', 0, 1, 'macro_local', 'ep_macro', ?1)",
+            &[SqlParam::from(now)],
+        )?;
+        Ok(())
+    })
+    .expect("seed prov1");
+
+    // 1. Pure municipal query MUST NOT inherit prov:1 from sus_cir or unrequested ibge_macro_5
+    assert!(
+        resolve_provisional_rollup_provenance_db(
+            &db,
+            "br-pe-recife",
+            "Como está o saneamento em Recife?",
+            Some("br-pe-recife"),
+            None,
+        )
+        .is_none()
+    );
+
+    // 2. Direct query on transversal sus_cir node does NOT stamp prov:1
+    assert!(
+        resolve_provisional_rollup_provenance_db(
+            &db,
+            "cir-pe-01",
+            "Resumo da CIR I",
+            Some("cir-pe-01"),
+            None,
+        )
+        .is_none()
+    );
+
+    // 3. Explicit regional comparison against Macro DOES inherit prov:1 from ibge_macro_5
+    let macro_prov = resolve_provisional_rollup_provenance_db(
+        &db,
+        "br-pe-recife",
+        "Comparar Recife com a macrorregião Nordeste (ibge_macro_5)",
+        Some("br-pe-recife"),
+        None,
+    );
+    assert_eq!(macro_prov.as_ref().map(|x| x.0.as_str()), Some("macro_local"));
+
+    // 4. Provisional nuclear municipal LOA DOES stamp prov:1 on pure municipal query
+    db.execute(
+        "INSERT INTO budget_execution_loa (
+            territory_id, policy_domain_code, fiscal_year, loa_function_code,
+            authorized_cents, committed_cents, liquidated_cents, paid_cents,
+            source_name, is_provisional, updated_at
+         ) VALUES ('br-pe-recife', 'saude', 2025, '10', 1000, 500, 400, 300, 'SICONFI', 1, ?1)",
+        &[SqlParam::from(now)],
+    )
+    .expect("insert provisional loa");
+    let mun_prov = resolve_provisional_rollup_provenance_db(
+        &db,
+        "br-pe-recife",
+        "Como está a saúde em Recife?",
+        Some("br-pe-recife"),
+        None,
+    );
+    assert_eq!(
+        mun_prov.as_ref().map(|x| x.0.as_str()),
+        Some("municipal-nuclear")
+    );
 }

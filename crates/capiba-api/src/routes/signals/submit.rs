@@ -150,6 +150,7 @@ pub async fn create_signal_handler(
                         preassigned_signal_id: Some(signal_id),
                         author_corroborate_nullifier: None,
                         author_attest_nullifier: None,
+                        protective_mode: body.protective_mode,
                     },
                     mediated_entity_id: profile.entity_id.clone(),
                     mediated_entity_kind: profile.entity_kind.clone(),
@@ -296,6 +297,7 @@ pub async fn create_signal_handler(
                 preassigned_signal_id: Some(signal_id),
                 author_corroborate_nullifier,
                 author_attest_nullifier,
+                protective_mode: body.protective_mode,
             },
             Some(&outbox_ctx),
         )

@@ -727,3 +727,22 @@ export function buildTemporalVaultSealingMessage(
   const cleanNonce = String(nonce || "").trim();
   return `capiba:vault:v1|${normSha}|${cleanTerr}|${cleanCat}|${cleanNonce}`;
 }
+
+/**
+ * Exact format of `capiba_store::vault_repo::temporal_vault_sealing_message_v2`:
+ * `"capiba:vault:v2|{evidence_sha256}|{territory_id_or_empty}|{category}|{nonce}|{0|1}"`
+ */
+export function buildTemporalVaultSealingMessageV2(
+  evidenceSha256,
+  territoryId,
+  category,
+  nonce,
+  protectiveMode = false
+) {
+  const normSha = String(evidenceSha256 || "").trim().toLowerCase();
+  const cleanTerr = String(territoryId || "").trim();
+  const cleanCat = String(category || "").trim();
+  const cleanNonce = String(nonce || "").trim();
+  const protBit = protectiveMode ? "1" : "0";
+  return `capiba:vault:v2|${normSha}|${cleanTerr}|${cleanCat}|${cleanNonce}|${protBit}`;
+}

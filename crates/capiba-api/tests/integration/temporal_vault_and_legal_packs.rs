@@ -8,21 +8,27 @@ use axum::http::{Method, Request, StatusCode};
 use capiba_api::{AppState, create_router};
 use capiba_core::sha256::sha256_hex;
 use capiba_store::algedonia_repo::{SubmitSignalInput, corroborate_signal, submit_signal};
-use capiba_store::vault_repo::temporal_vault_sealing_message;
+use capiba_store::vault_repo::{
+    temporal_vault_sealing_message, temporal_vault_sealing_message_v2,
+};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-async fn send(
+async fn send_with_headers(
     app: &Router,
     method: Method,
     uri: &str,
     token: Option<&str>,
+    extra_headers: &[(&str, &str)],
     body: Option<Value>,
 ) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(t) = token {
         builder = builder.header("authorization", format!("Bearer {t}"));
+    }
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
     }
     let req = if let Some(b) = body {
         builder
@@ -39,6 +45,16 @@ async fn send(
         .expect("bytes");
     let val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
     (st, val)
+}
+
+async fn send(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    send_with_headers(app, method, uri, token, &[], body).await
 }
 
 fn seed_territory_and_mandates(db_path: &Path) -> (String, String) {
@@ -175,7 +191,7 @@ async fn temporal_vault_seal_verify_dispatch_legal_packs_and_level1_disclosure()
     let static_dir = tmp.join("static");
     let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
 
-    let state = AppState::new(
+    let mut state = AppState::new(
         db_path.clone(),
         static_dir,
         web_dir,
@@ -183,6 +199,9 @@ async fn temporal_vault_seal_verify_dispatch_legal_packs_and_level1_disclosure()
         "vault-packs-seed",
     )
     .expect("state");
+    let op_sk = SigningKey::from_bytes(&[99_u8; 32]);
+    let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+    state.operator_public_keys_hex = vec![op_pk_hex.clone()];
     let (sig_rec_id, sig_ssa_id) = seed_territory_and_mandates(&db_path);
     let app = create_router(state);
 
@@ -279,12 +298,31 @@ async fn temporal_vault_seal_verify_dispatch_legal_packs_and_level1_disclosure()
     assert_eq!(ver_res["custody_mirrored"], true);
     assert!(ver_res["externally_anchored"].is_boolean());
 
-    // 2. GET /api/signals/{id}/dispatch-pack (with Top-3 legislators + v_struct vs v_op + legal_packs)
-    let (st, pack) = send(
+    // 2. GET /api/signals/{id}/dispatch-pack: public unauthorized read blocked (403) on suppressed cell;
+    //    authorized operator receives full pack (Top-3 legislators + v_struct vs v_op + legal_packs)
+    let (st_unauth, _) = send(
         &app,
         Method::GET,
         &format!("/api/signals/{sig_rec_id}/dispatch-pack"),
         None,
+        None,
+    )
+    .await;
+    assert_eq!(st_unauth, StatusCode::FORBIDDEN);
+
+    let dp_nonce_1 = "dp-nonce-rec-1";
+    let dp_msg_1 = format!("capiba:dispatch-pack:v1|{sig_rec_id}|{dp_nonce_1}");
+    let dp_sig_1 = hex::encode(op_sk.sign(dp_msg_1.as_bytes()).to_bytes());
+    let (st, pack) = send_with_headers(
+        &app,
+        Method::GET,
+        &format!("/api/signals/{sig_rec_id}/dispatch-pack"),
+        None,
+        &[
+            ("x-capiba-operator-pubkey", &op_pk_hex),
+            ("x-capiba-operator-sig", &dp_sig_1),
+            ("x-capiba-nonce", dp_nonce_1),
+        ],
         None,
     )
     .await;
@@ -325,12 +363,20 @@ async fn temporal_vault_seal_verify_dispatch_legal_packs_and_level1_disclosure()
     assert!(leg_md.contains("Ana Silva"));
     assert!(leg_md.contains("15420 votos"));
 
-    // Territory with NO TSE votes -> honest pending TSE note
-    let (st, pack_ssa) = send(
+    // Territory with NO TSE votes -> honest pending TSE note (operator authorized for k=1 cell)
+    let dp_nonce_2 = "dp-nonce-ssa-2";
+    let dp_msg_2 = format!("capiba:dispatch-pack:v1|{sig_ssa_id}|{dp_nonce_2}");
+    let dp_sig_2 = hex::encode(op_sk.sign(dp_msg_2.as_bytes()).to_bytes());
+    let (st, pack_ssa) = send_with_headers(
         &app,
         Method::GET,
         &format!("/api/signals/{sig_ssa_id}/dispatch-pack"),
         None,
+        &[
+            ("x-capiba-operator-pubkey", &op_pk_hex),
+            ("x-capiba-operator-sig", &dp_sig_2),
+            ("x-capiba-nonce", dp_nonce_2),
+        ],
         None,
     )
     .await;
@@ -595,10 +641,55 @@ async fn phase1_regions_safe_channel_and_protective_vault_routes() {
     let reg_arr = regions.as_array().expect("regions array");
     assert!(reg_arr.iter().any(|r| r["id"] == "ter_reg_macro_ne"));
 
-    let (st_roll, rollup) = send(
+    // Default metric is saneamento_adequado_pct with automatic year resolution (read-only)
+    let (st_def, def_rollup) = send(
+        &app,
+        Method::GET,
+        "/api/regions/ter_reg_macro_ne/rollup?mesh_id=ibge_macro_5",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_def, StatusCode::OK, "GET default rollup: {def_rollup}");
+    assert_eq!(def_rollup["metric_code"], "saneamento_adequado_pct");
+
+    // GET ?recompute=true MUST be strictly read-only: cache-miss returns 404 without writing!
+    let (st_recomp_miss, _) = send(
         &app,
         Method::GET,
         "/api/regions/ter_reg_macro_ne/rollup?mesh_id=ibge_macro_5&year=2025&metric=populacao_total&recompute=true",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_recomp_miss, StatusCode::NOT_FOUND, "GET must never recompute on cache-miss");
+    let pop_snaps_count: i64 = sql_db
+        .query_opt(
+            "SELECT COUNT(*) FROM territory_rollup_snapshots WHERE metric_code = 'populacao_total'",
+            &[],
+        )
+        .unwrap()
+        .unwrap()
+        .get_i64(0)
+        .unwrap();
+    assert_eq!(pop_snaps_count, 0, "GET ?recompute=true must write zero rows");
+
+    // Explicitly precompute populacao_total via store job, then read via GET
+    capiba_store::regional_repo::recompute_regional_rollups_from_leaves_db(
+        &sql_db,
+        "ibge_macro_5",
+        2025,
+        "populacao_total",
+        true,
+        None,
+        Some(0),
+    )
+    .expect("precompute populacao_total");
+
+    let (st_roll, rollup) = send(
+        &app,
+        Method::GET,
+        "/api/regions/ter_reg_macro_ne/rollup?mesh_id=ibge_macro_5&year=2025&metric=populacao_total",
         None,
         None,
     )
@@ -651,7 +742,7 @@ async fn phase1_regions_safe_channel_and_protective_vault_routes() {
 
     let feed_req = Request::builder()
         .method(Method::GET)
-        .uri("/api/safe-channel/feed?bucket=3&after_seq=0&limit=16")
+        .uri("/api/safe-channel/feed?bucket=3&since_seq=0&limit=16")
         .body(Body::empty())
         .unwrap();
     let feed_resp = app.clone().oneshot(feed_req).await.unwrap();
@@ -662,20 +753,48 @@ async fn phase1_regions_safe_channel_and_protective_vault_routes() {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     assert!(feed_cc.contains("no-store"));
+    let feed_pragma = feed_resp
+        .headers()
+        .get(axum::http::header::PRAGMA)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(feed_pragma, "no-cache");
     let feed_bytes = axum::body::to_bytes(feed_resp.into_body(), 1024 * 64)
         .await
         .unwrap();
     let feed_json: Value = serde_json::from_slice(&feed_bytes).unwrap();
     assert_eq!(feed_json["entries"].as_array().unwrap().len(), 1);
-    assert_eq!(feed_json["entries"][0]["box_id"], "box_phase1_01");
+    assert!(feed_json["entries"][0].get("box_id").is_none(), "box_id must never be exposed in GET");
+    assert!(feed_json["entries"][0].get("created_at").is_none(), "second-precision created_at must not be exposed");
+    assert_eq!(feed_json["entries"][0]["bucket_seq"], 1);
 
-    // Protective mode vault seal blinds territory_id
+    // Protective mode vault seal requires v2 signature, blinds territory_id, and returns seal_salt_hex
     let author_sk = SigningKey::from_bytes(&[0x44; 32]);
     let author_pk_hex = hex::encode(author_sk.verifying_key().to_bytes());
     let ev_hash = sha256_hex(b"evidence-protective-mode");
     let nonce = "nonce-prot-1";
-    let msg = temporal_vault_sealing_message(&ev_hash, Some("br-pe-recife"), "retaliacao_ameaca", nonce);
-    let sig_hex = hex::encode(author_sk.sign(msg.as_bytes()).to_bytes());
+    let v1_msg = temporal_vault_sealing_message(&ev_hash, Some("br-pe-recife"), "retaliacao_ameaca", nonce);
+    let v1_sig_hex = hex::encode(author_sk.sign(v1_msg.as_bytes()).to_bytes());
+    let (st_v_bad, _) = send(
+        &app,
+        Method::POST,
+        "/api/vault/seal",
+        None,
+        Some(json!({
+            "evidence_sha256": ev_hash,
+            "territory_id": "br-pe-recife",
+            "category": "retaliacao_ameaca",
+            "sealing_pubkey_hex": author_pk_hex,
+            "sealing_signature_hex": v1_sig_hex,
+            "nonce": nonce,
+            "protective_mode": true
+        })),
+    )
+    .await;
+    assert_eq!(st_v_bad, StatusCode::UNAUTHORIZED, "v1 signature must be rejected in protective_mode");
+
+    let msg_v2 = temporal_vault_sealing_message_v2(&ev_hash, Some("br-pe-recife"), "retaliacao_ameaca", nonce, true);
+    let sig_hex = hex::encode(author_sk.sign(msg_v2.as_bytes()).to_bytes());
     let (st_v, v_resp) = send(
         &app,
         Method::POST,
@@ -696,6 +815,179 @@ async fn phase1_regions_safe_channel_and_protective_vault_routes() {
     assert_eq!(v_resp["blinded"], true);
     assert!(v_resp["territory_id"].is_null());
     assert!(v_resp["territory_commitment"].as_str().is_some());
+    assert_eq!(v_resp["seal_salt_hex"].as_str().map(str::len), Some(64));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn p0_sybil_include_anomalies_suppression_and_anatel_mte_coercion_shadow() {
+    let tmp = std::env::temp_dir().join(format!(
+        "capiba_p0_privacy_coercion_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let db_path = tmp.join("capiba.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    capiba_etl::run_offline_fixture(&db_path, &static_dir).expect("offline fixture");
+
+    let state = AppState::new(
+        db_path.clone(),
+        static_dir,
+        web_dir,
+        String::from("p0-privacy-salt"),
+        "p0-privacy-seed",
+    )
+    .expect("AppState");
+    let app = create_router(state);
+
+    // 1. Empty connected capital (Recife, >= 5k, anatel=0, mte=0) -> digital_coercion_shadow_flag == false
+    let (st_empty, empty_dossier) = send(
+        &app,
+        Method::GET,
+        "/api/territories/br-pe-recife/dossier",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_empty, StatusCode::OK);
+    assert_eq!(
+        empty_dossier["digital_coercion_shadow_flag"], false,
+        "empty connected capital must NEVER trigger digital_coercion_shadow_flag"
+    );
+
+    // 2. Sybil attack with ?include_anomalies=true: 1 corroborated signal + 4 flagged_anomaly -> still k_eligible = 1 < 5
+    {
+        let mut conn = capiba_store::db::open_connection(&db_path).expect("open db");
+        let real_sig = submit_signal(
+            &mut conn,
+            &SubmitSignalInput {
+                territory_id: String::from("br-pe-recife"),
+                summary: String::from("Relato real confidencial sobre unidade municipal."),
+                severity: 4,
+                reporter_pseudonym_hash: String::from("sybil-real-1"),
+                policy_domain_code: Some(String::from("saude")),
+                demand_nature: String::from("service_or_infrastructure_gap"),
+                federative_sphere: Some(String::from("municipal")),
+                location_verification_status: String::from("not_provided"),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("submit real");
+        corroborate_signal(
+            &mut conn,
+            &real_sig.signal_id,
+            "community_org",
+            "org-sybil-1",
+            Some("org-rpa6-ibura-em-rede"),
+            None,
+            None,
+        )
+        .expect("corroborate real");
+
+        for i in 0..4 {
+            let bot_sig = submit_signal(
+                &mut conn,
+                &SubmitSignalInput {
+                    territory_id: String::from("br-pe-recife"),
+                    summary: format!("Relato bot sybil {i}"),
+                    severity: 3,
+                    reporter_pseudonym_hash: format!("sybil-bot-{i}"),
+                    policy_domain_code: Some(String::from("saude")),
+                    demand_nature: String::from("service_or_infrastructure_gap"),
+                    federative_sphere: Some(String::from("municipal")),
+                    location_verification_status: String::from("not_provided"),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("submit bot");
+            conn.execute(
+                "UPDATE algedonic_signals SET trust_tier = 'flagged_anomaly' WHERE id = ?1",
+                [&bot_sig.signal_id],
+            )
+            .expect("mark anomaly");
+        }
+    }
+
+    let (st_sybil, sybil_dossier) = send(
+        &app,
+        Method::GET,
+        "/api/territories/br-pe-recife/dossier?include_anomalies=true",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_sybil, StatusCode::OK);
+    assert_eq!(
+        sybil_dossier["small_cell_suppressed"], true,
+        "4 flagged_anomaly + 1 corroborated MUST still suppress (k_eligible = 1 < 5)"
+    );
+    let sybil_str = sybil_dossier["signals"].to_string();
+    assert!(!sybil_str.contains("Relato real confidencial"));
+    assert!(sybil_str.contains("Relato protegido por sigilo local"));
+
+    // 3. Connect MTE dirty list > 0 on >= 5k city AND reach K >= 5 eligible public signals:
+    //    digital_coercion_shadow_flag == true, WITHOUT censoring public K >= 5 signals!
+    {
+        let mut conn = capiba_store::db::open_connection(&db_path).expect("open db");
+        conn.execute(
+            "INSERT OR REPLACE INTO territory_indicators (
+                territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at
+             ) VALUES ('br-pe-recife', 'mte_lista_suja_empregadores_total', 30000, 'empregadores', 2024, 'MTE', '2026-12-08T00:00:00Z')",
+            [],
+        )
+        .expect("insert mte");
+
+        for i in 0..4 {
+            let pub_sig = submit_signal(
+                &mut conn,
+                &SubmitSignalInput {
+                    territory_id: String::from("br-pe-recife"),
+                    summary: format!("Relato publico consolidado {i} em cidade grande."),
+                    severity: 4,
+                    reporter_pseudonym_hash: format!("pub-k5-{i}"),
+                    policy_domain_code: Some(String::from("saude")),
+                    demand_nature: String::from("service_or_infrastructure_gap"),
+                    federative_sphere: Some(String::from("municipal")),
+                    location_verification_status: String::from("not_provided"),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("submit pub");
+            conn.execute(
+                "UPDATE algedonic_signals SET trust_tier = 'corroborated' WHERE id = ?1",
+                [&pub_sig.signal_id],
+            )
+            .expect("promote corroborated");
+        }
+    }
+
+    let (st_k5, k5_dossier) = send(
+        &app,
+        Method::GET,
+        "/api/territories/br-pe-recife/dossier",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_k5, StatusCode::OK);
+    assert_eq!(k5_dossier["digital_coercion_shadow_flag"], true);
+    assert_eq!(
+        k5_dossier["small_cell_suppressed"], false,
+        "mte_lista_suja > 0 must NOT censor public K >= 5 signals in >= 5k city"
+    );
+    assert!(
+        k5_dossier["signals"]
+            .to_string()
+            .contains("Relato real confidencial"),
+        "K >= 5 public signals remain visible when not in protective_mode"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

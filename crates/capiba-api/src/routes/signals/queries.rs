@@ -17,7 +17,14 @@ use serde_json::{Value, json};
 
 use crate::dto::{ListSignalsQuery, SimilarQuery};
 use crate::error::ApiResult;
-use crate::security::{authorize_operator_or_citizen_async, header_str};
+use crate::routes::privacy::{
+    PUBLIC_SMALL_CELL_SUPPRESSION_MESSAGE, load_suppression_context,
+    load_suppression_contexts_batch, redact_signal_detail, redact_signal_summary,
+    redact_similar_signal, should_redact_signal,
+};
+use crate::security::{
+    authorize_operator_or_citizen_async, header_str, verify_operator_headers_async,
+};
 use crate::state::AppState;
 
 pub async fn list_signals_handler(
@@ -39,7 +46,7 @@ pub async fn list_signals_handler(
     } else {
         q.offset.unwrap_or(0)
     };
-    let (items, total_count) = state
+    let (mut items, total_count) = state
         .oltp
         .list_signals_page(
             q.territory_id.as_deref(),
@@ -50,6 +57,18 @@ pub async fn list_signals_handler(
             offset,
         )
         .await?;
+
+    let (supp_contexts, _) = load_suppression_contexts_batch(
+        &state,
+        items.iter().map(|s| s.territory_id.clone()),
+        std::iter::empty(),
+    )
+    .await?;
+    for sig in &mut items {
+        if let Some(ctx) = supp_contexts.get(&sig.territory_id) {
+            redact_signal_summary(sig, ctx, false);
+        }
+    }
 
     let mut headers = HeaderMap::new();
     let total_usize = usize::try_from(total_count.max(0)).unwrap_or(usize::MAX);
@@ -77,7 +96,7 @@ pub async fn similar_signals_handler(
     Query(q): Query<SimilarQuery>,
 ) -> ApiResult<Json<Vec<SimilarSignalOut>>> {
     let limit = q.limit.clamp(1, 20);
-    let items = state
+    let mut items = state
         .oltp
         .find_similar_open_signals(
             &q.territory_id,
@@ -86,6 +105,17 @@ pub async fn similar_signals_handler(
             limit,
         )
         .await?;
+    let (supp_contexts, embargoed_ids) = load_suppression_contexts_batch(
+        &state,
+        items.iter().map(|s| s.territory_id.clone()),
+        items.iter().map(|s| s.id.clone()),
+    )
+    .await?;
+    for sig in &mut items {
+        if let Some(ctx) = supp_contexts.get(&sig.territory_id) {
+            redact_similar_signal(sig, ctx, embargoed_ids.contains(&sig.id));
+        }
+    }
     Ok(Json(items))
 }
 
@@ -94,37 +124,8 @@ pub async fn get_signal_detail_handler(
     AxumPath(signal_id): AxumPath<String>,
 ) -> ApiResult<(HeaderMap, Json<SignalDetailOut>)> {
     let mut detail = state.oltp.get_signal_detail(&signal_id).await?;
-    let mut protected = false;
-    if let Ok(db) = state.civic_sql_db() {
-        let tid = detail.signal.territory_id.as_str();
-        let pop_opt = db
-            .query_opt(
-                "SELECT metric_value_x10000 FROM territory_indicators
-                 WHERE territory_id = ?1 AND metric_key = 'populacao_total'
-                 ORDER BY reference_year DESC LIMIT 1",
-                &[capiba_store::sql_db::SqlParam::from(tid)],
-            )
-            .ok()
-            .flatten()
-            .and_then(|r| r.get_i64(0).ok())
-            .map(|v| (v / 10_000).max(0));
-        let sig_cnt = db
-            .query_opt(
-                "SELECT COUNT(*) FROM algedonic_signals WHERE territory_id = ?1",
-                &[capiba_store::sql_db::SqlParam::from(tid)],
-            )
-            .ok()
-            .flatten()
-            .and_then(|r| r.get_i64(0).ok())
-            .unwrap_or(1);
-        protected = capiba_core::privacy::requires_small_cell_suppression(pop_opt, sig_cnt);
-        if protected && pop_opt.is_some_and(|p| p < capiba_core::privacy::MIN_SMALL_CELL_POP) {
-            detail.signal.summary = String::from(
-                "[Proteção pequeno-N (<5 mil hab): narrativa protegida na fila S1/S2+S3*]",
-            );
-            detail.signal.facility_id = None;
-        }
-    }
+    let ctx = load_suppression_context(&state, &detail.signal.territory_id).await?;
+    let protected = redact_signal_detail(&mut detail, &ctx);
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-capiba-small-cell-protected",
@@ -369,9 +370,36 @@ pub(super) fn build_legal_packs(
 /// (`v_struct` vs `v_op`) and TSE Top-3 legislators.
 pub async fn signal_dispatch_pack_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(signal_id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
     let ctx = state.oltp.get_signal_dispatch_context(&signal_id).await?;
+    let supp_ctx = load_suppression_context(&state, &ctx.detail.signal.territory_id).await?;
+    if should_redact_signal(&supp_ctx, &ctx.detail.signal.embargo_status) {
+        let nonce = header_str(&headers, "x-capiba-nonce");
+        let msg = format!(
+            "capiba:dispatch-pack:v1|{}|{}",
+            signal_id,
+            nonce.as_deref().unwrap_or("")
+        );
+        let is_operator = verify_operator_headers_async(
+            &state,
+            &headers,
+            nonce.as_deref(),
+            None,
+            "dispatch-pack",
+            msg.as_bytes(),
+        )
+        .await?
+        .is_some();
+        if !is_operator {
+            return Err(StoreError::Auth {
+                status: 403,
+                message: String::from(PUBLIC_SMALL_CELL_SUPPRESSION_MESSAGE),
+            }
+            .into());
+        }
+    }
     let detail = ctx.detail;
     let structural_load = ctx.structural_load;
     let top_legislators = ctx.top_legislators;

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Multi-scale regional catalog, leaf-direct rollups (`territory_closure`), and drilldowns.
+//! Strictly read-only on all `GET` endpoints (never triggers rollup recomputation or DB writes).
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
@@ -8,12 +9,14 @@ use capiba_store::error::StoreError;
 use capiba_store::regional_repo::{
     DEFAULT_MACROREGION_MESH_ID, RegionDrilldownOut, RegionSummaryOut, TerritoryRollupOut,
     get_region_drilldown_db, get_region_rollup_db, list_regions_db,
-    recompute_regional_rollups_from_leaves_db,
 };
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use serde::Deserialize;
 
 use crate::error::ApiResult;
 use crate::state::AppState;
+
+pub const DEFAULT_REGION_ROLLUP_METRIC: &str = "saneamento_adequado_pct";
 
 #[derive(Deserialize)]
 pub struct RegionsListQuery {
@@ -26,7 +29,73 @@ pub struct RegionRollupQuery {
     pub mesh_id: Option<String>,
     pub year: Option<i64>,
     pub metric: Option<String>,
-    pub recompute: Option<bool>,
+}
+
+fn parse_region_query(q: &RegionRollupQuery) -> (String, Option<i64>, String) {
+    let mesh_id = q
+        .mesh_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MACROREGION_MESH_ID)
+        .to_owned();
+    let metric = q
+        .metric
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_REGION_ROLLUP_METRIC)
+        .to_owned();
+    (mesh_id, q.year.filter(|&y| y > 0), metric)
+}
+
+fn resolve_default_region_year(
+    db: &CivicSqlDb,
+    mesh_id: &str,
+    region_id: &str,
+    metric_code: &str,
+) -> Result<i64, StoreError> {
+    if let Some(y) = db
+        .query_opt(
+            "SELECT MAX(valid_year) FROM territory_rollup_snapshots
+             WHERE mesh_id = ?1 AND territory_id = ?2 AND metric_code = ?3",
+            &[
+                SqlParam::from(mesh_id),
+                SqlParam::from(region_id),
+                SqlParam::from(metric_code),
+            ],
+        )?
+        .and_then(|r| r.get_opt_i64(0).ok().flatten())
+        .filter(|&y| y > 0)
+    {
+        return Ok(y);
+    }
+    if let Some(y) = db
+        .query_opt(
+            "SELECT MAX(valid_year) FROM territory_rollup_snapshots
+             WHERE mesh_id = ?1 AND metric_code = ?2",
+            &[SqlParam::from(mesh_id), SqlParam::from(metric_code)],
+        )?
+        .and_then(|r| r.get_opt_i64(0).ok().flatten())
+        .filter(|&y| y > 0)
+    {
+        return Ok(y);
+    }
+    if let Some(y) = db
+        .query_opt(
+            "SELECT MAX(reference_year) FROM territory_indicators WHERE metric_key = ?1",
+            &[SqlParam::from(metric_code)],
+        )?
+        .and_then(|r| r.get_opt_i64(0).ok().flatten())
+        .filter(|&y| y > 0)
+    {
+        return Ok(y);
+    }
+    let any_ind_max = db
+        .query_opt("SELECT MAX(reference_year) FROM territory_indicators", &[])?
+        .and_then(|r| r.get_opt_i64(0).ok().flatten())
+        .filter(|&y| y > 0);
+    Ok(any_ind_max.unwrap_or(2022))
 }
 
 pub async fn list_regions_handler(
@@ -50,42 +119,18 @@ pub async fn region_rollup_handler(
     Query(q): Query<RegionRollupQuery>,
 ) -> ApiResult<Json<TerritoryRollupOut>> {
     let db = state.civic_sql_db()?;
-    let mesh_id = q
-        .mesh_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_MACROREGION_MESH_ID)
-        .to_owned();
-    let year = q.year.unwrap_or(2025);
-    let metric = q
-        .metric
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("cobertura_esgotamento")
-        .to_owned();
-    let force_recompute = q.recompute.unwrap_or(false) && !state.role.is_read_replica();
-    let can_write = !state.role.is_read_replica();
-
+    let (mesh_id, req_year, metric) = parse_region_query(&q);
     let reg_id_cloned = region_id.clone();
+
     let rollup = tokio::task::spawn_blocking(move || -> Result<Option<TerritoryRollupOut>, StoreError> {
-        if force_recompute {
-            let _ = recompute_regional_rollups_from_leaves_db(
-                &db, &mesh_id, year, &metric, true, None, Some(0),
-            )?;
-        }
-        let found = get_region_rollup_db(&db, &mesh_id, &reg_id_cloned, year, &metric)?;
-        if found.is_none() && can_write && !force_recompute {
-            let _ = recompute_regional_rollups_from_leaves_db(
-                &db, &mesh_id, year, &metric, true, None, Some(0),
-            )?;
-            return get_region_rollup_db(&db, &mesh_id, &reg_id_cloned, year, &metric);
-        }
-        Ok(found)
+        let year = match req_year {
+            Some(y) => y,
+            None => resolve_default_region_year(&db, &mesh_id, &reg_id_cloned, &metric)?,
+        };
+        get_region_rollup_db(&db, &mesh_id, &reg_id_cloned, year, &metric)
     })
     .await
-    .map_err(|e| StoreError::BadRequest(format!("Erro ao computar rollup regional: {e}")))??
+    .map_err(|e| StoreError::BadRequest(format!("Erro ao consultar rollup regional: {e}")))??
     .ok_or_else(|| StoreError::NotFound(format!("Rollup regional não encontrado para {region_id}.")))?;
 
     Ok(Json(rollup))
@@ -97,30 +142,14 @@ pub async fn region_drilldown_handler(
     Query(q): Query<RegionRollupQuery>,
 ) -> ApiResult<Json<RegionDrilldownOut>> {
     let db = state.civic_sql_db()?;
-    let mesh_id = q
-        .mesh_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_MACROREGION_MESH_ID)
-        .to_owned();
-    let year = q.year.unwrap_or(2025);
-    let metric = q
-        .metric
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("cobertura_esgotamento")
-        .to_owned();
-    let force_recompute = q.recompute.unwrap_or(false) && !state.role.is_read_replica();
-
+    let (mesh_id, req_year, metric) = parse_region_query(&q);
     let reg_id_cloned = region_id.clone();
+
     let drill = tokio::task::spawn_blocking(move || -> Result<Option<RegionDrilldownOut>, StoreError> {
-        if force_recompute {
-            let _ = recompute_regional_rollups_from_leaves_db(
-                &db, &mesh_id, year, &metric, true, None, Some(0),
-            )?;
-        }
+        let year = match req_year {
+            Some(y) => y,
+            None => resolve_default_region_year(&db, &mesh_id, &reg_id_cloned, &metric)?,
+        };
         get_region_drilldown_db(&db, &mesh_id, &reg_id_cloned, year, &metric)
     })
     .await

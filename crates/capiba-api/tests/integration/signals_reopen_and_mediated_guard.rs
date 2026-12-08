@@ -510,13 +510,18 @@ async fn dec025_dec096_reopen_resolved_writes_reopen_log_and_enforces_cooldown_e
     assert_eq!(st, StatusCode::OK);
     assert_eq!(det["trust_tier"], "reopened");
     assert!(
-        det["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["event_kind"] == "signal_reopened"),
-        "detail events must include signal_reopened"
+        det["events"].as_array().unwrap().is_empty(),
+        "sub-municipal neighborhood detail events must be redacted publicly"
     );
+    let pub_conn = open_connection(&db_path).expect("reopen pub db");
+    let reopen_evt_count: i64 = pub_conn
+        .query_row(
+            "SELECT COUNT(*) FROM authority_events WHERE signal_id = ?1 AND event_kind = 'signal_reopened'",
+            [&sig_id],
+            |r| r.get(0),
+        )
+        .expect("query signal_reopened");
+    assert!(reopen_evt_count >= 1, "authority_events must record signal_reopened");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

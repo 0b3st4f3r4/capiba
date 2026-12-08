@@ -56,10 +56,25 @@ pub async fn seal_vault_handler(
         protective_mode: body.protective_mode,
     };
 
+    let had_territory = input
+        .territory_id
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
     let receipt = state
         .oltp
         .seal_temporal_vault_evidence(kp, &input)
         .await?;
+    if input.protective_mode && had_territory {
+        let salt_valid = receipt
+            .seal_salt_hex
+            .as_deref()
+            .is_some_and(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()));
+        if !receipt.blinded || receipt.territory_id.is_some() || !salt_valid {
+            return Err(ApiError(StoreError::Crypto(String::from(
+                "Falha de invariante de cegamento/seal_salt_hex no cofre em modo protetivo.",
+            ))));
+        }
+    }
     let custody_payload = format!(
         "capiba:vault-custody:v1|seal_id={}|evidence_sha256={}|receipt_sha256={}|ledger_seq={}",
         receipt.seal_id, receipt.evidence_sha256, receipt.receipt_sha256, receipt.ledger_seq,
@@ -332,6 +347,106 @@ mod tests {
         assert_eq!(tampered_ver["valid"], false);
         assert_eq!(tampered_ver["custody_mirrored"], false);
         assert_eq!(tampered_ver["custody_tampered"], true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn protective_mode_requires_v2_signature_and_propagates_seal_salt_hex() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_vault_route_v2_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let db_path = tmp.join("pub.db");
+        let static_dir = tmp.join("static");
+        capiba_etl::run_offline_fixture(&db_path, &static_dir).expect("fixture");
+        let state = AppState::new_with_paths(
+            db_path,
+            tmp.join("id.db"),
+            tmp.join("custody.redb"),
+            static_dir,
+            web_dir,
+            String::from("test-salt"),
+            String::from("test-pepper"),
+            "test-seed-vault-v2",
+        )
+        .expect("AppState");
+
+        let author_sk = SigningKey::from_bytes(&[77_u8; 32]);
+        let author_pk_hex = hex::encode(author_sk.verifying_key().to_bytes());
+        let ev_sha = "c".repeat(64);
+
+        // 1. v1 signature with protective_mode=true MUST be rejected (MITM downgrade protection)
+        let v1_msg = capiba_store::vault_repo::temporal_vault_sealing_message(
+            &ev_sha,
+            Some("br-pe-recife"),
+            "retaliacao_ameaca",
+            "n-v1-rej",
+        );
+        let v1_sig = hex::encode(author_sk.sign(v1_msg.as_bytes()).to_bytes());
+        let v1_err = seal_vault_handler(
+            State(state.clone()),
+            Json(SealVaultApiReq {
+                inner: SealVaultReq {
+                    evidence_sha256: ev_sha.clone(),
+                    territory_id: Some(String::from("br-pe-recife")),
+                    category: String::from("retaliacao_ameaca"),
+                    sealing_pubkey_hex: author_pk_hex.clone(),
+                    sealing_signature_hex: v1_sig,
+                    nonce: String::from("n-v1-rej"),
+                    protective_mode: true,
+                },
+                valid_ts: None,
+            }),
+        )
+        .await;
+        assert!(matches!(v1_err, Err(ApiError(StoreError::Auth { status: 401, .. }))));
+
+        // 2. v2 signature with protective_mode=true succeeds & returns CSPRNG seal_salt_hex
+        let v2_msg = capiba_store::vault_repo::temporal_vault_sealing_message_v2(
+            &ev_sha,
+            Some("br-pe-recife"),
+            "retaliacao_ameaca",
+            "n-v2-ok",
+            true,
+        );
+        let v2_sig = hex::encode(author_sk.sign(v2_msg.as_bytes()).to_bytes());
+        let (st, Json(v2_res)) = seal_vault_handler(
+            State(state.clone()),
+            Json(SealVaultApiReq {
+                inner: SealVaultReq {
+                    evidence_sha256: ev_sha,
+                    territory_id: Some(String::from("br-pe-recife")),
+                    category: String::from("retaliacao_ameaca"),
+                    sealing_pubkey_hex: author_pk_hex,
+                    sealing_signature_hex: v2_sig,
+                    nonce: String::from("n-v2-ok"),
+                    protective_mode: true,
+                },
+                valid_ts: None,
+            }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("v2 seal ok");
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(v2_res["blinded"], true);
+        assert!(v2_res["territory_id"].is_null());
+        assert!(v2_res["territory_commitment"].as_str().is_some_and(|s| s.len() == 64));
+        let salt_hex = v2_res["seal_salt_hex"].as_str().expect("seal_salt_hex");
+        assert_eq!(salt_hex.len(), 64);
+
+        let seal_id = v2_res["seal_id"].as_str().expect("seal_id").to_owned();
+        let Json(ver_res) = verify_vault_handler(State(state), AxumPath(seal_id))
+            .await
+            .map_err(|e| e.0)
+            .expect("verify v2");
+        assert_eq!(ver_res["valid"], true);
+        assert!(ver_res.get("seal_salt_hex").is_none());
+        assert!(ver_res["territory_id"].is_null());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

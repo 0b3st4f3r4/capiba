@@ -337,6 +337,8 @@ pub struct SubmitSignalReq {
     pub mediated_entity_kind: Option<String>,
     #[serde(default)]
     pub actor_pubkey_hex: Option<String>,
+    #[serde(default)]
+    pub protective_mode: bool,
 }
 
 #[derive(Deserialize)]

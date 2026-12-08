@@ -9,12 +9,13 @@ import { escapeHtml, formatDateTime, shortHash } from "./format.js";
 import { apiRequest } from "./api.js";
 import {
   buildTemporalVaultSealingMessage,
+  buildTemporalVaultSealingMessageV2,
   ed25519SignWithSeed,
   generateNonceHex,
   hashFileSha256
 } from "./device-crypto.js";
 
-export { buildTemporalVaultSealingMessage };
+export { buildTemporalVaultSealingMessage, buildTemporalVaultSealingMessageV2 };
 
 export const VAULT_CATEGORIES = [
   { value: "saude", label: "Saúde (UBS, UPA, Hospital, Insumos)" },
@@ -87,7 +88,8 @@ async function handleVaultFileSelected(file) {
 export async function sealTemporalVaultEvidence({
   evidenceSha256,
   territoryId = "",
-  category = "integridade_assedio"
+  category = "integridade_assedio",
+  protectiveMode = false
 }) {
   const normSha = String(evidenceSha256 || "").trim().toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(normSha)) {
@@ -101,11 +103,13 @@ export async function sealTemporalVaultEvidence({
 
   const seed = generateEphemeralSeed32();
   const nonce = generateNonceHex();
-  const canonicalMsg = buildTemporalVaultSealingMessage(
+  const prot = Boolean(protectiveMode);
+  const canonicalMsg = buildTemporalVaultSealingMessageV2(
     normSha,
     cleanTerritory || "",
     cleanCategory,
-    nonce
+    nonce,
+    prot
   );
   const signed = ed25519SignWithSeed(seed, canonicalMsg);
 
@@ -117,7 +121,8 @@ export async function sealTemporalVaultEvidence({
       category: cleanCategory,
       sealing_pubkey_hex: signed.publicKeyHex,
       sealing_signature_hex: signed.signatureHex,
-      nonce
+      nonce,
+      protective_mode: prot
     }
   });
 }
@@ -136,6 +141,7 @@ function downloadVaultReceiptJson(receipt) {
     try {
       exportPayload = {
         ...JSON.parse(receipt.receipt_json),
+        seal_salt_hex: receipt.seal_salt_hex || null,
         server_public_key: receipt.server_public_key || null,
         ledger_entry_hash: receipt.ledger_entry_hash || null
       };

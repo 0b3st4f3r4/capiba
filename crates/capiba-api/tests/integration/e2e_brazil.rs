@@ -96,6 +96,11 @@ async fn full_brazil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         "e2e-pqc-signing-seed",
     )
     .expect("state");
+    let op_sk = ed25519_dalek::SigningKey::from_bytes(&[91_u8; 32]);
+    let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+    let mut op_state = state.clone();
+    op_state.operator_public_keys_hex = vec![op_pk_hex.clone()];
+    let op_app = create_router(op_state);
     let app = create_router(state);
 
     // 1. Health & PQC Public Key
@@ -576,11 +581,29 @@ async fn full_brazil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     );
     assert!(ch_ok["ledger_seq"].as_i64().unwrap() > 0);
 
-    let (st, dpack) = send_json(
+    let (st_unauth_dp, _) = send_json(
         &app,
         Method::GET,
         &format!("/api/signals/{signal_id}/dispatch-pack"),
         None,
+        None,
+    )
+    .await;
+    assert_eq!(st_unauth_dp, StatusCode::FORBIDDEN);
+
+    let dp_nonce = "e2e-dp-nonce-1";
+    let dp_msg = format!("capiba:dispatch-pack:v1|{signal_id}|{dp_nonce}");
+    let dp_sig = hex::encode(op_sk.sign(dp_msg.as_bytes()).to_bytes());
+    let (st, _hdrs, dpack) = send_json_with_headers(
+        &op_app,
+        Method::GET,
+        &format!("/api/signals/{signal_id}/dispatch-pack"),
+        None,
+        &[
+            ("x-capiba-operator-pubkey", &op_pk_hex),
+            ("x-capiba-operator-sig", &dp_sig),
+            ("x-capiba-nonce", dp_nonce),
+        ],
         None,
     )
     .await;

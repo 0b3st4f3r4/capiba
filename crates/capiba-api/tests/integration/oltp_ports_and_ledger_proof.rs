@@ -186,7 +186,7 @@ async fn oltp_ports_decoupled_api_routes_work_end_to_end() {
 
     run_offline_fixture(&db_path, &static_dir).expect("fixture");
 
-    let state = AppState::new(
+    let mut state = AppState::new(
         db_path,
         static_dir,
         web_dir,
@@ -194,6 +194,9 @@ async fn oltp_ports_decoupled_api_routes_work_end_to_end() {
         "oltp-e2e-seed",
     )
     .expect("state");
+    let op_sk = SigningKey::from_bytes(&[92_u8; 32]);
+    let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+    state.operator_public_keys_hex = vec![op_pk_hex.clone()];
     let app = create_router(state);
 
     // 1. Auth via IdentityVaultStore: register -> me -> pass -> stay -> cancel stay -> logout
@@ -324,13 +327,33 @@ async fn oltp_ports_decoupled_api_routes_work_end_to_end() {
         send(&app, Method::GET, &format!("/api/signals/{signal_id}"), None).await;
     assert_eq!(st, StatusCode::OK, "signal detail failed: {detail}");
 
-    let (st, dispatch) = send(
+    // Unauthenticated dispatch-pack on k < 5 cell returns 403; operator-signed succeeds (200)
+    let (st_unauth, _) = send(
         &app,
         Method::GET,
         &format!("/api/signals/{signal_id}/dispatch-pack"),
         None,
     )
     .await;
+    assert_eq!(st_unauth, StatusCode::FORBIDDEN);
+
+    let dp_nonce = "oltp-dp-nonce-1";
+    let dp_msg = format!("capiba:dispatch-pack:v1|{signal_id}|{dp_nonce}");
+    let dp_sig = hex::encode(op_sk.sign(dp_msg.as_bytes()).to_bytes());
+    let dp_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/signals/{signal_id}/dispatch-pack"))
+        .header("x-capiba-operator-pubkey", &op_pk_hex)
+        .header("x-capiba-operator-sig", &dp_sig)
+        .header("x-capiba-nonce", dp_nonce)
+        .body(Body::empty())
+        .expect("dp_req");
+    let dp_resp = app.clone().oneshot(dp_req).await.expect("oneshot");
+    let st = dp_resp.status();
+    let dp_bytes = axum::body::to_bytes(dp_resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let dispatch: Value = serde_json::from_slice(&dp_bytes).unwrap_or(Value::Null);
     assert_eq!(st, StatusCode::OK, "dispatch-pack failed: {dispatch}");
     assert_eq!(dispatch["signal_id"], signal_id);
 

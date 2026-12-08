@@ -16,6 +16,7 @@ use capiba_store::capital_repo::EquivocationCertificateOut;
 use capiba_store::error::StoreResult;
 use capiba_store::official_index::EpistemicBlindSpotOut;
 use capiba_store::ports::{CivicOltpStore, SurvivalClockInputs};
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use capiba_store::territory_repo::TerritoryIndicatorOut;
 use chrono::{DateTime, Utc};
 
@@ -388,6 +389,30 @@ pub async fn build_territory_evidence_bundle(
                 context_lines.push(format!(
                     "[GUARDRAIL:municipal_fallback] Escala de dados ({}): {note}",
                     dossier.territory.level
+                ));
+            }
+            if dossier
+                .indicators
+                .iter()
+                .any(|i| i.metric_key == "anatel_sombra_digital_flag" && i.metric_value > 0.0)
+            {
+                archive_gaps.push(String::from(
+                    "Sinal analítico de sombra digital (ANATEL): baixa cobertura móvel pode restringir relatos locais.",
+                ));
+                context_lines.push(String::from(
+                    "[GUARDRAIL:digital_coercion_shadow] anatel_sombra_digital_flag > 0",
+                ));
+            }
+            if dossier
+                .indicators
+                .iter()
+                .any(|i| i.metric_key == "mte_lista_suja_empregadores_total" && i.metric_value > 0.0)
+            {
+                archive_gaps.push(String::from(
+                    "Registro oficial MTE (Lista Suja de trabalho análogo ao escravo > 0): prioridade de fiscalização S3*.",
+                ));
+                context_lines.push(String::from(
+                    "[GUARDRAIL:digital_coercion_shadow] mte_lista_suja_empregadores_total > 0",
                 ));
             }
 
@@ -872,11 +897,258 @@ pub fn stamp_provisional_rollup_provenance(
     }
 }
 
+fn query_explicitly_targets_regional_scale(
+    db: &CivicSqlDb,
+    prompt: &str,
+    explicit_territory_id: Option<&str>,
+    explicit_territory_name: Option<&str>,
+) -> bool {
+    if let Some(req_tid) = explicit_territory_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let req_lvl = db
+            .query_opt(
+                "SELECT level FROM territories WHERE id = ?1",
+                &[SqlParam::from(req_tid)],
+            )
+            .ok()
+            .flatten()
+            .and_then(|r| r.get_opt_string(0).ok().flatten())
+            .map(|s| s.to_ascii_lowercase());
+        if matches!(
+            req_lvl.as_deref(),
+            Some("immediate_region" | "intermediate_region" | "state" | "macroregion" | "country")
+        ) {
+            return true;
+        }
+    }
+    let combined = format!(
+        "{} {}",
+        prompt.to_ascii_lowercase(),
+        explicit_territory_name
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    );
+    const REGIONAL_TERMS: &[&str] = &[
+        "rgi",
+        "rgint",
+        "região imediata",
+        "regiao imediata",
+        "região intermediária",
+        "regiao intermediaria",
+        "macrorregião",
+        "macrorregiao",
+        "ibge_macro_5",
+        "ibge_2017",
+        "comparar com uf",
+        "comparar com o estado",
+        "escala regional",
+        "nível estadual",
+        "nivel estadual",
+    ];
+    REGIONAL_TERMS.iter().any(|kw| combined.contains(kw))
+}
+
+/// Strict `prov:1` inheritance rule (`#68` §1.2):
+/// - Pure municipal queries NEVER inherit `prov:1` from transversal meshes (`sus_cir`, `munic_consortia`)
+///   or unrequested regional rollups;
+/// - Stamps `prov:1` ONLY when nuclear municipal sources (`territory_indicators`, `budget_execution_loa`,
+///   `territory_data_provenance`) are provisional, OR when the query explicitly involves
+///   `RGI/RGInt/UF/Macro` with a provisional snapshot in `territory_rollup_snapshots`
+///   (excluding transversal meshes `sus_cir` and `munic_consortia`).
+pub fn resolve_provisional_rollup_provenance_db(
+    db: &CivicSqlDb,
+    territory_id: &str,
+    prompt: &str,
+    explicit_territory_id: Option<&str>,
+    explicit_territory_name: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let terr_row = db
+        .query_opt(
+            "SELECT level, parent_id FROM territories WHERE id = ?1",
+            &[SqlParam::from(territory_id)],
+        )
+        .ok()
+        .flatten();
+    let (level_opt, mut cursor_parent) = match terr_row {
+        Some(r) => (
+            r.get_opt_string(0).ok().flatten().map(|s| s.to_ascii_lowercase()),
+            r.get_opt_string(1).ok().flatten(),
+        ),
+        None => (None, None),
+    };
+
+    let is_regional = matches!(
+        level_opt.as_deref(),
+        Some("immediate_region" | "intermediate_region" | "state" | "macroregion" | "country")
+    );
+    if is_regional {
+        if let Ok(Some(row)) = db.query_opt(
+            "SELECT local_membership_manifest_sha256, synced_frost_manifest_sha256
+             FROM territory_rollup_snapshots
+             WHERE territory_id = ?1
+               AND is_provisional = 1
+               AND mesh_id NOT IN ('sus_cir', 'munic_consortia')
+             ORDER BY valid_year DESC LIMIT 1",
+            &[SqlParam::from(territory_id)],
+        ) {
+            let local_m: String = row.get(0).unwrap_or_default();
+            let frost_m: Option<String> = row.get(1).ok().flatten();
+            return Some((local_m, frost_m));
+        }
+        return None;
+    }
+
+    let municipal_tid = if level_opt.as_deref() == Some("municipality") {
+        territory_id.to_owned()
+    } else {
+        let mut found = territory_id.to_owned();
+        for _ in 0..8 {
+            let Some(cid) = cursor_parent.take() else { break };
+            if let Ok(Some(r)) = db.query_opt(
+                "SELECT level, parent_id FROM territories WHERE id = ?1",
+                &[SqlParam::from(cid.as_str())],
+            ) {
+                let lvl = r.get_opt_string(0).ok().flatten();
+                cursor_parent = r.get_opt_string(1).ok().flatten();
+                if lvl.as_deref().is_some_and(|l| l.eq_ignore_ascii_case("municipality")) {
+                    found = cid;
+                    break;
+                }
+            }
+        }
+        found
+    };
+
+    let check_nuclear_provisional = |tid: &str| -> bool {
+        db.query_opt(
+            "SELECT (
+                EXISTS(SELECT 1 FROM territory_indicators WHERE territory_id = ?1 AND is_provisional = 1)
+                OR EXISTS(SELECT 1 FROM budget_execution_loa WHERE territory_id = ?1 AND is_provisional = 1)
+                OR EXISTS(SELECT 1 FROM territory_data_provenance WHERE territory_id = ?1 AND is_provisional = 1)
+             )",
+            &[SqlParam::from(tid)],
+        )
+        .ok()
+        .flatten()
+        .and_then(|r| r.get_i64(0).ok())
+        .is_some_and(|v| v != 0)
+    };
+
+    if check_nuclear_provisional(territory_id)
+        || (municipal_tid != territory_id && check_nuclear_provisional(&municipal_tid))
+    {
+        return Some((String::from("municipal-nuclear"), None));
+    }
+
+    if query_explicitly_targets_regional_scale(
+        db,
+        prompt,
+        explicit_territory_id,
+        explicit_territory_name,
+    ) && let Ok(Some(row)) = db.query_opt(
+        "SELECT rs.local_membership_manifest_sha256, rs.synced_frost_manifest_sha256
+         FROM territory_closure tc
+         JOIN territory_rollup_snapshots rs
+           ON rs.mesh_id = tc.mesh_id AND rs.territory_id = tc.ancestor_id
+         WHERE tc.descendant_id = ?1
+           AND tc.mesh_id NOT IN ('sus_cir', 'munic_consortia')
+           AND rs.is_provisional = 1
+         ORDER BY rs.valid_year DESC, tc.depth ASC
+         LIMIT 1",
+        &[SqlParam::from(municipal_tid.as_str())],
+    ) {
+        let local_m: String = row.get(0).unwrap_or_default();
+        let frost_m: Option<String> = row.get(1).ok().flatten();
+        return Some((local_m, frost_m));
+    }
+
+    None
+}
+
+fn extract_policy_domains(text: &str) -> HashSet<&'static str> {
+    let low = text.to_ascii_lowercase();
+    let mut out = HashSet::new();
+    const KNOWN_DOMAINS: &[&str] = &[
+        "saude",
+        "educacao",
+        "saneamento",
+        "assistencia_social",
+        "infraestrutura",
+        "seguranca",
+        "orcamento",
+        "meio_ambiente",
+        "defesa_civil",
+        "habitacao",
+        "transporte",
+        "trabalho",
+    ];
+    for &d in KNOWN_DOMAINS {
+        if low.contains(d) {
+            out.insert(d);
+        }
+    }
+    if low.contains("sinisa") || low.contains("snis") || low.contains("agua") || low.contains("esgoto") {
+        out.insert("saneamento");
+    }
+    if low.contains("datasus") || low.contains("fns") || low.contains("cnes") || low.contains("ubs") {
+        out.insert("saude");
+    }
+    if low.contains("inep") || low.contains("ideb") || low.contains("pnae") || low.contains("fundeb") {
+        out.insert("educacao");
+    }
+    if low.contains("suas") || low.contains("cras") || low.contains("cadunico") {
+        out.insert("assistencia_social");
+    }
+    if low.contains("mte") || low.contains("lista_suja") {
+        out.insert("trabalho");
+    }
+    if low.contains("s2id") || low.contains("cemaden") {
+        out.insert("defesa_civil");
+    }
+    if low.contains("siconfi") || low.contains("loa") {
+        out.insert("orcamento");
+    }
+    out
+}
+
+fn extract_ref_pair_tokens(ref_id: &str) -> HashSet<String> {
+    let canon = canonical_evidence_ref_id(ref_id).to_ascii_lowercase();
+    const GENERIC: &[&str] = &[
+        "vec",
+        "s3",
+        "s3star",
+        "prov",
+        "contract",
+        "ctr",
+        "sig",
+        "equiv",
+        "resp",
+        "omission",
+        "resolution_confirmed",
+        "contest_delta_zero",
+        "dossier",
+        "rep",
+        "qsa",
+        "alerts",
+        "queue",
+    ];
+    canon
+        .split(':')
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty() && !GENERIC.contains(tok))
+        .map(str::to_owned)
+        .collect()
+}
+
 pub(super) fn merge_anti_alibi_vector_fde(
     collection: VectorCollection,
     base_fde: FdeState,
     ref_id: &str,
     provenance: EvidenceProvenanceClass,
+    hit_territory_id: Option<&str>,
+    hit_excerpt: &str,
     bundle: &EvidenceBundle,
 ) -> FdeState {
     let canon = canonical_evidence_ref_id(ref_id);
@@ -897,12 +1169,70 @@ pub(super) fn merge_anti_alibi_vector_fde(
             }
         }
     }
+
+    let territory_matches = match (hit_territory_id, bundle.territory_id.as_deref()) {
+        (Some(ht), Some(bt)) => ht.trim().eq_ignore_ascii_case(bt.trim()),
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
+
     if collection == VectorCollection::ResponsesAndS3Star
-        && bundle.fde_summary.both_conflicts > 0
+        && territory_matches
         && provenance != EvidenceProvenanceClass::OfficialPrimary
         && matches!(fde, FdeState::True)
     {
-        return FdeState::Both;
+        let ref_low = ref_id.trim().to_ascii_lowercase();
+        let exc_low = hit_excerpt.to_ascii_lowercase();
+        let hit_is_s3_or_mediated = ref_low.starts_with("vec:s3:")
+            || ref_low.starts_with("vec:s3star:")
+            || ref_low.starts_with("s3:")
+            || ref_low.starts_with("s3star:")
+            || ref_low.starts_with("vec:equiv:")
+            || ref_low.starts_with("equiv:")
+            || ref_low.starts_with("vec:omission:")
+            || ref_low.starts_with("omission:")
+            || exc_low.contains("irregularity_found")
+            || exc_low.contains("access_denied")
+            || exc_low.contains("mediacao_qualificada")
+            || exc_low.contains("qualified_collective_mediation")
+            || exc_low.contains("embargoed_pending_guarantor");
+
+        let mut hit_domains = extract_policy_domains(ref_id);
+        hit_domains.extend(extract_policy_domains(hit_excerpt));
+        let hit_tokens = extract_ref_pair_tokens(ref_id);
+
+        for existing in &bundle.sources_consulted {
+            let marker = format!("[{}]", existing.ref_id);
+            let ctx_line = bundle
+                .context_lines
+                .iter()
+                .find(|l| l.contains(&marker))
+                .map(String::as_str)
+                .unwrap_or("");
+
+            let mut existing_domains = extract_policy_domains(&existing.ref_id);
+            existing_domains.extend(extract_policy_domains(&existing.label));
+            existing_domains.extend(extract_policy_domains(ctx_line));
+            let existing_tokens = extract_ref_pair_tokens(&existing.ref_id);
+
+            let key_paired = (!hit_tokens.is_empty() && !hit_tokens.is_disjoint(&existing_tokens))
+                || (!hit_domains.is_empty() && !hit_domains.is_disjoint(&existing_domains));
+            if !key_paired {
+                continue;
+            }
+
+            if existing.fde == "both" || existing.fde == "false" {
+                return FdeState::Both;
+            }
+
+            let is_prov_zero_or_omission = existing.ref_id.starts_with("PROV:")
+                && (ctx_line.contains("status=measured_zero")
+                    || ctx_line.contains("status=entity_omission_verified")
+                    || ctx_line.to_ascii_lowercase().contains("measured_zero"));
+            if is_prov_zero_or_omission && hit_is_s3_or_mediated {
+                return FdeState::Both;
+            }
+        }
     }
     fde
 }
@@ -1223,6 +1553,8 @@ pub async fn enrich_bundle_with_vector_lakehouse(
                         base_fde,
                         &ref_id,
                         hit.provenance,
+                        hit.territory_id.as_deref(),
+                        &hit.excerpt,
                         bundle,
                     );
                     bundle.sources_consulted.push(EvidenceSourceRef {

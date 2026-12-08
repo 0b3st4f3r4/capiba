@@ -11,6 +11,7 @@ pub mod hero_image;
 pub mod lakehouse;
 pub mod ledger;
 pub mod notifications;
+pub(crate) mod privacy;
 pub mod regions;
 pub mod reputation;
 pub mod safe_channel;

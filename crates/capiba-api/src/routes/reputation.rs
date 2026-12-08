@@ -249,6 +249,7 @@ mod tests {
                 critical_vital_alert: critical_vital,
                 epistemic_blind_spot: None,
                 territorial_equity: None,
+                capacity_support_needed: false,
                 zero_synthetic_policy: true,
                 indicators: OfficialOutcomeIndicatorsOut::default(),
             }),
