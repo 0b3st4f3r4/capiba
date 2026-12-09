@@ -407,6 +407,38 @@ pub fn persist_inpe_queimadas_with_period_db(
                 ELSE territory_indicators.reference_period
             END";
 
+    if agg.is_empty() {
+        db.in_transaction(|tx| {
+            for tid in mun_by_ibge.values() {
+                touched += 1;
+                let prov_meta = ProvenanceMeta {
+                    source_total_records: None,
+                    is_truncated: true,
+                    reference_period: Some(ref_period),
+                    is_provisional: true,
+                    budget_basis: None,
+                };
+                upsert_data_provenance_with_meta_db(
+                    tx,
+                    tid,
+                    "C",
+                    "inpe_bdqueimadas",
+                    "INPE — Programa Queimadas / Focos Mensais (Superfície Vital)",
+                    "source_unavailable",
+                    Some(ref_year),
+                    0,
+                    Some(source_url),
+                    (!payload_sha256.is_empty()).then_some(payload_sha256),
+                    "Arquivo/endpoint INPE BDQueimadas indisponível ou sem registros válidos na base nacional (data_provenance=missing_sensor_outage; zero falso recusado e mês seco preservado).",
+                    &now,
+                    &prov_meta,
+                )?;
+            }
+            Ok(())
+        })?;
+        return Ok((touched, 0));
+    }
+
     db.in_transaction(|tx| {
         for (ibge7, tid) in &mun_by_ibge {
             touched += 1;
@@ -746,19 +778,47 @@ pub async fn sync_ipea_inpe_db(
             .map_err(|e| StoreError::BadRequest(format!("Erro ao criar cache INPE: {e}")))?;
 
         let mut chosen: Option<(i64, u32, String, PathBuf, String)> = None;
+        let mut had_http_attempt = false;
         for (yr, month, ym) in candidate_inpe_year_months() {
             let p = inpe_dir.join(format!("focos_mensal_br_{ym}.csv"));
             let url = format!("{INPE_QUEIMADAS_MENSAL_BASE}/focos_mensal_br_{ym}.csv");
-            if p.is_file() && p.metadata().map(|m| m.len() > 100).unwrap_or(false) {
-                chosen = Some((yr, month, ym, p, url));
-                break;
+            if p.is_file()
+                && p.metadata().map(|m| m.len() > 100).unwrap_or(false)
+                && let Ok(bytes) = std::fs::read(&p)
+            {
+                let head = std::str::from_utf8(&bytes[..bytes.len().min(256)])
+                    .unwrap_or("")
+                    .trim_start()
+                    .to_ascii_lowercase();
+                if !head.starts_with("<!doctype") && !head.starts_with("<html") {
+                    let (rows_check, agg_check) = parse_inpe_queimadas_csv(&bytes);
+                    if rows_check > 0 && !agg_check.is_empty() {
+                        chosen = Some((yr, month, ym, p, url));
+                        break;
+                    }
+                }
             }
             if online {
+                had_http_attempt = true;
                 let client = build_http_client(120)
                     .map_err(|e| StoreError::BadRequest(format!("Erro HTTP INPE: {e}")))?;
-                if let Ok((u, _)) = stream_download_to_cache(&client, &[url.as_str()], &p).await {
-                    chosen = Some((yr, month, ym, p, u));
-                    break;
+                if let Ok((u, _)) = stream_download_to_cache(&client, &[url.as_str()], &p).await
+                    && let Ok(bytes) = std::fs::read(&p)
+                {
+                    let head = std::str::from_utf8(&bytes[..bytes.len().min(256)])
+                        .unwrap_or("")
+                        .trim_start()
+                        .to_ascii_lowercase();
+                    let (rows_check, agg_check) = parse_inpe_queimadas_csv(&bytes);
+                    if !head.starts_with("<!doctype")
+                        && !head.starts_with("<html")
+                        && rows_check > 0
+                        && !agg_check.is_empty()
+                    {
+                        chosen = Some((yr, month, ym, p, u));
+                        break;
+                    }
+                    let _ = std::fs::remove_file(&p);
                 }
             }
         }
@@ -783,6 +843,22 @@ pub async fn sync_ipea_inpe_db(
             rep.inpe_municipalities_touched = touched;
             rep.inpe_indicators_upserted = upserted;
             rep.inpe_payload_sha256 = Some(hash);
+        } else if had_http_attempt {
+            let now_dt = Utc::now().date_naive();
+            let yr = i64::from(now_dt.year());
+            let ref_period = format!("{yr}-{:02}", now_dt.month());
+            let empty_agg = HashMap::new();
+            let (touched, upserted) = persist_inpe_queimadas_with_period_db(
+                db,
+                &empty_agg,
+                yr,
+                &ref_period,
+                false,
+                "",
+                INPE_QUEIMADAS_MENSAL_BASE,
+            )?;
+            rep.inpe_municipalities_touched = touched;
+            rep.inpe_indicators_upserted = upserted;
         }
     }
 
@@ -1191,5 +1267,74 @@ lat,lon,data_pas,satelite,municipio_id,bioma,numero_dias_sem_chuva,risco_fogo,fr
         assert_eq!(get_k("queimadas_risco_fogo_medio"), 1_500);
         assert_eq!(get_k("queimadas_risco_fogo_pico_anual"), 9_200);
         assert_eq!(get_k("queimadas_risco_fogo_multisat_pico_anual"), 9_500);
+    }
+
+    #[test]
+    fn inpe_empty_agg_under_outage_does_not_write_zero_or_overwrite_dry_month() {
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let mut dry_map = HashMap::new();
+        dry_map.insert(
+            String::from("2611606"),
+            InpeMunAgg {
+                focos_count: 14,
+                multisat_focos_count: 20,
+                sum_risco_fogo: 12.6,
+                valid_risco_count: 14,
+                ..Default::default()
+            },
+        );
+        persist_inpe_queimadas_with_period_db(&db, &dry_map, 2025, "2025-09", false, "sha-dry", "https://inpe.br")
+            .unwrap();
+
+        // Queda total / HTTP error -> agg vazio: nunca gravar focos=0 nem apagar mês seco
+        let empty_agg: HashMap<String, InpeMunAgg> = HashMap::new();
+        let (touched, ind) = persist_inpe_queimadas_with_period_db(
+            &db,
+            &empty_agg,
+            2025,
+            "2025-10",
+            true,
+            "sha-outage",
+            "https://inpe.br",
+        )
+        .unwrap();
+        assert_eq!((touched, ind), (1, 0));
+
+        let focos_rec: (i64, String) = db
+            .query_opt(
+                "SELECT metric_value_x10000, reference_period FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = 'focos_queimadas_mes' AND reference_year = 2025",
+                &[],
+            )
+            .unwrap()
+            .map(|r| (r.get_i64(0).unwrap(), r.get_string(1).unwrap()))
+            .expect("dry month preserved");
+        assert_eq!(focos_rec.0, 140_000);
+        assert_eq!(focos_rec.1, "2025-09");
+
+        let prov_status: String = db
+            .query_opt(
+                "SELECT status FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-recife' AND source_code = 'inpe_bdqueimadas'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_string(0)
+            .unwrap();
+        assert_eq!(prov_status, "source_unavailable");
     }
 }

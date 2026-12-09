@@ -7,6 +7,10 @@ use std::time::Duration;
 
 #[cfg(feature = "sqlite")]
 use capiba_store::db::Connection;
+use capiba_core::civic_stoch::{
+    CaptureRecaptureEstimator, SafeCaptureRecaptureOut, safe_two_list_capture_recapture,
+};
+use capiba_core::cpf::normalize_pt_ascii;
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
@@ -228,6 +232,9 @@ pub fn persist_city_pncp_contracts_db(
             "valor_global_cents": c.global_value_cents,
             "net_amendments_cents": net_amendments_cents,
             "suppression_cents": suppression_cents,
+            "paid_value_cents": serde_json::Value::Null,
+            "paid_value_codd_tag": "applicable_unknown",
+            "paid_value_disbursement_state": "unknown_source_omitted",
             "orgao_cnpj": c.orgao_cnpj,
             "orgao_name": c.orgao_name,
             "unidade_name": c.unidade_name,
@@ -238,9 +245,9 @@ pub fn persist_city_pncp_contracts_db(
             "INSERT INTO public_contracts (
                 id, contract_number, contractor_id, authority_unit_id, territory_id,
                 policy_domain_code, object_summary, initial_value_cents,
-                amendments_value_cents, paid_value_cents, start_date, end_date,
+                amendments_value_cents, start_date, end_date,
                 status, source_name, source_url, metadata_json, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, 'active',
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'active',
                        'PNCP — Portal Nacional de Contratações Públicas (Oficial)', ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                 contract_number = excluded.contract_number,
@@ -329,6 +336,143 @@ fn record_pncp_provenance_db(
         checked_at,
         &meta,
     )
+}
+
+const CAPTURE_RECAPTURE_SOURCE_NAME: &str = "Capiba — Captura-Recaptura (TCE × PNCP)";
+
+fn normalize_contract_match_key(contract_number: &str, contractor_cnpj: &str) -> String {
+    let num = normalize_pt_ascii(contract_number)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>();
+    let doc = digits_only(contractor_cnpj);
+    format!("{doc}:{num}")
+}
+
+/// Evaluates `TCE × PNCP` two-list capture-recapture for `mun_tid` via
+/// [`safe_two_list_capture_recapture`], persisting the lower-bound / Chapman estimates
+/// only when overlap and list-independence guards pass (and refusing when `n11 == 0`
+/// or either list is truncated/dependent).
+pub fn reconcile_tce_pncp_capture_recapture_db(
+    tx: &impl SqlExec,
+    mun_tid: &str,
+    now: &str,
+) -> StoreResult<Option<SafeCaptureRecaptureOut>> {
+    let rows = tx.query_rows(
+        "SELECT pc.contract_number,
+                COALESCE(c.cnpj, pc.contractor_id),
+                pc.source_name
+         FROM public_contracts pc
+         LEFT JOIN contractors c ON c.id = pc.contractor_id
+         WHERE pc.territory_id = ?1",
+        &[SqlParam::from(mun_tid)],
+    )?;
+
+    let mut pncp_keys: HashSet<String> = HashSet::new();
+    let mut tce_keys: HashSet<String> = HashSet::new();
+    for r in rows {
+        let num = r.get_string(0)?;
+        let doc = r.get_string(1)?;
+        let src = r.get_string(2)?.to_ascii_lowercase();
+        let key = normalize_contract_match_key(&num, &doc);
+        if src.contains("pncp") {
+            pncp_keys.insert(key);
+        } else if src.contains("tce") || src.contains("tcm") {
+            tce_keys.insert(key);
+        }
+    }
+
+    let both = pncp_keys.intersection(&tce_keys).count() as u64;
+    let pncp_only = (pncp_keys.len() as u64).saturating_sub(both);
+    let tce_row_only = (tce_keys.len() as u64).saturating_sub(both);
+
+    let tce_agg_count: u64 = if tce_keys.is_empty() {
+        tx.query_opt(
+            "SELECT COALESCE(SUM(metric_value_x10000), 0)
+             FROM territory_indicators
+             WHERE territory_id = ?1
+               AND (metric_key LIKE 'tce_%_contratos_qtd'
+                    OR metric_key LIKE 'tce_%_licitacoes_qtd'
+                    OR metric_key LIKE 'tcm_%_licitacoes_qtd')",
+            &[SqlParam::from(mun_tid)],
+        )?
+        .and_then(|r| r.get_i64(0).ok())
+        .map(|x| (x.max(0) / 10_000) as u64)
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    let tce_only = if !tce_keys.is_empty() {
+        tce_row_only
+    } else {
+        tce_agg_count
+    };
+
+    if pncp_keys.is_empty() && tce_only == 0 && both == 0 {
+        return Ok(None);
+    }
+
+    let any_truncated = tx
+        .query_opt(
+            "SELECT EXISTS(
+                SELECT 1 FROM territory_data_provenance
+                WHERE territory_id = ?1
+                  AND (source_code = 'pncp_contracts' OR source_code LIKE 'tce_%' OR source_code LIKE 'tcm_%')
+                  AND is_truncated = 1
+            )",
+            &[SqlParam::from(mun_tid)],
+        )?
+        .and_then(|r| r.get_bool(0).ok())
+        .unwrap_or(false);
+    let lists_independent = !any_truncated;
+
+    let Ok(out) = safe_two_list_capture_recapture(pncp_only, tce_only, both, lists_independent)
+    else {
+        return Ok(None);
+    };
+
+    let ref_year = i64::from(Utc::now().year());
+    if out.estimator != CaptureRecaptureEstimator::RefusedDependentOrZeroOverlap
+        && let (Some(total_est), Some(unseen_est)) = (out.total_estimate, out.unseen_estimate)
+    {
+        for (metric_key, val) in [
+            ("tce_pncp_capture_recapture_total", total_est),
+            ("tce_pncp_capture_recapture_unseen", unseen_est),
+        ] {
+            if let Some(scaled) = crate::common::checked_scale_metric_x10000(val as f64) {
+                tx.execute(
+                    "INSERT INTO territory_indicators (
+                        territory_id, metric_key, metric_value_x10000, unit, reference_year,
+                        source_name, source_url, is_provisional, reference_period, updated_at
+                     ) VALUES (?1, ?2, ?3, 'contratos', ?4, ?5, ?6, 0, ?7, ?8)
+                     ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                        metric_value_x10000 = excluded.metric_value_x10000,
+                        updated_at = excluded.updated_at",
+                    &[
+                        SqlParam::from(mun_tid),
+                        SqlParam::from(metric_key),
+                        SqlParam::Int(scaled),
+                        SqlParam::Int(ref_year),
+                        SqlParam::from(CAPTURE_RECAPTURE_SOURCE_NAME),
+                        SqlParam::from(super::PNCP_CONTRACTS_BASE),
+                        SqlParam::from(ref_year.to_string()),
+                        SqlParam::from(now),
+                    ],
+                )?;
+            }
+        }
+    } else {
+        tx.execute(
+            "DELETE FROM territory_indicators
+             WHERE territory_id = ?1 AND source_name = ?2",
+            &[
+                SqlParam::from(mun_tid),
+                SqlParam::from(CAPTURE_RECAPTURE_SOURCE_NAME),
+            ],
+        )?;
+    }
+
+    Ok(Some(out))
 }
 
 #[derive(Debug, Clone)]
@@ -511,6 +655,7 @@ async fn sync_pncp_contracts_stage_db(
                     persisted_contracts,
                     &now,
                 )?;
+                let _ = reconcile_tce_pncp_capture_recapture_db(tx, &city.territory_id, &now)?;
             }
             Ok(())
         })?;

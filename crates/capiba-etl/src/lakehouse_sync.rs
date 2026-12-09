@@ -1114,10 +1114,22 @@ pub async fn sync_lakehouse_from_db_with_embedder(
     let mut loa_by_tid_year: BTreeMap<(String, i32), LoaYearAgg> = BTreeMap::new();
     let mut loa_funcs_by_tid_year: BTreeMap<(String, i32), Vec<LoaFunctionExecution>> =
         BTreeMap::new();
+    let mut loa_updated_at_by_tid_year: BTreeMap<(String, i32), String> = BTreeMap::new();
     let mut latest_loa_auth_by_tid: BTreeMap<String, (i32, i64)> = BTreeMap::new();
     for r in &loa_raw_rows {
         let tid = r.get_string(0)?;
         let yr = r.get_i32(3)?;
+        let upd = r.get_opt_string(4)?.unwrap_or_default();
+        if !upd.trim().is_empty() {
+            loa_updated_at_by_tid_year
+                .entry((tid.clone(), yr))
+                .and_modify(|cur| {
+                    if upd.as_str() > cur.as_str() {
+                        *cur = upd.clone();
+                    }
+                })
+                .or_insert(upd);
+        }
         let auth = r.get_i64(5)?;
         let comm = r.get_i64(6)?;
         let liq = r.get_i64(7)?;
@@ -1174,22 +1186,36 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         }
     };
 
-    let raw_ind_rows = db
-        .query_rows_async(
-            "SELECT ti.territory_id, t.parent_id, t.metadata_json, t.level, ti.reference_year,
-                    ti.metric_key, ti.metric_value_x10000, ti.unit, ti.source_name,
-                    COALESCE(ti.is_provisional, 0), ti.reference_period, COALESCE(ti.updated_at, '')
-             FROM territory_indicators ti
-             JOIN territories t ON t.id = ti.territory_id
-             ORDER BY ti.territory_id ASC, ti.reference_year ASC, COALESCE(ti.updated_at, '') ASC, ti.metric_key ASC",
-            &[],
-        )
-        .await?;
+    let has_ind_codd_tag = db
+        .query_rows_async("SELECT codd_tag FROM territory_indicators LIMIT 1", &[])
+        .await
+        .is_ok();
+    let ind_sql = if has_ind_codd_tag {
+        "SELECT ti.territory_id, t.parent_id, t.metadata_json, t.level, ti.reference_year,
+                ti.metric_key, ti.metric_value_x10000, ti.unit, ti.source_name,
+                COALESCE(ti.is_provisional, 0), ti.reference_period, COALESCE(ti.updated_at, ''),
+                COALESCE(ti.codd_tag, 0)
+         FROM territory_indicators ti
+         JOIN territories t ON t.id = ti.territory_id
+         ORDER BY ti.territory_id ASC, ti.reference_year ASC, COALESCE(ti.updated_at, '') ASC, ti.metric_key ASC"
+    } else {
+        "SELECT ti.territory_id, t.parent_id, t.metadata_json, t.level, ti.reference_year,
+                ti.metric_key, ti.metric_value_x10000, ti.unit, ti.source_name,
+                COALESCE(ti.is_provisional, 0), ti.reference_period, COALESCE(ti.updated_at, ''),
+                0
+         FROM territory_indicators ti
+         JOIN territories t ON t.id = ti.territory_id
+         ORDER BY ti.territory_id ASC, ti.reference_year ASC, COALESCE(ti.updated_at, '') ASC, ti.metric_key ASC"
+    };
+    let raw_ind_rows = db.query_rows_async(ind_sql, &[]).await?;
     let mut silver_metric_rows: Vec<SilverTerritoryMetricRow> = Vec::with_capacity(raw_ind_rows.len());
-    type YearMetricItem = (String, i64, bool, Option<String>);
+    type YearMetricItem = (String, i64, bool, Option<String>, u8);
     let mut ind_by_tid_year: BTreeMap<(String, i32), Vec<YearMetricItem>> = BTreeMap::new();
+    let mut ind_updated_at_by_tid_year: BTreeMap<(String, i32), String> = BTreeMap::new();
     // Estritamente municípios (`t.level == "municipality"`), deduplicado por `territory_id` (`@cross-verifier` P1-3).
     let mut uf_saneamento_by_year: HashMap<(String, i32), BTreeMap<String, i64>> = HashMap::new();
+    let mut uf_mun_pop_mort_by_year: HashMap<(String, i32, String), (Option<i64>, Option<i64>)> =
+        HashMap::new();
     let mut latest_pop_by_tid: HashMap<String, (i32, i64)> = HashMap::new();
     for r in raw_ind_rows {
         let tid = r.get_string(0)?;
@@ -1203,14 +1229,39 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         let src = r.get_string(8)?;
         let is_prov = r.get_i64(9)? != 0;
         let ref_per = r.get_opt_string(10)?;
+        let updated_at = r.get_string(11)?;
+        let codd_tag = u8::try_from(r.get_i64(12)?.clamp(0, 3)).unwrap_or(0);
+        if !updated_at.trim().is_empty() {
+            ind_updated_at_by_tid_year
+                .entry((tid.clone(), yr))
+                .and_modify(|cur| {
+                    if updated_at.as_str() > cur.as_str() {
+                        *cur = updated_at.clone();
+                    }
+                })
+                .or_insert(updated_at);
+        }
         let uf = extract_uf(&tid, pid.as_deref(), None, meta.as_deref());
-        if level == "municipality" && key == "saneamento_adequado_pct" && val_x10000 >= 0 {
+        if codd_tag == 0 && level == "municipality" && key == "saneamento_adequado_pct" && val_x10000 >= 0 {
             uf_saneamento_by_year
                 .entry((uf.clone(), yr))
                 .or_default()
                 .insert(tid.clone(), val_x10000);
         }
-        if key == "populacao_total" && val_x10000 > 0 {
+        if codd_tag == 0 && level == "municipality" {
+            if key == "populacao_total" && val_x10000 > 0 {
+                let entry = uf_mun_pop_mort_by_year
+                    .entry((uf.clone(), yr, tid.clone()))
+                    .or_insert((None, None));
+                entry.0 = Some((val_x10000 + 5_000) / 10_000);
+            } else if key == "taxa_mortalidade_infantil" && val_x10000 >= 0 {
+                let entry = uf_mun_pop_mort_by_year
+                    .entry((uf.clone(), yr, tid.clone()))
+                    .or_insert((None, None));
+                entry.1 = Some(val_x10000);
+            }
+        }
+        if codd_tag == 0 && key == "populacao_total" && val_x10000 > 0 {
             let pop = (val_x10000 + 5_000) / 10_000;
             latest_pop_by_tid
                 .entry(tid.clone())
@@ -1226,18 +1277,21 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             val_x10000,
             is_prov,
             ref_per.clone(),
+            codd_tag,
         ));
-        silver_metric_rows.push(SilverTerritoryMetricRow {
-            uf,
-            territory_id: tid,
-            valid_year: yr,
-            metric_key: key,
-            metric_value_x10000: val_x10000,
-            unit,
-            source_name: src,
-            is_provisional: is_prov,
-            reference_period: ref_per,
-        });
+        if codd_tag == 0 {
+            silver_metric_rows.push(SilverTerritoryMetricRow {
+                uf,
+                territory_id: tid,
+                valid_year: yr,
+                metric_key: key,
+                metric_value_x10000: val_x10000,
+                unit,
+                source_name: src,
+                is_provisional: is_prov,
+                reference_period: ref_per,
+            });
+        }
     }
 
     // 2a. Silver: OfficialIndicators multi-ano (sem theta=leontief_floor e sem reserve=v_struct/v_op)
@@ -1247,7 +1301,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 "SELECT t.id, t.parent_id, t.metadata_json, s.uf_code,
                         s.s_epi_ppm, s.s_vital_ppm, s.s_gov_ppm,
                         COALESCE(s.critical_vital_alert, 0),
-                        COALESCE(s.computed_at, t.created_at),
+                        COALESCE(t.created_at, ''),
                         COALESCE(
                             (SELECT MAX(ti.reference_year) FROM territory_indicators ti WHERE ti.territory_id = t.id),
                             (SELECT MAX(p.reference_year) FROM territory_data_provenance p WHERE p.territory_id = t.id),
@@ -1273,17 +1327,42 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         for r in &raw_terr_parents {
             parent_by_tid.insert(r.get_string(0)?, r.get_opt_string(1)?);
         }
-        let raw_fac_rows = db
+        let active_fac_filter = if let Ok(cols) = db
             .query_rows_async(
-                "SELECT territory_id,
-                        COALESCE(SUM(CASE WHEN facility_type IN ('ubs', 'caps', 'hospital_or_upa') THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN facility_type IN ('school', 'daycare') THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN facility_type IN ('cultural_space', 'sports_space') THEN 1 ELSE 0 END), 0)
-                 FROM public_facilities
-                 GROUP BY territory_id",
+                "SELECT 1 FROM pragma_table_info('public_facilities') WHERE name = 'metadata_json' LIMIT 1",
                 &[],
             )
-            .await?;
+            .await
+        {
+            if cols.is_empty() {
+                "1=1"
+            } else {
+                "(facility_type NOT IN ('school', 'daycare') OR COALESCE(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.operational_status') END, 'ativa') NOT IN ('paralisada', 'extinta'))"
+            }
+        } else {
+            let pg_has_meta = db
+                .query_rows_async(
+                    "SELECT 1 FROM information_schema.columns WHERE table_name = 'public_facilities' AND column_name = 'metadata_json' LIMIT 1",
+                    &[],
+                )
+                .await
+                .is_ok_and(|r| !r.is_empty());
+            if pg_has_meta {
+                "(facility_type NOT IN ('school', 'daycare') OR COALESCE(CASE WHEN metadata_json ~ '^\\s*\\{' THEN (metadata_json::jsonb ->> 'operational_status') END, 'ativa') NOT IN ('paralisada', 'extinta'))"
+            } else {
+                "1=1"
+            }
+        };
+        let fac_sql = format!(
+            "SELECT territory_id,
+                    COALESCE(SUM(CASE WHEN facility_type IN ('ubs', 'caps', 'hospital_or_upa') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN facility_type IN ('school', 'daycare') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN facility_type IN ('cultural_space', 'sports_space') THEN 1 ELSE 0 END), 0)
+             FROM public_facilities
+             WHERE {active_fac_filter}
+             GROUP BY territory_id"
+        );
+        let raw_fac_rows = db.query_rows_async(&fac_sql, &[]).await?;
         let mut fac_counts_by_tid: HashMap<String, (i64, i64, i64)> = HashMap::new();
         for r in &raw_fac_rows {
             let ftid = r.get_string(0)?;
@@ -1344,8 +1423,8 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 if t != tid {
                     continue;
                 }
-                for (k, v, _, _) in items {
-                    if *v < 0 || yr.saturating_sub(*y) > max_carry_forward_years(k) {
+                for (k, v, _, _, codd_tag) in items {
+                    if *codd_tag != 0 || *v < 0 || yr.saturating_sub(*y) > max_carry_forward_years(k) {
                         continue;
                     }
                     let cand = if k == "focos_queimada_anomalia_ppm" {
@@ -1405,32 +1484,83 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             (None, None)
         };
 
-        type YearAxesSummary = (
-            Option<i64>,
-            Option<i64>,
-            Option<i64>,
-            bool,
-            Option<String>,
-            Option<i64>,
-            i64,
-            Option<i64>,
-        );
+        struct YearAxesComputed {
+            s_epi_ppm: Option<i64>,
+            s_vital_ppm: Option<i64>,
+            s_gov_ppm: Option<i64>,
+            s_epi_missing_tag: u8,
+            s_vital_missing_tag: u8,
+            s_gov_missing_tag: u8,
+            any_prov: bool,
+            ref_period: Option<String>,
+            pop_n: Option<i64>,
+            n_obs: i64,
+            reserve_brl: Option<i64>,
+        }
         // Composição as-of `y <= yr` evita falsos `Score::Missing` em fontes assíncronas reais (`@cross-verifier` P0).
-        let compute_year_axes = |tid: &str, yr: i32| -> YearAxesSummary {
+        let compute_year_axes = |tid: &str, uf: &str, yr: i32| -> YearAxesComputed {
             let mut latest_by_key: BTreeMap<&str, (i64, bool, Option<&str>, i32)> = BTreeMap::new();
+            let mut missing_tags_by_key: BTreeMap<&str, u8> = BTreeMap::new();
+            let mut mort_rows_asof: Vec<(String, i64, i64)> = Vec::new();
             for ((t, y), items) in
                 ind_by_tid_year.range((tid.to_owned(), i32::MIN)..=(tid.to_owned(), yr))
             {
                 if t != tid {
                     continue;
                 }
-                for (k, v, is_prov, rp) in items {
-                    if *v >= 0 {
-                        latest_by_key.insert(k.as_str(), (*v, *is_prov, rp.as_deref(), *y));
+                for (k, v, is_prov, rp, codd_tag) in items {
+                    if *codd_tag == 0 {
+                        if *v >= 0 || k == "siconfi_rgf05_caixa_liquida_brl" {
+                            latest_by_key.insert(k.as_str(), (*v, *is_prov, rp.as_deref(), *y));
+                            missing_tags_by_key.remove(k.as_str());
+                            if matches!(
+                                k.as_str(),
+                                "taxa_mortalidade_infantil"
+                                    | "sinasc_nascidos_vivos"
+                                    | "nascidos_vivos"
+                                    | "registro_civil_nascidos_vivos"
+                            ) {
+                                mort_rows_asof.push((k.clone(), *v, i64::from(*y)));
+                            }
+                        }
+                    } else {
+                        latest_by_key.remove(k.as_str());
+                        missing_tags_by_key.insert(k.as_str(), *codd_tag);
                     }
                 }
             }
-            // P1-4A3: exige caixa e passivo circulante presentes no MESMO `reference_year`, sem imputar `passivo = 0` nem mascarar saldo negativo.
+            let merge_missing_tag = |keys: &[&str]| -> u8 {
+                let mut best = 1_u8;
+                for k in keys {
+                    if let Some(&tag) = missing_tags_by_key.get(k) {
+                        if tag == 3 {
+                            return 3;
+                        }
+                        if tag == 2 {
+                            best = 2;
+                        }
+                    }
+                }
+                best
+            };
+            let s_epi_missing_tag = merge_missing_tag(&[
+                "ideb_anos_iniciais",
+                "ideb_anos_finais",
+                "taxa_alfabetizacao_pct",
+            ]);
+            let s_vital_missing_tag = merge_missing_tag(&[
+                "taxa_mortalidade_infantil",
+                "saneamento_adequado_pct",
+                "cnes_leitos_sus",
+                "cnes_equipes_esf",
+            ]);
+            let s_gov_missing_tag = merge_missing_tag(&["emendas_cgu_transf_especial_pago_brl"]);
+
+            // Prioridade para reserva líquida: SICONFI RGF-05 Caixa Líquida (assinado, permite negativo),
+            // depois DCA Anexo I-AB (`caixa - passivo_circulante` no mesmo ano); NUNCA `(loa_auth - loa_comm)`.
+            let rgf05_reserve_brl = latest_by_key
+                .get("siconfi_rgf05_caixa_liquida_brl")
+                .map(|&(v_x10k, _, _, _)| (v_x10k + v_x10k.signum() * 5_000) / 10_000);
             let dca_reserve_brl = match (
                 latest_by_key.get("siconfi_dca_caixa_equivalentes_brl"),
                 latest_by_key.get("siconfi_dca_passivo_circulante_brl"),
@@ -1438,10 +1568,12 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 (Some(&(caixa_x10k, _, _, c_yr)), Some(&(passivo_x10k, _, _, p_yr)))
                     if c_yr == p_yr =>
                 {
-                    Some(caixa_x10k.saturating_sub(passivo_x10k) / 10_000)
+                    let diff = caixa_x10k.saturating_sub(passivo_x10k);
+                    Some((diff + diff.signum() * 5_000) / 10_000)
                 }
                 _ => None,
             };
+            let reserve_brl = rgf05_reserve_brl.or(dca_reserve_brl);
             let any_prov = latest_by_key
                 .iter()
                 .filter(|(k, _)| is_triad_metric(k))
@@ -1538,7 +1670,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                         "connector_pending" => {
                             pending_connectors = pending_connectors.saturating_add(1);
                         }
-                        "source_unavailable" => {
+                        "source_unavailable" | "unavailable" => {
                             unavailable_sources = unavailable_sources.saturating_add(1);
                         }
                         _ => {}
@@ -1573,13 +1705,99 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             } else {
                 None
             };
+
+            let esf_teams_n = latest_by_key
+                .get("cnes_equipes_esf")
+                .or_else(|| latest_by_key.get("esf_equipes"))
+                .or_else(|| latest_by_key.get("equipes_esf"))
+                .map(|(v, _, _, _)| (v + 5_000) / 10_000)
+                .filter(|&n| n >= 0);
+            let sus_beds_n = latest_by_key
+                .get("cnes_leitos_sus")
+                .or_else(|| latest_by_key.get("leitos_sus"))
+                .map(|(v, _, _, _)| (v + 5_000) / 10_000)
+                .filter(|&n| n >= 0);
+            let amb_hours_x10000 = latest_by_key
+                .get("cnes_carga_horaria_amb_h")
+                .map(|(v, _, _, _)| *v)
+                .filter(|&v| v >= 0);
+            let enrolled_students_basic_n = latest_by_key
+                .get("inep_matriculas_basica")
+                .or_else(|| latest_by_key.get("qt_mat_bas"))
+                .map(|(v, _, _, _)| (v + 5_000) / 10_000)
+                .filter(|&n| n >= 0);
+
+            let esf_teams_per_10k_x100 = match (esf_teams_n, pop_n) {
+                (Some(esf), Some(pop)) if pop > 0 => {
+                    i64::try_from((i128::from(esf) * 1_000_000) / i128::from(pop)).ok()
+                }
+                _ => None,
+            };
+            let sus_beds_per_1k_x100 = match (sus_beds_n, pop_n) {
+                (Some(beds), Some(pop)) if pop > 0 => {
+                    i64::try_from((i128::from(beds) * 100_000) / i128::from(pop)).ok()
+                }
+                _ => None,
+            };
+            let cnes_ambulatory_hours_per_10k_x100 = match (amb_hours_x10000, pop_n) {
+                (Some(amb), Some(pop)) if pop > 0 => {
+                    i64::try_from((i128::from(amb) * 100) / i128::from(pop)).ok()
+                }
+                _ => None,
+            };
+            let enrolled_per_100_youth_x100 = match (enrolled_students_basic_n, pop_youth) {
+                (Some(enr), Some(y)) if y > 0 => {
+                    i64::try_from((i128::from(enr) * 10_000) / i128::from(y)).ok()
+                }
+                _ => None,
+            };
+
+            let small_births = live_births_n.is_some_and(|b| b < 100);
+            let infant_mortality_smoothed_x100 = if small_births {
+                mort_rows_asof.sort_by(|a, b| b.2.cmp(&a.2));
+                let series =
+                    capiba_store::official_index::extract_mortality_multiyear_series(&mort_rows_asof);
+                let peer_prior = if series.len() >= 3 {
+                    let peers: Vec<(Option<i64>, i64)> = uf_mun_pop_mort_by_year
+                        .iter()
+                        .filter_map(|((p_uf, p_yr, p_tid), &(p_pop, p_mort))| {
+                            (p_uf == uf && *p_yr <= yr && p_tid != tid)
+                                .then_some(p_mort.map(|m| (p_pop, m)))
+                                .flatten()
+                        })
+                        .collect();
+                    capiba_store::official_index::select_peer_mortality_prior_x100(pop_n, &peers)
+                } else {
+                    None
+                };
+                capiba_store::official_index::empirical_bayes_infant_mortality_x100(
+                    &series,
+                    peer_prior,
+                    100,
+                )
+            } else {
+                None
+            };
+
+            let siconfi_loa_delayed_small_mun = pop_n.is_some_and(|p| p < 20_000)
+                && prov_status_asof.get("siconfi_loa").is_some_and(|&(st, _)| {
+                    matches!(
+                        st,
+                        "source_unavailable" | "unavailable" | "entity_omission_verified"
+                    )
+                });
+            let capacity_constrained_gaps = u32::from(siconfi_loa_delayed_small_mun);
+
             let pncp_transparency_ppm =
                 is_source_audited_untruncated("pncp_contracts").then_some(1_000_000);
             let audited_ok_total = ingested_sources
                 .saturating_add(measured_zero_sources)
                 .saturating_add(inapplicable_sources);
             let audited_ok = audited_ok_total.saturating_sub(truncated_audited);
-            let prov_denom = audited_ok_total.saturating_add(entity_omissions_verified);
+            // Parity with `official_index.rs`: include truncated + unavailable portals in `prov_denom`.
+            let prov_denom = audited_ok_total
+                .saturating_add(entity_omissions_verified)
+                .saturating_add(unavailable_sources);
             let official_provenance_coverage_ppm = if prov_denom >= 3 {
                 Some((i64::from(audited_ok).saturating_mul(1_000_000)) / i64::from(prov_denom))
             } else {
@@ -1592,12 +1810,17 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 ideb_anos_iniciais_target_x10: target_ai,
                 ideb_anos_finais_target_x10: target_af,
                 infant_mortality_x100: get_cent("taxa_mortalidade_infantil"),
-                small_live_births_lt_100: live_births_n.is_some_and(|b| b < 100),
+                infant_mortality_smoothed_x100,
+                small_live_births_lt_100: small_births,
                 sanitation_pct_x10: get_tenth("saneamento_adequado_pct"),
                 literacy_pct_x10: get_tenth("taxa_alfabetizacao_pct"),
                 loa_execution_ppm: loa_exec_ppm,
                 cnes_per_100k_x100,
+                esf_teams_per_10k_x100,
+                sus_beds_per_1k_x100,
+                cnes_ambulatory_hours_per_10k_x100,
                 schools_per_10k_youth_x100,
+                enrolled_per_100_youth_x100,
                 official_provenance_coverage_ppm,
                 pncp_transparency_ppm,
                 cultural_sports_per_100k_x100,
@@ -1607,18 +1830,22 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 unavailable_sources,
                 measured_zero_sources,
                 inapplicable_sources,
+                capacity_constrained_gaps,
                 ..OfficialOutcomeInput::default()
             });
-            (
-                score.s_epi_ppm,
-                score.s_vital_ppm,
-                score.s_gov_ppm,
+            YearAxesComputed {
+                s_epi_ppm: score.s_epi_ppm,
+                s_vital_ppm: score.s_vital_ppm,
+                s_gov_ppm: score.s_gov_ppm,
+                s_epi_missing_tag,
+                s_vital_missing_tag,
+                s_gov_missing_tag,
                 any_prov,
                 ref_period,
                 pop_n,
-                latest_by_key.len() as i64,
-                dca_reserve_brl,
-            )
+                n_obs: latest_by_key.len() as i64,
+                reserve_brl,
+            }
         };
 
         let mut out = Vec::with_capacity(raw_rows.len());
@@ -1631,7 +1858,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             let snap_vital = r.get_opt_i64(5)?;
             let snap_gov = r.get_opt_i64(6)?;
             let _snap_critical = r.get_i64(7)? != 0;
-            let recorded_at = r.get_string(8)?;
+            let fallback_created_at = r.get_string(8)?;
             let default_latest_yr = r.get_i32(9)?;
             let has_snapshot = r.get_i64(10)? != 0;
             let ibge_opt = r.get_opt_string(11)?;
@@ -1650,7 +1877,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             for ((t, yr), items) in
                 ind_by_tid_year.range((tid.clone(), i32::MIN)..=(tid.clone(), i32::MAX))
             {
-                if t == &tid && items.iter().any(|(k, _, _, _)| is_triad_metric(k)) {
+                if t == &tid && items.iter().any(|(k, _, _, _, _)| is_triad_metric(k)) {
                     years.insert(*yr);
                 }
             }
@@ -1667,12 +1894,19 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             }
             let latest_yr = *years.iter().next_back().unwrap_or(&default_latest_yr);
 
-            let to_cell = |v: Option<i64>| CoddMetricCell {
+            let to_cell = |v: Option<i64>, missing_tag: u8| CoddMetricCell {
                 value_i64: v,
-                codd_tag: if v.is_some() { 0 } else { 1 },
+                codd_tag: if v.is_some() { 0 } else { missing_tag },
             };
 
             for yr in years {
+                let raw_recorded_at = ind_updated_at_by_tid_year
+                    .get(&(tid.clone(), yr))
+                    .or_else(|| loa_updated_at_by_tid_year.get(&(tid.clone(), yr)))
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(fallback_created_at.as_str());
+                let year_recorded_at = ensure_recorded_at(raw_recorded_at, yr);
                 let is_pre_emanc = ibge7_clean
                     .as_deref()
                     .is_some_and(|ibge7| is_pre_emancipation_for_ibge(ibge7, i64::from(yr)));
@@ -1682,7 +1916,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                         territory_id: tid.clone(),
                         uf: uf.clone(),
                         valid_year: yr,
-                        recorded_at: ensure_recorded_at(&recorded_at, yr),
+                        recorded_at: year_recorded_at,
                         s_epi_ppm: not_askable,
                         s_vital_ppm: not_askable,
                         s_gov_ppm: not_askable,
@@ -1699,44 +1933,39 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                     });
                     continue;
                 }
-                let (h_epi, h_vital, h_gov, is_prov, ref_per, pop_n, n_obs, dca_reserve_brl) =
-                    compute_year_axes(&tid, yr);
+                let axes = compute_year_axes(&tid, &uf, yr);
                 let (s_epi, s_vital, s_gov) = if yr == latest_yr && has_snapshot {
-                    (h_epi.or(snap_epi), h_vital.or(snap_vital), h_gov.or(snap_gov))
+                    (
+                        axes.s_epi_ppm.or(snap_epi),
+                        axes.s_vital_ppm.or(snap_vital),
+                        axes.s_gov_ppm.or(snap_gov),
+                    )
                 } else {
-                    (h_epi, h_vital, h_gov)
+                    (axes.s_epi_ppm, axes.s_vital_ppm, axes.s_gov_ppm)
                 };
                 // Indicadores anuais retrospectivos (censo/SNIS/CNES) não são barreiras absorventes (`DEC-040(a)`, `Cap. 38`);
                 // marcar `<50%` como `absorbed` travaria `AlgedonicHalt` perpetuamente e apagaria `s_vital` em `diagnose`.
                 let absorbed = false;
                 let (theta, theta_basin_source) = compute_external_theta(&tid, &uf, yr);
-                // Prioriza liquidez líquida DCA Anexo I-AB (`caixa - passivo_circulante`, `DEC-067`); fallback orçamentário só se ausente.
-                let (reserve_i64, reserve_known) = match dca_reserve_brl {
+                let (reserve_i64, reserve_known) = match axes.reserve_brl {
                     Some(brl) => (brl, true),
-                    None => match loa_by_tid_year.get(&(tid.clone(), yr)) {
-                        Some(&(_, _, _, loa_auth, loa_comm, true, false, _)) if loa_auth > 0 => (
-                            i64::try_from((i128::from(loa_auth) - i128::from(loa_comm)) / 100)
-                                .unwrap_or(i64::MIN),
-                            true,
-                        ),
-                        _ => (0, false),
-                    },
+                    None => (0, false),
                 };
                 out.push(SilverRow::OfficialIndicator {
                     territory_id: tid.clone(),
                     uf: uf.clone(),
                     valid_year: yr,
-                    recorded_at: ensure_recorded_at(&recorded_at, yr),
-                    s_epi_ppm: to_cell(s_epi),
-                    s_vital_ppm: to_cell(s_vital),
-                    s_gov_ppm: to_cell(s_gov),
-                    theta_basin_ppm: to_cell(theta),
+                    recorded_at: year_recorded_at,
+                    s_epi_ppm: to_cell(s_epi, axes.s_epi_missing_tag),
+                    s_vital_ppm: to_cell(s_vital, axes.s_vital_missing_tag),
+                    s_gov_ppm: to_cell(s_gov, axes.s_gov_missing_tag),
+                    theta_basin_ppm: to_cell(theta, 1),
                     reserve_i64,
                     reserve_known,
-                    is_provisional: is_prov,
-                    reference_period: ref_per,
-                    population_n: pop_n,
-                    n_obs,
+                    is_provisional: axes.any_prov,
+                    reference_period: axes.ref_period,
+                    population_n: axes.pop_n,
+                    n_obs: axes.n_obs,
                     absorbed,
                     theta_basin_source,
                     source_payload_sha256: snap_bronze_sha.clone(),
@@ -3597,10 +3826,11 @@ mod tests {
             .expect("load traj");
         assert!(traj.points.len() >= 2);
         let p2023 = traj.points.iter().find(|p| p.valid_year == 2023).expect("2023 point");
-        // theta externo (INPE risco_fogo 0.12 -> 120_000 ppm risco -> theta = 880_000 ppm), reserve LOA = 250_000
+        // theta externo (INPE risco_fogo 0.12 -> 120_000 ppm risco -> theta = 880_000 ppm);
+        // sem RGF-05 ou DCA I-AB em 2023, LOA autorizada/empenhada NÃO é usada como caixa (`reserve_known = false`).
         assert_eq!(p2023.theta_basin_ppm, Some(880_000));
-        assert_eq!(p2023.reserve_i64, 250_000);
-        assert!(p2023.reserve_known);
+        assert_eq!(p2023.reserve_i64, 0);
+        assert!(!p2023.reserve_known);
         assert_eq!(p2023.bitemporal_ex_ante_ppm, Some(700_000));
 
         // Gold snapshot de Recife não deve ser envenenado para Quarantine por anos anteriores parciais
@@ -4287,12 +4517,12 @@ mod tests {
         // DCA I-AB (25k - 5k = 20k BRL) sobrepõe folga LOA (10k/100 = 100) em 2025 (`DEC-067`).
         assert_eq!(traj.terminal_reserve_i64, Some(20_000));
 
-        // P1-4A2 / P1-4A3: `t.created_at = 2024` com indicador 2025 normaliza recorded_at sem falha, e passivo 2022 != caixa 2025 cai no fallback LOA (10_000 BRL).
+        // P1-4A2 / P1-4A3: `t.created_at = 2024` com indicador 2025 normaliza recorded_at sem falha, e passivo 2022 != caixa 2025 não usa LOA como caixa (`reserve_known = false`).
         let traj_cross = lk
             .iceberg
             .load_territory_trajectory_sync("br-pe-crossyr", 2020, 2030)
             .expect("traj crossyr");
-        assert_eq!(traj_cross.terminal_reserve_i64, Some(10_000));
+        assert_eq!(traj_cross.terminal_reserve_i64, None);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -4319,6 +4549,7 @@ mod tests {
                 &[],
             )?;
             // Peers em 2023 -> mediana 700_000 para br-pe-over em 2025 via carry-forward (`uf_sanitation_proxy_as_of_2023`).
+            // Em 2025, `siconfi_rgf05_caixa_liquida_brl` negativo (`-50_000` BRL) deve sobreviver sem clamp `*v >= 0`.
             // Em 2026, br-pe-over recebe multisat_medio (0.60 -> theta 400k) e pico_anual (0.85 -> theta 150k, mínimo vence!).
             tx.execute(
                 "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
@@ -4326,12 +4557,12 @@ mod tests {
                         ('br-pe-p2', 'saneamento_adequado_pct', 700000, '%', 2023, 'SNIS', '2024-01-01T00:00:00Z'),
                         ('br-pe-p3', 'saneamento_adequado_pct', 800000, '%', 2023, 'SNIS', '2024-01-01T00:00:00Z'),
                         ('br-pe-over', 'taxa_alfabetizacao_pct', 900000, '%', 2025, 'IBGE', '2026-01-01T00:00:00Z'),
+                        ('br-pe-over', 'siconfi_rgf05_caixa_liquida_brl', -500000000, 'BRL', 2025, 'SICONFI', '2026-01-01T00:00:00Z'),
                         ('br-pe-over', 'taxa_alfabetizacao_pct', 900000, '%', 2026, 'IBGE', '2026-01-01T00:00:00Z'),
                         ('br-pe-over', 'queimadas_risco_fogo_multisat_medio', 6000, 'indice_0_1', 2026, 'INPE', '2026-02-01T00:00:00Z'),
                         ('br-pe-over', 'queimadas_risco_fogo_pico_anual', 8500, 'indice_0_1', 2026, 'INPE', '2026-02-01T00:00:00Z')",
                 &[],
             )?;
-            // Em 2025, `committed_cents` > `authorized_cents` -> deficit assinado negativo (`-50_000`) sem `.max(0)`.
             tx.execute(
                 "INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, committed_cents, liquidated_cents, paid_cents, source_name, is_provisional, budget_basis, updated_at)
                  VALUES ('br-pe-over', 'educacao', 2025, '12', 10000000, 15000000, 8000000, 8000000, 'SICONFI', 0, 'loa_authorized', '2026-01-01T00:00:00Z'),
@@ -4363,7 +4594,7 @@ mod tests {
             .expect("traj 7a");
         assert_eq!(traj.points.len(), 2);
         let p2025 = traj.points.iter().find(|p| p.valid_year == 2025).expect("2025");
-        assert_eq!(p2025.reserve_i64, -50_000, "LOA overcommit must surface negative signed reserve");
+        assert_eq!(p2025.reserve_i64, -50_000, "negative SICONFI RGF-05 caixa liquida must surface without >= 0 clamp");
         assert_eq!(p2025.theta_basin_ppm, Some(700_000));
         assert_eq!(p2025.theta_basin_source.as_deref(), Some("uf_sanitation_proxy_as_of_2023"));
         assert_eq!(traj.theta_basin_source.as_deref(), Some("mixed"));
@@ -4761,6 +4992,139 @@ mod tests {
             }
             other => panic!("expected QD PublicDocuments hit, got {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn lakehouse_sync_preserves_bitemporal_recorded_at_excludes_inactive_schools_cnes_eb_and_imark() {
+        let tmp = std::env::temp_dir().join(format!("capiba_sync_f2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let stat = tmp.join("static");
+        std::fs::create_dir_all(&stat).unwrap();
+        let db_path = tmp.join("capiba_sync_f2.sqlite");
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        db.init_schema_async().await.expect("init schema");
+
+        db.in_transaction(|tx| {
+            capiba_store::territory_repo::ensure_territory_indicators_codd_tag_db(tx)?;
+            tx.execute(
+                "INSERT INTO territories (id, name, level, parent_id, metadata_json, created_at)
+                 VALUES ('br-pe', 'Pernambuco', 'state', NULL, '{\"uf\":\"PE\"}', '2020-01-01T00:00:00Z'),
+                        ('br-pe-small', 'Pequeno PE', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2020-01-01T00:00:00Z'),
+                        ('br-pe-imark', 'Imark PE', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2020-01-01T00:00:00Z')",
+                &[],
+            )?;
+            // Historical snapshots table carries today's computed_at (`2026-12-09`), which MUST NOT overwrite historical `recorded_at`.
+            tx.execute(
+                "INSERT INTO territory_stoch_snapshots (
+                    territory_id, territory_name, territory_level, uf_code,
+                    level1_packed_byte, reputation_verdict, leontief_floor_ppm,
+                    official_score_ppm, computed_at
+                 ) VALUES (
+                    'br-pe-small', 'Pequeno PE', 'municipality', 'PE',
+                    0, 'unknown', 0, 0, '2026-12-09T12:00:00Z'
+                 )",
+                &[],
+            )?;
+            // Seed active vs paralisada/extinta schools: only 1 active school should remain (< 10k youth -> low schools_per_10k_youth).
+            tx.execute(
+                "INSERT INTO public_facilities (id, territory_id, facility_type, managing_sphere, name, source_name, metadata_json, updated_at)
+                 VALUES ('s-act', 'br-pe-small', 'school', 'municipal', 'Escola Ativa', 'INEP', '{\"operational_status\":\"ativa\"}', '2023-06-01T00:00:00Z'),
+                        ('s-par', 'br-pe-small', 'school', 'municipal', 'Escola Paralisada', 'INEP', '{\"operational_status\":\"paralisada\"}', '2023-06-01T00:00:00Z'),
+                        ('s-ext', 'br-pe-small', 'daycare', 'municipal', 'Creche Extinta', 'INEP', '{\"operational_status\":\"extinta\"}', '2023-06-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_data_provenance (territory_id, axis_code, source_code, source_label, status, reference_year, records_count, is_truncated, checked_at)
+                 VALUES ('br-pe-small', 'B', 'inep_censo_escolar', 'INEP', 'ingested', 2023, 3, 0, '2024-02-01T00:00:00Z'),
+                        ('br-pe-small', 'B', 'cnes_datasus', 'CNES', 'ingested', 2023, 2, 0, '2024-02-01T00:00:00Z'),
+                        ('br-pe-small', 'C', 'siconfi_rgf', 'SICONFI', 'source_unavailable', 2023, 0, 0, '2024-02-01T00:00:00Z')",
+                &[],
+            )?;
+            // Year 2023: real CNES capacity + small births (<100) smoothed infant mortality; year 2024: I-mark on literacy!
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, codd_tag, updated_at)
+                 VALUES ('br-pe-small', 'populacao_total', 100000000, 'hab', 2022, 'IBGE', 0, '2023-01-10T00:00:00Z'),
+                        ('br-pe-small', 'populacao_0_17', 100000000, 'hab', 2022, 'IBGE', 0, '2023-01-10T00:00:00Z'),
+                        ('br-pe-small', 'sinasc_nascidos_vivos', 200000, 'n', 2021, 'SINASC', 0, '2022-05-01T00:00:00Z'),
+                        ('br-pe-small', 'taxa_mortalidade_infantil', 500000, 'por_mil', 2021, 'SIM', 0, '2022-05-01T00:00:00Z'),
+                        ('br-pe-small', 'sinasc_nascidos_vivos', 200000, 'n', 2022, 'SINASC', 0, '2023-05-01T00:00:00Z'),
+                        ('br-pe-small', 'taxa_mortalidade_infantil', 500000, 'por_mil', 2022, 'SIM', 0, '2023-05-01T00:00:00Z'),
+                        ('br-pe-small', 'sinasc_nascidos_vivos', 200000, 'n', 2023, 'SINASC', 0, '2024-05-01T00:00:00Z'),
+                        ('br-pe-small', 'taxa_mortalidade_infantil', 500000, 'por_mil', 2023, 'SIM', 0, '2024-05-01T00:00:00Z'),
+                        ('br-pe-small', 'cnes_leitos_sus', 500000, 'leitos', 2023, 'CNES', 0, '2024-02-01T00:00:00Z'),
+                        ('br-pe-small', 'cnes_equipes_esf', 100000, 'equipes', 2023, 'CNES', 0, '2024-02-01T00:00:00Z'),
+                        ('br-pe-small', 'saneamento_adequado_pct', 900000, '%', 2023, 'SNIS', 0, '2024-05-01T00:00:00Z'),
+                        ('br-pe-small', 'ideb_anos_iniciais', 60000, 'nota', 2023, 'INEP', 0, '2024-05-01T00:00:00Z'),
+                        ('br-pe-small', 'taxa_alfabetizacao_pct', 900000, '%', 2023, 'IBGE', 0, '2024-05-01T00:00:00Z'),
+                        ('br-pe-imark', 'ideb_anos_iniciais', 0, 'nota', 2024, 'INEP', 2, '2025-05-01T00:00:00Z'),
+                        ('br-pe-imark', 'taxa_alfabetizacao_pct', 0, '%', 2024, 'IBGE', 2, '2025-05-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed f2");
+
+        let rep = sync_lakehouse(&db_path, &stat, None)
+            .await
+            .expect("sync f2");
+        let lk = CapibaLakehouse::open_local(PathBuf::from(&rep.lakehouse_dir));
+        let (_, silver_rows) = lk
+            .iceberg
+            .read_table_rows(SilverTable::OfficialIndicators, None)
+            .expect("load silver");
+        let y2023 = silver_rows
+            .iter()
+            .find_map(|r| match r {
+                SilverRow::OfficialIndicator {
+                    territory_id,
+                    valid_year: 2023,
+                    recorded_at,
+                    s_vital_ppm,
+                    s_epi_ppm,
+                    ..
+                } if territory_id == "br-pe-small" => {
+                    Some((recorded_at.clone(), *s_vital_ppm, *s_epi_ppm))
+                }
+                _ => None,
+            })
+            .expect("y2023 silver row");
+        // Bitemporal recorded_at preserves source ti.updated_at (`2024-05-01...`), NOT snapshot computed_at (`2026-12-09`)!
+        assert_eq!(y2023.0, "2024-05-01T00:00:00Z");
+        // With active schools only (1/10k youth -> 100_x100 <= 2.0/10k -> low s_epi) AND CNES + smoothed infant mortality active:
+        assert_eq!(y2023.2.codd_tag, 0);
+        assert!(y2023.2.value_i64.is_some());
+        assert_eq!(y2023.1.codd_tag, 0);
+        assert!(y2023.1.value_i64.is_some());
+
+        // Year 2024 on br-pe-imark has I-mark (`codd_tag = 2`) on literacy/IDEB -> preserved as `codd_tag = 2` (NOT `1` ApplicableUnknown)
+        let (y2024_epi_tag, y2024_gov_tag) = silver_rows
+            .iter()
+            .find_map(|r| match r {
+                SilverRow::OfficialIndicator {
+                    territory_id,
+                    valid_year: 2024,
+                    s_epi_ppm,
+                    s_gov_ppm,
+                    ..
+                } if territory_id == "br-pe-imark" => Some((s_epi_ppm.codd_tag, s_gov_ppm.codd_tag)),
+                _ => None,
+            })
+            .expect("y2024 br-pe-imark silver row");
+        assert_eq!(y2024_epi_tag, 2);
+        assert_eq!(y2024_gov_tag, 1);
+
+        // Bitemporal replay as of 2024-12-31 must include year 2023!
+        let gold_tcut = lk
+            .iceberg
+            .compute_gold_snapshots_sync_as_of(None, Some("PE"), Some("2024-12-31T23:59:59Z"))
+            .expect("as-of t_cut");
+        assert!(
+            gold_tcut.iter().any(|g| g.territory_id == "br-pe-small"),
+            "bitemporal t_cut=2024-12-31 must find 2023 row recorded in 2024-05-01"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

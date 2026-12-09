@@ -1,7 +1,9 @@
+use std::path::Path;
 use std::time::Duration;
 
-use capiba_store::db::open_connection;
+use capiba_store::db::{init_schema, open_connection};
 use capiba_store::ledger_repo::utc_now_iso;
+use capiba_store::sql_db::CivicSqlDb;
 use chrono::NaiveDate;
 use serde_json::Value;
 
@@ -10,6 +12,7 @@ use crate::common::provenance::OfficialFetchOutcome;
 use crate::connectors::qsa::{QsaCompanyResult, persist_qsa_company_result};
 
 use super::parse::is_pncp_art_75_viii_emergencial;
+use super::persist::{persist_city_pncp_contracts_db, reconcile_tce_pncp_capture_recapture_db};
 use super::*;
 
 #[test]
@@ -648,4 +651,152 @@ fn pncp_extracts_amparo_legal_and_flags_art_75_viii_emergencial() {
         Some(19),
         Some("Lei 14.133/2021, Art. 75, II")
     ));
+}
+
+#[test]
+fn pncp_omits_spurious_zero_paid_value_and_runs_tce_capture_recapture() {
+    let conn = open_connection(Path::new(":memory:")).expect("mem");
+    init_schema(&conn).expect("schema");
+    let now = utc_now_iso();
+    conn.execute_batch(&format!(
+        "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+         ('br', NULL, 'country', 'Brasil', NULL, '{now}'),
+         ('br-pe', 'br', 'state', 'Pernambuco', '26', '{now}'),
+         ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '{now}');
+         INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, active, created_at) VALUES
+         ('exec-br-pe-recife', 'Prefeitura Recife', 'executive', 'executive_head', 'municipal', 1, '{now}');
+         INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role) VALUES
+         ('exec-br-pe-recife', 'br-pe-recife', 'primary');
+         INSERT OR IGNORE INTO policy_domains (code, popular_label, loa_function_code) VALUES
+         ('saude', 'Saúde', '10');
+         INSERT INTO contractors (id, cnpj, legal_name, source_name, metadata_json, created_at) VALUES
+         ('ctr-tce-only', '99887766000155', 'Fornecedor TCE Only', 'TCE-PE', '{{}}', '{now}');
+         INSERT INTO public_contracts (
+            id, contract_number, contractor_id, authority_unit_id, territory_id,
+            policy_domain_code, object_summary, initial_value_cents, start_date, source_name,
+            metadata_json, updated_at
+         ) VALUES (
+            'ct-tce-1', 'TCE-001/2025', 'ctr-tce-only', 'exec-br-pe-recife', 'br-pe-recife',
+            'saude', 'Contrato exclusivo TCE', 100000, '2025-01-15', 'TCE-PE Contratos', '{{}}', '{now}'
+         );"
+    ))
+    .expect("seed");
+
+    let db = CivicSqlDb::from_sqlite_connection(conn);
+    let pncp_rows = vec![
+        RealPncpContract {
+            pncp_id: String::from("10565000000192-2-000001/2025"),
+            contract_number: String::from("TCE-001/2025"),
+            orgao_cnpj: String::from("10565000000192"),
+            orgao_name: String::from("Recife"),
+            unidade_name: Some(String::from("SMS Recife")),
+            unidade_ibge: Some(String::from("2611606")),
+            supplier_cnpj: String::from("99887766000155"),
+            supplier_name: String::from("Fornecedor TCE Only"),
+            supplier_kind: String::from("empresa_privada"),
+            object_summary: String::from("Contrato em ambas as listas (overlap)"),
+            policy_domain_code: String::from("saude"),
+            initial_value_cents: 100_000,
+            global_value_cents: 100_000,
+            amendments_value_cents: 0,
+            start_date: String::from("2025-02-01"),
+            end_date: None,
+            fiscal_year: 2025,
+            modalidade: Some(String::from("Pregão")),
+            amparo_legal_codigo: None,
+            amparo_legal_nome: None,
+            art_75_viii_emergencial: false,
+            valor_estimado_cents: None,
+            valor_homologado_cents: None,
+            source_url: String::from("https://pncp.gov.br"),
+        },
+        RealPncpContract {
+            pncp_id: String::from("10565000000192-2-000002/2025"),
+            contract_number: String::from("PNCP-002/2025"),
+            orgao_cnpj: String::from("10565000000192"),
+            orgao_name: String::from("Recife"),
+            unidade_name: Some(String::from("SMS Recife")),
+            unidade_ibge: Some(String::from("2611606")),
+            supplier_cnpj: String::from("57423612000104"),
+            supplier_name: String::from("Fornecedor PNCP Only"),
+            supplier_kind: String::from("empresa_privada"),
+            object_summary: String::from("Contrato exclusivo PNCP"),
+            policy_domain_code: String::from("saude"),
+            initial_value_cents: 250_000,
+            global_value_cents: 250_000,
+            amendments_value_cents: 0,
+            start_date: String::from("2025-03-01"),
+            end_date: None,
+            fiscal_year: 2025,
+            modalidade: Some(String::from("Dispensa")),
+            amparo_legal_codigo: None,
+            amparo_legal_nome: None,
+            art_75_viii_emergencial: false,
+            valor_estimado_cents: None,
+            valor_homologado_cents: None,
+            source_url: String::from("https://pncp.gov.br"),
+        },
+        RealPncpContract {
+            pncp_id: String::from("10565000000192-2-000003/2025"),
+            contract_number: String::from("PNCP-003/2025"),
+            orgao_cnpj: String::from("10565000000192"),
+            orgao_name: String::from("Recife"),
+            unidade_name: Some(String::from("SMS Recife")),
+            unidade_ibge: Some(String::from("2611606")),
+            supplier_cnpj: String::from("11222333000181"),
+            supplier_name: String::from("Fornecedor PNCP 2"),
+            supplier_kind: String::from("empresa_privada"),
+            object_summary: String::from("Contrato exclusivo PNCP 2"),
+            policy_domain_code: String::from("saude"),
+            initial_value_cents: 300_000,
+            global_value_cents: 300_000,
+            amendments_value_cents: 0,
+            start_date: String::from("2025-04-01"),
+            end_date: None,
+            fiscal_year: 2025,
+            modalidade: Some(String::from("Pregão")),
+            amparo_legal_codigo: None,
+            amparo_legal_nome: None,
+            art_75_viii_emergencial: false,
+            valor_estimado_cents: None,
+            valor_homologado_cents: None,
+            source_url: String::from("https://pncp.gov.br"),
+        },
+    ];
+
+    db.in_transaction(|tx| {
+        persist_city_pncp_contracts_db(tx, "br-pe-recife", &pncp_rows, "https://pncp.gov.br", &now)?;
+        let cr = reconcile_tce_pncp_capture_recapture_db(tx, "br-pe-recife", &now)?;
+        assert!(cr.is_some());
+        Ok(())
+    })
+    .expect("persist + capture recapture");
+
+    let meta_raw: String = db
+        .query_opt(
+            "SELECT metadata_json FROM public_contracts WHERE contract_number = 'PNCP-002/2025'",
+            &[],
+        )
+        .unwrap()
+        .map(|r| r.get_string(0).unwrap())
+        .expect("contract row");
+    let meta_json: Value = serde_json::from_str(&meta_raw).unwrap();
+    assert!(meta_json["paid_value_cents"].is_null());
+    assert_eq!(meta_json["paid_value_codd_tag"], "applicable_unknown");
+    assert_eq!(
+        meta_json["paid_value_disbursement_state"],
+        "unknown_source_omitted"
+    );
+
+    let cr_total_x10000: i64 = db
+        .query_opt(
+            "SELECT metric_value_x10000 FROM territory_indicators
+             WHERE territory_id = 'br-pe-recife' AND metric_key = 'tce_pncp_capture_recapture_total'",
+            &[],
+        )
+        .unwrap()
+        .expect("capture recapture total indicator")
+        .get_i64(0)
+        .unwrap();
+    assert!(cr_total_x10000 >= 30_000);
 }

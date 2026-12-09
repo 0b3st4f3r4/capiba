@@ -39,6 +39,8 @@ pub struct TransfereGovExtraSyncReport {
     pub ted_beneficiarios_read: usize,
     pub ted_valor_total_brl: f64,
     pub indicators_upserted: usize,
+    #[serde(default)]
+    pub is_truncated: bool,
     pub payload_sha256: Option<String>,
     pub detail: String,
 }
@@ -82,6 +84,60 @@ pub(crate) fn parse_ted_beneficiarios(
     Ok(arr.len())
 }
 
+async fn fetch_paginated_with<F, Fut>(
+    base_url: &str,
+    max_records: usize,
+    agg: &mut TransfereGovExtraAgg,
+    hash_acc: &mut Vec<u8>,
+    current_count: impl Fn(&TransfereGovExtraAgg) -> usize,
+    parse_fn: fn(&[u8], &mut TransfereGovExtraAgg) -> Result<usize, String>,
+    mut fetch_page: F,
+) -> (bool, bool)
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(u16, Vec<u8>), String>>,
+{
+    let mut offset = 0_usize;
+    let mut any_ok = false;
+    let mut truncated = false;
+    let max_offset = TRANSFEREGOV_PAGE_SIZE * TRANSFEREGOV_MAX_PAGES;
+    while current_count(agg) < max_records {
+        let page_lim = (max_records - current_count(agg)).min(TRANSFEREGOV_PAGE_SIZE);
+        let url = format!("{base_url}?limit={page_lim}&offset={offset}");
+        let Ok((st, bytes)) = fetch_page(url).await else {
+            if any_ok {
+                truncated = true;
+            }
+            break;
+        };
+        if !(200..300).contains(&st) {
+            if any_ok {
+                truncated = true;
+            }
+            break;
+        }
+        let Ok(n) = parse_fn(&bytes, agg) else {
+            if any_ok {
+                truncated = true;
+            }
+            break;
+        };
+        any_ok = true;
+        hash_acc.extend_from_slice(&bytes[..bytes.len().min(512)]);
+        if n == 0 || n < page_lim {
+            break;
+        }
+        offset += n;
+        // Resposta atingiu `page_lim` (incluindo teto `--limit` / `max_records` ou máximo de páginas):
+        // página cheia impede atestar completude e exige `is_truncated = true`.
+        if current_count(agg) >= max_records || offset >= max_offset {
+            truncated = true;
+            break;
+        }
+    }
+    (any_ok, truncated)
+}
+
 async fn fetch_paginated_endpoint(
     client: &reqwest::Client,
     base_url: &str,
@@ -91,33 +147,20 @@ async fn fetch_paginated_endpoint(
     current_count: impl Fn(&TransfereGovExtraAgg) -> usize,
     parse_fn: fn(&[u8], &mut TransfereGovExtraAgg) -> Result<usize, String>,
 ) -> (bool, bool) {
-    let mut offset = 0_usize;
-    let mut any_ok = false;
-    let mut truncated = false;
-    while current_count(agg) < max_records {
-        let page_lim = (max_records - current_count(agg)).min(TRANSFEREGOV_PAGE_SIZE);
-        let url = format!("{base_url}?limit={page_lim}&offset={offset}");
-        let Ok((st, bytes)) = get_bytes_with_retry(client, &url, &[], 2).await else {
-            break;
-        };
-        if !(200..300).contains(&st) {
-            break;
-        }
-        let Ok(n) = parse_fn(&bytes, agg) else {
-            break;
-        };
-        any_ok = true;
-        hash_acc.extend_from_slice(&bytes[..bytes.len().min(512)]);
-        if n < page_lim {
-            break;
-        }
-        offset += n;
-        if offset >= TRANSFEREGOV_PAGE_SIZE * TRANSFEREGOV_MAX_PAGES {
-            truncated = true;
-            break;
-        }
-    }
-    (any_ok, truncated)
+    fetch_paginated_with(
+        base_url,
+        max_records,
+        agg,
+        hash_acc,
+        current_count,
+        parse_fn,
+        |url| async move {
+            get_bytes_with_retry(client, &url, &[], 2)
+                .await
+                .map_err(|e| e.to_string())
+        },
+    )
+    .await
 }
 
 pub async fn sync_transferegov_extra_db(
@@ -133,6 +176,7 @@ pub async fn sync_transferegov_extra_db(
             ted_beneficiarios_read: 0,
             ted_valor_total_brl: 0.0,
             indicators_upserted: 0,
+            is_truncated: false,
             payload_sha256: None,
             detail: String::from("Modo offline para TransfereGov Fundo-a-Fundo & TED."),
         });
@@ -145,6 +189,7 @@ pub async fn sync_transferegov_extra_db(
             ted_beneficiarios_read: 0,
             ted_valor_total_brl: 0.0,
             indicators_upserted: 0,
+            is_truncated: false,
             payload_sha256: None,
             detail: String::from("Falha ao inicializar cliente HTTP TransfereGov."),
         });
@@ -190,6 +235,7 @@ pub async fn sync_transferegov_extra_db(
             ted_beneficiarios_read: 0,
             ted_valor_total_brl: 0.0,
             indicators_upserted: 0,
+            is_truncated: false,
             payload_sha256: None,
             detail: String::from("Endpoints TransfereGov Fundo-a-Fundo & TED indisponíveis."),
         });
@@ -295,10 +341,94 @@ pub async fn sync_transferegov_extra_db(
         ted_beneficiarios_read: agg.ted_beneficiarios_count,
         ted_valor_total_brl: agg.ted_valor_total_brl,
         indicators_upserted,
+        is_truncated: truncated,
         payload_sha256: Some(payload_sha),
         detail: format!(
-            "TransfereGov Fundo-a-Fundo ({} programas) & TED ({} beneficiários, R$ {:.2}) sincronizados.",
+            "TransfereGov Fundo-a-Fundo ({} programas) & TED ({} beneficiários, R$ {:.2}, truncated={truncated}) sincronizados.",
             agg.fundoafundo_total, agg.ted_beneficiarios_count, agg.ted_valor_total_brl
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_fundoafundo_page(n: usize) -> Vec<u8> {
+        let items: Vec<Value> = (0..n)
+            .map(|i| serde_json::json!({"id": i, "ano_programa": 2024}))
+            .collect();
+        serde_json::to_vec(&items).unwrap()
+    }
+
+    #[tokio::test]
+    async fn marks_truncated_when_response_hits_limit_100_or_60() {
+        for lim in [100_usize, 60_usize] {
+            let mut agg = TransfereGovExtraAgg::default();
+            let mut hash_acc = Vec::new();
+            let (ok, trunc) = fetch_paginated_with(
+                TRANSFEREGOV_FUNDOAFUNDO_PROGRAMA_URL,
+                lim,
+                &mut agg,
+                &mut hash_acc,
+                |a| a.fundoafundo_total,
+                parse_fundoafundo_programas,
+                move |_url| async move { Ok((200_u16, synthetic_fundoafundo_page(lim))) },
+            )
+            .await;
+            assert!(ok);
+            assert!(trunc, "limit={lim} must mark is_truncated=true when page hits limit");
+            assert_eq!(agg.fundoafundo_total, lim);
+        }
+
+        // Resposta menor que page_lim (42 < 60): não truncada.
+        let mut agg = TransfereGovExtraAgg::default();
+        let mut hash_acc = Vec::new();
+        let (ok, trunc) = fetch_paginated_with(
+            TRANSFEREGOV_FUNDOAFUNDO_PROGRAMA_URL,
+            60,
+            &mut agg,
+            &mut hash_acc,
+            |a| a.fundoafundo_total,
+            parse_fundoafundo_programas,
+            |_url| async move { Ok((200_u16, synthetic_fundoafundo_page(42))) },
+        )
+        .await;
+        assert!(ok);
+        assert!(!trunc);
+        assert_eq!(agg.fundoafundo_total, 42);
+    }
+
+    #[tokio::test]
+    async fn marks_truncated_on_mid_pagination_http_error() {
+        let mut agg = TransfereGovExtraAgg::default();
+        let mut hash_acc = Vec::new();
+        let mut call_idx = 0_usize;
+        let (ok, trunc) = fetch_paginated_with(
+            TRANSFEREGOV_TED_BENEFICIARIO_URL,
+            800,
+            &mut agg,
+            &mut hash_acc,
+            |a| a.ted_beneficiarios_count,
+            parse_ted_beneficiarios,
+            move |_url| {
+                let idx = call_idx;
+                call_idx += 1;
+                async move {
+                    if idx == 0 {
+                        let page: Vec<Value> = (0..TRANSFEREGOV_PAGE_SIZE)
+                            .map(|_| serde_json::json!({"vl_valor_beneficiario": 100.0}))
+                            .collect();
+                        Ok((200_u16, serde_json::to_vec(&page).unwrap()))
+                    } else {
+                        Ok((503_u16, Vec::new()))
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(ok);
+        assert!(trunc);
+        assert_eq!(agg.ted_beneficiarios_count, TRANSFEREGOV_PAGE_SIZE);
+    }
 }

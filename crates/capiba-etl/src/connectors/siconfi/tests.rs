@@ -763,3 +763,71 @@ fn indicator_with_meta_upsert_updates_unit_on_conflict() {
     assert_eq!(row.get_i64(2).unwrap(), 0);
     assert_eq!(row.get_string(3).unwrap(), "2024-B6");
 }
+
+#[test]
+fn siconfi_maps_mog_16_17_27_without_overwrite_and_avoids_false_zero_in_rreo07() {
+    // 1. MOG 15 + 16 + 17 -> infraestrutura_saneamento_habitacao e MOG 13 + 27 -> cultura_esporte_lazer
+    let rreo02_payload = r#"{
+        "items": [
+            {"conta": "15 - Urbanismo", "coluna": "DESPESAS EMPENHADAS ATÉ O BIMESTRE", "valor": 100.0},
+            {"conta": "16 - Habitação", "coluna": "DESPESAS EMPENHADAS ATÉ O BIMESTRE", "valor": 200.0},
+            {"conta": "17 - Saneamento", "coluna": "DESPESAS EMPENHADAS ATÉ O BIMESTRE", "valor": 300.0},
+            {"conta": "13 - Cultura", "coluna": "DESPESAS EMPENHADAS ATÉ O BIMESTRE", "valor": 50.0},
+            {"conta": "27 - Desporto e Lazer", "coluna": "DESPESAS EMPENHADAS ATÉ O BIMESTRE", "valor": 75.0}
+        ]
+    }"#
+    .as_bytes();
+    let rows = parse_siconfi_rreo_02_rows(rreo02_payload, 2024, 6, 2026).expect("rreo02");
+    let infra = rows
+        .iter()
+        .find(|r| r.policy_domain_code == "infraestrutura_saneamento_habitacao")
+        .expect("MOG 15+16+17 merged");
+    assert_eq!(infra.committed_cents, 60_000);
+    let cultura = rows
+        .iter()
+        .find(|r| r.policy_domain_code == "cultura_esporte_lazer")
+        .expect("MOG 13+27 merged");
+    assert_eq!(cultura.committed_cents, 12_500);
+
+    // 2. RREO-07 sem rótulo "conta" reconhecido -> None; e com Pagos presente + APagar valor null -> None (Codd), nunca 0 falso
+    let missing_label_all = r#"{
+        "items": [
+            {"cod_conta": "RestosAPagarProcessadosENaoProcessadosLiquidadosAPagar", "conta": "", "valor": null},
+            {"cod_conta": "RestosAPagarNaoProcessadosAPagar", "conta": "DESCONHECIDO", "valor": 0}
+        ]
+    }"#
+    .as_bytes();
+    assert_eq!(
+        parse_siconfi_rreo_07_summary(missing_label_all, 2024, 6, 2026).expect("parse"),
+        None
+    );
+
+    let missing_apagar_with_section = r#"{
+        "items": [
+            {"cod_conta": "RestosAPagarProcessadosENaoProcessadosPagos", "conta": "TOTAL (III) = (I + II)", "valor": 5000.0},
+            {"cod_conta": "RestosAPagarProcessadosENaoProcessadosLiquidadosAPagar", "conta": "TOTAL (III) = (I + II)", "valor": null},
+            {"cod_conta": "RestosAPagarNaoProcessadosPagos", "conta": "TOTAL (III) = (I + II)", "valor": 2000.0},
+            {"cod_conta": "RestosAPagarNaoProcessadosAPagar", "conta": "", "valor": 0}
+        ]
+    }"#
+    .as_bytes();
+    assert_eq!(
+        parse_siconfi_rreo_07_summary(missing_apagar_with_section, 2024, 6, 2026).expect("parse"),
+        None
+    );
+
+    let one_valid_one_missing = r#"{
+        "items": [
+            {"cod_conta": "RestosAPagarProcessadosENaoProcessadosPagos", "conta": "TOTAL (III) = (I + II)", "valor": 5000.0},
+            {"cod_conta": "RestosAPagarProcessadosENaoProcessadosLiquidadosAPagar", "conta": "", "valor": 0},
+            {"cod_conta": "RestosAPagarNaoProcessadosAPagar", "conta": "TOTAL (III) = (I + II)", "valor": 123.45}
+        ]
+    }"#
+    .as_bytes();
+    let summary_missing =
+        parse_siconfi_rreo_07_summary(one_valid_one_missing, 2024, 6, 2026)
+            .expect("parse")
+            .expect("partial summary");
+    assert_eq!(summary_missing.rp_proc_pagar_cents, None);
+    assert_eq!(summary_missing.rp_nao_proc_pagar_cents, Some(12_345));
+}

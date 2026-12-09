@@ -76,11 +76,27 @@ fn find_codmun_header(rows: &[Vec<String>]) -> Option<(usize, HashMap<String, us
 }
 
 pub(crate) fn parse_munic_indicator_value(raw: &str, is_structure_kind: bool) -> MunicAnswer {
-    let norm = normalize_pt_ascii(raw);
+    let trimmed = raw.trim();
+    // Rejeita caractere de substituição UTF-8/CP1252 (\u{FFFD}) e erros de planilha (#DIV/0!, #N/A, #REF!, #VALUE!)
+    if raw.contains('\u{FFFD}') || trimmed.starts_with('#') {
+        return MunicAnswer::Missing;
+    }
+    let norm = normalize_pt_ascii(trimmed);
     if norm.is_empty()
         || norm == "-"
+        || norm == "."
+        || norm == ".."
+        || norm == "..."
+        || norm == "x"
         || norm == "null"
         || norm == "na"
+        || norm == "n/a"
+        || norm == "n/d"
+        || norm == "nd"
+        || norm == "div/0"
+        || norm == "div 0"
+        || norm.contains("div/0")
+        || norm.contains("erro")
         || norm.contains("recusa")
         || norm.contains("nao informou")
         || norm.contains("nao informado")
@@ -112,7 +128,43 @@ pub(crate) fn parse_munic_indicator_value(raw: &str, is_structure_kind: bool) ->
         {
             return MunicAnswer::No;
         }
-        return MunicAnswer::Yes;
+        // Só pontua estrutura como presente (Yes) para descritores positivos explícitos
+        if norm == "sim"
+            || norm.starts_with("sim ")
+            || norm == "1"
+            || norm.starts_with("possui")
+            || norm.starts_with("existe")
+            || norm.contains("secretaria")
+            || norm.contains("setor")
+            || norm.contains("orgao")
+            || norm.contains("departamento")
+            || norm.contains("coordenadoria")
+            || norm.contains("diretoria")
+            || norm.contains("superintendencia")
+            || norm.contains("gerencia")
+            || norm.contains("nucleo")
+            || norm.contains("autarquia")
+            || norm.contains("fundacao")
+            || norm.contains("instituto")
+            || norm.contains("agencia")
+            || norm.contains("empresa")
+            || norm.contains("gabinete")
+            || norm.contains("assessoria")
+            || norm.contains("divisao")
+            || norm.contains("unidade")
+            || norm.contains("subordinad")
+            || norm.contains("conjunt")
+            || norm.contains("exclusiv")
+            || norm.contains("vinculad")
+            || norm.contains("conselho")
+            || norm.contains("comite")
+            || norm.contains("ouvidoria")
+            || norm.contains("programa")
+            || norm.contains("politica")
+        {
+            return MunicAnswer::Yes;
+        }
+        return MunicAnswer::Missing;
     }
     if norm == "sim" || norm.starts_with("sim ") || norm.starts_with("possui") || norm == "1" {
         MunicAnswer::Yes
@@ -502,4 +554,37 @@ pub(crate) fn parse_munic_recursos_humanos(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_converts_excel_errors_or_replacement_char_into_yes() {
+        for bad in ["#DIV/0!", "#N/A", "#VALUE!", "#REF!", "\u{FFFD}", "N\u{FFFD}o possui", "...", "..", "X"] {
+            assert_eq!(
+                parse_munic_indicator_value(bad, true),
+                MunicAnswer::Missing,
+                "structure token {bad:?} must be Missing, never Yes"
+            );
+            assert_eq!(
+                parse_munic_indicator_value(bad, false),
+                MunicAnswer::Missing,
+                "non-structure token {bad:?} must be Missing"
+            );
+        }
+        assert_eq!(
+            parse_munic_indicator_value("Secretaria exclusiva", true),
+            MunicAnswer::Yes
+        );
+        assert_eq!(
+            parse_munic_indicator_value("Setor subordinado a outra secretaria", true),
+            MunicAnswer::Yes
+        );
+        assert_eq!(
+            parse_munic_indicator_value("Não possui estrutura", true),
+            MunicAnswer::No
+        );
+    }
 }

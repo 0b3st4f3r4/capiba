@@ -32,6 +32,20 @@ use crate::common::http::{
 use crate::common::{merge_json_objects, normalize_iso_date, parse_decimal_to_cents};
 
 const CGU_PORTAL_BASE: &str = "https://portaldatransparencia.gov.br/download-de-dados";
+pub(crate) const CGU_SANCTIONS_CACHE_TTL_SECS: u64 = 24 * 3600;
+
+pub(crate) fn is_cgu_cache_fresh(path: &Path, min_bytes: u64, ttl_secs: u64) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() <= min_bytes {
+        return false;
+    }
+    meta.modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < ttl_secs)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CguSanctionRecord {
@@ -954,11 +968,21 @@ pub fn persist_cgu_sanctions_as_of_db(
     })
 }
 
-/// Sincroniza CEIS, CNEP, CEPIM e CEAF (CGU Portal da Transparência) com cache em `data/raw/cgu_sancoes/`.
+/// Sincroniza CEIS, CNEP, CEPIM e CEAF (CGU Portal da Transparência) com cache em `data/raw/cgu_sancoes/`
+/// respeitando TTL explícito (sem cache eterno).
 pub async fn sync_cgu_sancoes_db(
     db: &CivicSqlDb,
     raw_cache_dir: &Path,
     online: bool,
+) -> StoreResult<CguSanctionsSyncReport> {
+    sync_cgu_sancoes_with_ttl_db(db, raw_cache_dir, online, CGU_SANCTIONS_CACHE_TTL_SECS).await
+}
+
+pub(crate) async fn sync_cgu_sancoes_with_ttl_db(
+    db: &CivicSqlDb,
+    raw_cache_dir: &Path,
+    online: bool,
+    cache_ttl_secs: u64,
 ) -> StoreResult<CguSanctionsSyncReport> {
     db.init_schema()?;
     let cache_dir = source_cache_dir(raw_cache_dir, "cgu_sancoes");
@@ -982,15 +1006,19 @@ pub async fn sync_cgu_sancoes_db(
     let mut zip_paths: Vec<PathBuf> = Vec::new();
     for (slug, fname) in specs {
         let dest = cache_dir.join(fname);
-        let has_valid = dest.is_file() && dest.metadata().map(|m| m.len() > 22).unwrap_or(false);
-        if !has_valid {
+        let has_fresh = is_cgu_cache_fresh(&dest, 22, cache_ttl_secs);
+        if !has_fresh {
             let Some(ref cli) = client else {
                 return Err(StoreError::BadRequest(format!(
-                    "Modo offline sem dump CGU em {}",
+                    "Modo offline sem dump CGU válido dentro do TTL ({cache_ttl_secs}s) em {}",
                     dest.display()
                 )));
             };
-            let _ = download_cgu_registry_zip(cli, slug, &dest).await?;
+            let staging = cache_dir.join(format!("{fname}.staging"));
+            download_cgu_registry_zip(cli, slug, &staging).await?;
+            std::fs::rename(&staging, &dest).map_err(|e| {
+                StoreError::BadRequest(format!("Falha ao promover dump CGU {fname}: {e}"))
+            })?;
         }
         zip_paths.push(dest);
     }
@@ -1073,12 +1101,18 @@ pub async fn sync_cgu_sancoes_db(
 
     // CEAF (Expulsões de Servidores — Zero-PII agregado por UF/esfera)
     let ceaf_dest = cache_dir.join("ceaf.zip");
-    let mut ceaf_ready = ceaf_dest.is_file() && ceaf_dest.metadata().map(|m| m.len() > 22).unwrap_or(false);
+    let mut ceaf_ready = is_cgu_cache_fresh(&ceaf_dest, 22, cache_ttl_secs);
     if !ceaf_ready
         && let Some(ref cli) = client
-        && download_cgu_registry_zip(cli, "ceaf", &ceaf_dest).await.is_ok()
     {
-        ceaf_ready = true;
+        let ceaf_staging = cache_dir.join("ceaf.zip.staging");
+        if download_cgu_registry_zip(cli, "ceaf", &ceaf_staging).await.is_ok()
+            && std::fs::rename(&ceaf_staging, &ceaf_dest).is_ok()
+        {
+            ceaf_ready = true;
+        } else {
+            let _ = std::fs::remove_file(&ceaf_staging);
+        }
     }
     if ceaf_ready
         && let Ok(ceaf_csvs) = read_all_csvs_from_zip(&ceaf_dest)
@@ -1547,5 +1581,36 @@ mod tests {
         assert_eq!(matriz_cleared["cgu_group_root8_exposure"]["active_hits_count"].as_i64(), Some(0));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn refuses_expired_cgu_cache_beyond_ttl_offline() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let tmp = std::env::temp_dir().join(format!("capiba_cgu_ttl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cache_dir = source_cache_dir(&tmp, "cgu_sancoes");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        for (name, csv_name) in [
+            ("ceis.zip", "ceis.csv"),
+            ("cnep.zip", "cnep.csv"),
+            ("cepim.zip", "cepim.csv"),
+        ] {
+            let f = std::fs::File::create(cache_dir.join(name)).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file(csv_name, SimpleFileOptions::default()).unwrap();
+            zw.write_all(b"CADASTRO;CODIGO\n").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(is_cgu_cache_fresh(&cache_dir.join("ceis.zip"), 10, CGU_SANCTIONS_CACHE_TTL_SECS));
+        assert!(!is_cgu_cache_fresh(&cache_dir.join("ceis.zip"), 10, 0));
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        let err = sync_cgu_sancoes_with_ttl_db(&db, &tmp, false, 0)
+            .await
+            .expect_err("expired cache TTL=0 must be refused offline");
+        assert!(format!("{err}").contains("TTL"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

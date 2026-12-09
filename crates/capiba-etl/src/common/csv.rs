@@ -14,12 +14,104 @@ const CP1252_EXTRA: [char; 32] = [
     '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
 ];
 
-/// Decodifica bytes em UTF-8 ou ISO-8859-1 (Latin-1).
-pub fn decode_latin1_or_utf8(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
+fn cp1252_byte_to_char(b: u8) -> char {
+    if (0x80..=0x9F).contains(&b) {
+        CP1252_EXTRA[(b - 0x80) as usize]
+    } else {
+        b as char
+    }
+}
+
+fn char_to_cp1252_byte(c: char) -> Option<u8> {
+    let code = c as u32;
+    if code <= 0x7F || (0xA0..=0xFF).contains(&code) {
+        return Some(code as u8);
+    }
+    CP1252_EXTRA
+        .iter()
+        .position(|&extra| extra == c)
+        .map(|idx| 0x80 + idx as u8)
+}
+
+/// Repara mojibake clássico de UTF-8 decodificado previamente como Windows-1252/Latin-1 e
+/// regravado como UTF-8 (ex.: `"SÃ£o Paulo — EducaÃ§Ã£o"` -> `"São Paulo — Educação"`),
+/// operando por sequência UTF-8 para não corromper pontuação UTF-8 legítima na mesma linha.
+fn repair_double_encoded_utf8_mojibake(s: &str) -> String {
+    if !s.chars().any(|c| c as u32 >= 0x80) {
         return s.to_owned();
     }
-    bytes.iter().map(|&b| b as char).collect()
+    let mut cur = s.to_owned();
+    for _ in 0..2 {
+        let chars: Vec<char> = cur.chars().collect();
+        let mut out = String::with_capacity(cur.len());
+        let mut i = 0_usize;
+        let mut changed = false;
+        while i < chars.len() {
+            if let Some(b0) = char_to_cp1252_byte(chars[i]) {
+                let seq_len = match b0 {
+                    0xC2..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF4 => 4,
+                    _ => 0,
+                };
+                if seq_len >= 2 && i + seq_len <= chars.len() {
+                    let mut buf = [0_u8; 4];
+                    buf[0] = b0;
+                    let mut all_cp1252 = true;
+                    for k in 1..seq_len {
+                        match char_to_cp1252_byte(chars[i + k]) {
+                            Some(bk) if (0x80..=0xBF).contains(&bk) => buf[k] = bk,
+                            _ => {
+                                all_cp1252 = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_cp1252 && let Ok(decoded) = std::str::from_utf8(&buf[..seq_len]) {
+                        out.push_str(decoded);
+                        i += seq_len;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        cur = out;
+        if !changed {
+            break;
+        }
+    }
+    cur
+}
+
+/// Decodifica bytes em UTF-8 (incluindo UTF-16 BOM e reparo de mojibake UTF-8/CP1252)
+/// ou Windows-1252/ISO-8859-1 sem perda silenciosa de acentos PT-BR.
+pub fn decode_latin1_or_utf8(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 && (bytes.len() - 2) % 2 == 0 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 && (bytes.len() - 2) % 2 == 0 {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        let clean = s.strip_prefix('\u{FEFF}').unwrap_or(s);
+        return repair_double_encoded_utf8_mojibake(clean);
+    }
+    let decoded: String = bytes.iter().map(|&b| cp1252_byte_to_char(b)).collect();
+    decoded
+        .strip_prefix('\u{FEFF}')
+        .map(str::to_owned)
+        .unwrap_or(decoded)
 }
 
 /// Decodifica bytes de linha CSV em UTF-8 ou Windows-1252/Latin-1 (sem perda de acentos PT-BR),
@@ -27,18 +119,7 @@ pub fn decode_latin1_or_utf8(bytes: &[u8]) -> String {
 pub fn decode_cp1252_line(bytes: &[u8]) -> String {
     let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
-    if let Ok(s) = std::str::from_utf8(trimmed) {
-        return s.to_owned();
-    }
-    let mut out = String::with_capacity(trimmed.len());
-    for &b in trimmed {
-        if (0x80..=0x9F).contains(&b) {
-            out.push(CP1252_EXTRA[(b - 0x80) as usize]);
-        } else {
-            out.push(b as char);
-        }
-    }
-    out
+    decode_latin1_or_utf8(trimmed)
 }
 
 /// Parser RFC-4180 para linhas CSV com delimitador arbitrário (`;` ou `,`) e aspas escapadas `""`.
@@ -233,4 +314,33 @@ pub fn strip_html_tags(input: &str) -> String {
     }
     let decoded = decode_html_entities(&out);
     decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_utf8_cp1252_latin1_and_repairs_mojibake() {
+        assert_eq!(decode_latin1_or_utf8("São Paulo".as_bytes()), "São Paulo");
+        assert_eq!(
+            decode_latin1_or_utf8("\u{FEFF}Educação".as_bytes()),
+            "Educação"
+        );
+        // Windows-1252 puro (0xE7='ç', 0xE3='ã', 0x96='–' em CP1252_EXTRA)
+        let cp1252_bytes = [
+            b'E', b'd', b'u', b'c', b'a', 0xE7, 0xE3, b'o', b' ', 0x96, b' ', b'2', b'0', b'2',
+            b'4',
+        ];
+        assert_eq!(decode_latin1_or_utf8(&cp1252_bytes), "Educação – 2024");
+        // Mojibake duplo (UTF-8 interpretado como Latin1/CP1252 e re-codificado em UTF-8)
+        assert_eq!(
+            decode_latin1_or_utf8("SÃ£o Paulo — EducaÃ§Ã£o".as_bytes()),
+            "São Paulo — Educação"
+        );
+        assert_eq!(
+            decode_cp1252_line(b"Munic\xEDpio;Sa\xFAde\r\n"),
+            "Município;Saúde"
+        );
+    }
 }

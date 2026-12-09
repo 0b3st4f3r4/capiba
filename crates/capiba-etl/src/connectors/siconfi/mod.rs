@@ -26,7 +26,7 @@ pub const SICONFI_EXTRATO_ENTREGAS_URL: &str =
 
 pub const DEFAULT_RREO_YEARS: &[i64] = &[2019, 2020, 2021, 2022, 2023, 2024, 2025];
 
-/// Unified mapping of Capiba's 10 LOA functions:
+/// Unified mapping of Capiba's LOA functions (including MOG 16 Habitação, 17 Saneamento, 27 Desporto/Lazer):
 /// `(DCA prefix, normalized RREO-02 name, policy_domain_code, loa_function_code)`.
 pub(super) const LOA_FUNCTION_MAPPING: &[(&str, &str, &str, &str)] = &[
     ("12 - ", "educacao", "educacao", "12"),
@@ -34,7 +34,10 @@ pub(super) const LOA_FUNCTION_MAPPING: &[(&str, &str, &str, &str)] = &[
     ("08 - ", "assistencia social", "assistencia_social", "08"),
     ("14 - ", "direitos da cidadania", "infancia_juventude", "14"),
     ("13 - ", "cultura", "cultura_esporte_lazer", "13"),
+    ("27 - ", "desporto e lazer", "cultura_esporte_lazer", "27"),
     ("15 - ", "urbanismo", "infraestrutura_saneamento_habitacao", "15"),
+    ("16 - ", "habitacao", "infraestrutura_saneamento_habitacao", "16"),
+    ("17 - ", "saneamento", "infraestrutura_saneamento_habitacao", "17"),
     ("06 - ", "seguranca publica", "seguranca_ordem_publica", "06"),
     ("18 - ", "gestao ambiental", "meio_ambiente_defesa_civil", "18"),
     ("26 - ", "transporte", "mobilidade_transporte", "26"),

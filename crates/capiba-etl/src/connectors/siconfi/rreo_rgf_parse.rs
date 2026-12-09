@@ -168,7 +168,9 @@ pub(crate) fn parse_siconfi_rreo_02_rows(
         }
         let cents = (valor_reais * 100.0).round() as i64;
         for &(_dca_pref, rreo_name, _dom, code) in LOA_FUNCTION_MAPPING {
-            if conta_norm == rreo_name {
+            if conta_norm == rreo_name
+                || conta_norm == format!("{code} - {rreo_name}")
+            {
                 let e = by_fn.entry(code).or_insert((0, 0, 0, 0));
                 if coluna_norm.starts_with("dotacao atualizada") {
                     e.0 = cents;
@@ -185,21 +187,30 @@ pub(crate) fn parse_siconfi_rreo_02_rows(
 
     let reference_period = format!("{year}-B{periodo}");
     let is_provisional = periodo < 6 || year > current_year;
-    let mut rows = Vec::new();
+    let mut rows: Vec<SiconfiRreoLoaRow> = Vec::new();
+    let mut dom_index: HashMap<&'static str, usize> = HashMap::new();
     for &(_dca_pref, _rreo_name, dom, code) in LOA_FUNCTION_MAPPING {
         if let Some(&(dot_atual, dot_ini, emp, liq)) = by_fn.get(code) {
             let auth = if dot_atual > 0 { dot_atual } else { dot_ini };
             if auth > 0 || emp > 0 {
-                rows.push(SiconfiRreoLoaRow {
-                    policy_domain_code: dom,
-                    loa_function_code: code,
-                    fiscal_year: year,
-                    authorized_cents: auth.max(0),
-                    committed_cents: emp.max(0),
-                    liquidated_cents: liq.max(0),
-                    reference_period: reference_period.clone(),
-                    is_provisional,
-                });
+                if let Some(&idx) = dom_index.get(dom) {
+                    let existing = &mut rows[idx];
+                    existing.authorized_cents = existing.authorized_cents.saturating_add(auth.max(0));
+                    existing.committed_cents = existing.committed_cents.saturating_add(emp.max(0));
+                    existing.liquidated_cents = existing.liquidated_cents.saturating_add(liq.max(0));
+                } else {
+                    dom_index.insert(dom, rows.len());
+                    rows.push(SiconfiRreoLoaRow {
+                        policy_domain_code: dom,
+                        loa_function_code: code,
+                        fiscal_year: year,
+                        authorized_cents: auth.max(0),
+                        committed_cents: emp.max(0),
+                        liquidated_cents: liq.max(0),
+                        reference_period: reference_period.clone(),
+                        is_provisional,
+                    });
+                }
             }
         }
     }
@@ -453,14 +464,14 @@ pub(crate) fn parse_siconfi_rgf_metrics(
 }
 
 fn rreo_07_conta_priority(conta_norm: &str) -> u8 {
-    if conta_norm.starts_with("total iii") || conta_norm == "total" {
+    if conta_norm.is_empty() {
+        0
+    } else if conta_norm.starts_with("total iii") || conta_norm == "total" {
         4
     } else if conta_norm.contains("exceto intra-orcamentarios") {
         3
     } else if conta_norm == "poder executivo" {
         2
-    } else if conta_norm.is_empty() {
-        1
     } else {
         0
     }
@@ -486,6 +497,8 @@ pub(crate) fn parse_siconfi_rreo_07_summary(
     let mut nao_proc_best: Option<(u8, i128)> = None;
     let mut saw_proc_section = false;
     let mut saw_nao_proc_section = false;
+    let mut proc_apagar_missing = false;
+    let mut nao_proc_apagar_missing = false;
 
     for it in items {
         let cod = it
@@ -493,35 +506,45 @@ pub(crate) fn parse_siconfi_rreo_07_summary(
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        if cod.starts_with("RestosAPagarProcessados") {
-            saw_proc_section = true;
-        } else if cod.starts_with("RestosAPagarNaoProcessados") {
-            saw_nao_proc_section = true;
-        }
-
         let conta_norm =
             normalize_pt_ascii(it.get("conta").and_then(Value::as_str).unwrap_or(""));
         let prio = rreo_07_conta_priority(&conta_norm);
-        if prio == 0 {
+        let valor_cents = json_value_to_cents(it.get("valor"));
+        if prio == 0 || valor_cents.is_none() {
+            if cod == "RestosAPagarProcessadosENaoProcessadosLiquidadosAPagar" {
+                proc_apagar_missing = true;
+            } else if cod == "RestosAPagarNaoProcessadosAPagar" {
+                nao_proc_apagar_missing = true;
+            }
             continue;
         }
-        let Some(cents) = json_value_to_cents(it.get("valor")) else {
-            continue;
-        };
+        let cents = valor_cents.expect("checked Some above");
 
         if cod == "RestosAPagarProcessadosENaoProcessadosLiquidadosAPagar" {
             update_best_cents(&mut proc_best, prio, cents);
         } else if cod == "RestosAPagarNaoProcessadosAPagar" {
             update_best_cents(&mut nao_proc_best, prio, cents);
+        } else if cod.starts_with("RestosAPagarProcessados") {
+            saw_proc_section = true;
+        } else if cod.starts_with("RestosAPagarNaoProcessados") {
+            saw_nao_proc_section = true;
         }
     }
 
-    let rp_proc_pagar_cents = proc_best
-        .map(|(_, c)| c)
-        .or(if saw_proc_section { Some(0) } else { None });
-    let rp_nao_proc_pagar_cents = nao_proc_best
-        .map(|(_, c)| c)
-        .or(if saw_nao_proc_section { Some(0) } else { None });
+    let rp_proc_pagar_cents = proc_best.map(|(_, c)| c).or(
+        if saw_proc_section && !proc_apagar_missing {
+            Some(0)
+        } else {
+            None
+        },
+    );
+    let rp_nao_proc_pagar_cents = nao_proc_best.map(|(_, c)| c).or(
+        if saw_nao_proc_section && !nao_proc_apagar_missing {
+            Some(0)
+        } else {
+            None
+        },
+    );
 
     if rp_proc_pagar_cents.is_none() && rp_nao_proc_pagar_cents.is_none() {
         return Ok(None);

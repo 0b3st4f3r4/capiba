@@ -56,6 +56,18 @@ pub struct TerritoryOut {
     pub metadata: Value,
 }
 
+pub const CODD_TAG_KNOWN: u8 = 0;
+pub const CODD_TAG_APPLICABLE_UNKNOWN: u8 = 1;
+pub const CODD_TAG_INAPPLICABLE: u8 = 2;
+pub const CODD_TAG_NOT_ASKABLE: u8 = 3;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerritoryIndicatorCoddRow {
+    #[serde(flatten)]
+    pub indicator: TerritoryIndicatorOut,
+    pub codd_tag: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerritoryIndicatorOut {
     pub metric_key: String,
@@ -299,13 +311,21 @@ pub fn get_territory_dossier_with_anomalies(
         .query_map([territory_id], row_to_territory)?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut istmt = conn.prepare(
+    let has_codd = sqlite_territory_indicators_has_codd_tag(conn);
+    let ind_sql = if has_codd {
+        "SELECT metric_key, metric_value_x10000, unit, reference_year, source_name, source_url,
+                COALESCE(is_provisional, 0), reference_period
+         FROM territory_indicators
+         WHERE territory_id = ?1 AND COALESCE(codd_tag, 0) = 0
+         ORDER BY metric_key ASC, reference_year DESC"
+    } else {
         "SELECT metric_key, metric_value_x10000, unit, reference_year, source_name, source_url,
                 COALESCE(is_provisional, 0), reference_period
          FROM territory_indicators
          WHERE territory_id = ?1
-         ORDER BY metric_key ASC, reference_year DESC",
-    )?;
+         ORDER BY metric_key ASC, reference_year DESC"
+    };
+    let mut istmt = conn.prepare(ind_sql)?;
     let mut indicators = istmt
         .query_map([territory_id], |r| {
             let val_x10000: i64 = r.get(1)?;
@@ -706,13 +726,22 @@ pub fn list_active_municipalities(conn: &Connection) -> StoreResult<Vec<Municipa
     // 6. Official total population (IBGE Census 2022) per municipality for descending sort (~5ms)
     let mut pop_by_mun: HashMap<String, i64> = HashMap::new();
     {
-        let mut s = conn.prepare(
+        let pop_sql = if sqlite_territory_indicators_has_codd_tag(conn) {
+            "SELECT ti.territory_id, (ti.metric_value_x10000 + 5000) / 10000
+             FROM territory_indicators ti
+             JOIN territories t ON t.id = ti.territory_id
+             WHERE t.level = 'municipality'
+               AND ti.metric_key = 'populacao_total'
+               AND COALESCE(ti.codd_tag, 0) = 0
+             ORDER BY ti.reference_year ASC, ti.updated_at ASC"
+        } else {
             "SELECT ti.territory_id, (ti.metric_value_x10000 + 5000) / 10000
              FROM territory_indicators ti
              JOIN territories t ON t.id = ti.territory_id
              WHERE t.level = 'municipality' AND ti.metric_key = 'populacao_total'
-             ORDER BY ti.reference_year ASC, ti.updated_at ASC",
-        )?;
+             ORDER BY ti.reference_year ASC, ti.updated_at ASC"
+        };
+        let mut s = conn.prepare(pop_sql)?;
         for r in s
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
             .flatten()
@@ -1157,8 +1186,16 @@ pub fn upsert_data_provenance_with_meta_db(
             reference_period = COALESCE(excluded.reference_period, territory_data_provenance.reference_period),
             is_provisional = excluded.is_provisional,
             budget_basis = COALESCE(excluded.budget_basis, territory_data_provenance.budget_basis),
-            source_url = excluded.source_url,
-            payload_sha256 = excluded.payload_sha256,
+            source_url = CASE
+                WHEN excluded.source_url IS NOT NULL AND trim(excluded.source_url) != ''
+                THEN excluded.source_url
+                ELSE territory_data_provenance.source_url
+            END,
+            payload_sha256 = CASE
+                WHEN excluded.payload_sha256 IS NOT NULL AND trim(excluded.payload_sha256) != ''
+                THEN excluded.payload_sha256
+                ELSE territory_data_provenance.payload_sha256
+            END,
             detail = excluded.detail,
             checked_at = excluded.checked_at",
         &[
@@ -2263,13 +2300,20 @@ fn load_inherited_municipality_indicators(
         return Ok(Vec::new());
     };
 
-    let mut stmt = conn.prepare(
+    let ind_sql = if sqlite_territory_indicators_has_codd_tag(conn) {
+        "SELECT metric_key, metric_value_x10000, unit, reference_year, source_name, source_url,
+                COALESCE(is_provisional, 0), reference_period
+         FROM territory_indicators
+         WHERE territory_id = ?1 AND COALESCE(codd_tag, 0) = 0
+         ORDER BY metric_key ASC, reference_year DESC, updated_at DESC, id DESC"
+    } else {
         "SELECT metric_key, metric_value_x10000, unit, reference_year, source_name, source_url,
                 COALESCE(is_provisional, 0), reference_period
          FROM territory_indicators
          WHERE territory_id = ?1
-         ORDER BY metric_key ASC, reference_year DESC, updated_at DESC, id DESC",
-    )?;
+         ORDER BY metric_key ASC, reference_year DESC, updated_at DESC, id DESC"
+    };
+    let mut stmt = conn.prepare(ind_sql)?;
     let rows = stmt
         .query_map([&mun_id], |r| {
             let val_x10000: i64 = r.get(1)?;
@@ -2312,12 +2356,17 @@ fn append_aggregated_descendant_indicators(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let codd_filter = if sqlite_territory_indicators_has_codd_tag(conn) {
+        " AND COALESCE(codd_tag, 0) = 0"
+    } else {
+        ""
+    };
     let sql = format!(
         "SELECT territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, source_url,
                 COALESCE(is_provisional, 0)
          FROM territory_indicators
          WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
-           AND territory_id != ?1
+           AND territory_id != ?1{codd_filter}
          ORDER BY territory_id ASC, metric_key ASC, reference_year DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -2741,6 +2790,154 @@ pub fn list_contracted_subjects_for_territory(
     Ok(assemble_contracted_subjects_out(territory_id, domain_filter, items))
 }
 
+/// Checks whether `territory_indicators.codd_tag` is present on the SQLite schema.
+#[cfg(feature = "sqlite")]
+pub fn sqlite_territory_indicators_has_codd_tag(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM pragma_table_info('territory_indicators') WHERE name = 'codd_tag' LIMIT 1",
+        [],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// Ensures `territory_indicators.codd_tag` exists on a SQLite connection.
+#[cfg(feature = "sqlite")]
+pub fn ensure_territory_indicators_codd_tag_column(conn: &Connection) -> StoreResult<()> {
+    if !sqlite_territory_indicators_has_codd_tag(conn) {
+        conn.execute_batch(
+            "ALTER TABLE territory_indicators ADD COLUMN codd_tag INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    Ok(())
+}
+
+/// Ensures `territory_indicators.codd_tag` exists on any `SqlExec` backend (SQLite or Postgres).
+pub fn ensure_territory_indicators_codd_tag_db(db: &impl SqlExec) -> StoreResult<()> {
+    let has_col = db
+        .query_opt("SELECT codd_tag FROM territory_indicators LIMIT 1", &[])
+        .is_ok();
+    if has_col {
+        return Ok(());
+    }
+    if let Err(err) = db.execute(
+        "ALTER TABLE territory_indicators ADD COLUMN codd_tag INTEGER NOT NULL DEFAULT 0",
+        &[],
+    ) {
+        let msg = err.to_string().to_ascii_lowercase();
+        if !msg.contains("duplicate column") && !msg.contains("already exists") {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Materializes a row in `territory_indicators` with explicit 4-state `codd_tag`:
+/// `0 = Known`, `1 = ApplicableUnknown`, `2 = Inapplicable (I-mark)`, `3 = NotAskable`.
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_territory_indicator_with_codd_db(
+    db: &impl SqlExec,
+    territory_id: &str,
+    metric_key: &str,
+    metric_value_x10000: i64,
+    unit: &str,
+    reference_year: i64,
+    source_name: &str,
+    source_url: Option<&str>,
+    is_provisional: bool,
+    reference_period: Option<&str>,
+    codd_tag: u8,
+    updated_at: &str,
+) -> StoreResult<()> {
+    ensure_territory_indicators_codd_tag_db(db)?;
+    let normalized_tag = i64::from(codd_tag.min(CODD_TAG_NOT_ASKABLE));
+    let stored_val = if normalized_tag == i64::from(CODD_TAG_KNOWN) {
+        metric_value_x10000
+    } else {
+        0
+    };
+    db.execute(
+        "INSERT INTO territory_indicators (
+            territory_id, metric_key, metric_value_x10000, unit, reference_year,
+            source_name, source_url, is_provisional, reference_period, codd_tag, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+            metric_value_x10000 = excluded.metric_value_x10000,
+            unit = excluded.unit,
+            source_url = COALESCE(excluded.source_url, territory_indicators.source_url),
+            is_provisional = excluded.is_provisional,
+            reference_period = COALESCE(excluded.reference_period, territory_indicators.reference_period),
+            codd_tag = excluded.codd_tag,
+            updated_at = excluded.updated_at",
+        &[
+            SqlParam::from(territory_id),
+            SqlParam::from(metric_key),
+            SqlParam::Int(stored_val),
+            SqlParam::from(unit),
+            SqlParam::Int(reference_year),
+            SqlParam::from(source_name),
+            SqlParam::from(source_url),
+            SqlParam::Int(i64::from(is_provisional)),
+            SqlParam::from(reference_period),
+            SqlParam::Int(normalized_tag),
+            SqlParam::from(updated_at),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Lists all rows in `territory_indicators` for `territory_id` preserving explicit `codd_tag`.
+#[cfg(feature = "sqlite")]
+pub fn list_territory_indicators_with_codd(
+    conn: &Connection,
+    territory_id: &str,
+) -> StoreResult<Vec<TerritoryIndicatorCoddRow>> {
+    let sql = if sqlite_territory_indicators_has_codd_tag(conn) {
+        "SELECT metric_key, metric_value_x10000, unit, reference_year, source_name, source_url,
+                COALESCE(is_provisional, 0), reference_period, COALESCE(codd_tag, 0)
+         FROM territory_indicators
+         WHERE territory_id = ?1
+         ORDER BY metric_key ASC, reference_year DESC, updated_at DESC"
+    } else {
+        "SELECT metric_key, metric_value_x10000, unit, reference_year, source_name, source_url,
+                COALESCE(is_provisional, 0), reference_period, 0
+         FROM territory_indicators
+         WHERE territory_id = ?1
+         ORDER BY metric_key ASC, reference_year DESC, updated_at DESC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map([territory_id], |r| {
+            let val_x10000: i64 = r.get(1)?;
+            let raw_tag: i64 = r.get(8)?;
+            let codd_tag = u8::try_from(raw_tag.clamp(0, 3)).unwrap_or(CODD_TAG_KNOWN);
+            Ok(TerritoryIndicatorCoddRow {
+                indicator: TerritoryIndicatorOut {
+                    metric_key: r.get(0)?,
+                    metric_value: (val_x10000 as f64) / 10_000.0,
+                    metric_value_x10000: val_x10000,
+                    unit: r.get(2)?,
+                    reference_year: r.get(3)?,
+                    source_name: r.get(4)?,
+                    source_url: r.get(5)?,
+                    is_provisional: r.get::<_, i64>(6)? != 0,
+                    reference_period: r.get(7)?,
+                    aggregated_subdivisions_covered: None,
+                    aggregated_subdivisions_total: None,
+                    coverage_ratio_ppm: None,
+                    municipal_fallback: false,
+                    ecological_scale: None,
+                },
+                codd_tag,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
@@ -2941,5 +3138,130 @@ mod tests {
             .expect("filter saneamento");
         assert_eq!(san_only.municipal_contracts.len(), 0);
         assert_eq!(san_only.total_count, 3);
+    }
+
+    #[test]
+    fn codd_tag_materialized_in_territory_indicators_separates_imark_from_unknown_and_zero() {
+        let conn = open_connection(std::path::Path::new(":memory:")).expect("mem");
+        init_schema(&conn).expect("schema");
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+             VALUES ('br-pe-rec', NULL, 'municipality', 'Recife', '2611606', '2026-12-09T00:00:00Z')",
+            [],
+        )
+        .expect("territory");
+        let db = SqliteConnRef(&conn);
+        upsert_territory_indicator_with_codd_db(
+            &db,
+            "br-pe-rec",
+            "ideb_anos_iniciais",
+            54_000,
+            "score",
+            2023,
+            "INEP",
+            None,
+            false,
+            Some("2023"),
+            CODD_TAG_KNOWN,
+            "2026-12-09T00:00:00Z",
+        )
+        .expect("known");
+        upsert_territory_indicator_with_codd_db(
+            &db,
+            "br-pe-rec",
+            "anatel_sombra_digital_flag",
+            0,
+            "flag_0_1",
+            2026,
+            "ANATEL",
+            None,
+            false,
+            None,
+            CODD_TAG_INAPPLICABLE,
+            "2026-12-09T00:00:00Z",
+        )
+        .expect("imark");
+        upsert_territory_indicator_with_codd_db(
+            &db,
+            "br-pe-rec",
+            "saneamento_adequado_pct",
+            0,
+            "pct",
+            2022,
+            "IBGE",
+            None,
+            false,
+            None,
+            CODD_TAG_APPLICABLE_UNKNOWN,
+            "2026-12-09T00:00:00Z",
+        )
+        .expect("unknown");
+
+        let rows = list_territory_indicators_with_codd(&conn, "br-pe-rec").expect("codd rows");
+        let find_tag = |k: &str| rows.iter().find(|r| r.indicator.metric_key == k).map(|r| r.codd_tag);
+        assert_eq!(find_tag("ideb_anos_iniciais"), Some(CODD_TAG_KNOWN));
+        assert_eq!(find_tag("anatel_sombra_digital_flag"), Some(CODD_TAG_INAPPLICABLE));
+        assert_eq!(find_tag("saneamento_adequado_pct"), Some(CODD_TAG_APPLICABLE_UNKNOWN));
+
+        let dossier = get_territory_dossier(&conn, "br-pe-rec").expect("dossier");
+        assert!(dossier.indicators.iter().any(|i| i.metric_key == "ideb_anos_iniciais"));
+        assert!(!dossier.indicators.iter().any(|i| i.metric_key == "anatel_sombra_digital_flag"));
+        assert!(!dossier.indicators.iter().any(|i| i.metric_key == "saneamento_adequado_pct"));
+    }
+
+    #[test]
+    fn upsert_provenance_preserves_historical_payload_sha256_when_portal_down() {
+        let conn = open_connection(std::path::Path::new(":memory:")).expect("mem");
+        init_schema(&conn).expect("schema");
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+             VALUES ('br-pe-rec', NULL, 'municipality', 'Recife', '2611606', '2026-12-09T00:00:00Z')",
+            [],
+        )
+        .expect("territory");
+        let db = SqliteConnRef(&conn);
+        upsert_data_provenance_db(
+            &db,
+            "br-pe-rec",
+            "C",
+            "siconfi_rgf",
+            "SICONFI RGF",
+            "ingested",
+            Some(2024),
+            12,
+            Some("https://apidatalake.tesouro.gov.br/rgf"),
+            Some("abc123historicalsha256"),
+            "OK",
+            "2026-12-08T00:00:00Z",
+        )
+        .expect("ok upsert");
+        // Subsequent outage reports source_unavailable with NULL/None hash & URL -> must NOT wipe historical SHA-256!
+        upsert_data_provenance_db(
+            &db,
+            "br-pe-rec",
+            "C",
+            "siconfi_rgf",
+            "SICONFI RGF",
+            "source_unavailable",
+            Some(2024),
+            0,
+            None,
+            None,
+            "HTTP 503",
+            "2026-12-09T00:00:00Z",
+        )
+        .expect("outage upsert");
+
+        let (status, sha, url): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT status, payload_sha256, source_url FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe-rec' AND source_code = 'siconfi_rgf'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("query provenance");
+        assert_eq!(status, "source_unavailable");
+        assert_eq!(sha.as_deref(), Some("abc123historicalsha256"));
+        assert_eq!(url.as_deref(), Some("https://apidatalake.tesouro.gov.br/rgf"));
     }
 }

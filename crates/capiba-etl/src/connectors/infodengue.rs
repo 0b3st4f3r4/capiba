@@ -66,6 +66,10 @@ pub struct InfodengueSyncReport {
     pub years_window: (i64, i64),
     pub uf_filter: Option<String>,
     pub municipalities_targeted: usize,
+    #[serde(default)]
+    pub total_eligible_municipalities: usize,
+    #[serde(default)]
+    pub is_truncated: bool,
     pub municipalities_ingested: usize,
     pub municipalities_measured_zero: usize,
     pub municipalities_unavailable: usize,
@@ -165,15 +169,13 @@ pub(crate) fn parse_infodengue_json(raw_bytes: &[u8]) -> Result<Vec<InfodengueWe
     Ok(points)
 }
 
-/// Seleciona os municípios mais ativos/populosos até `limit`, opcionalmente filtrados por UF.
-pub(crate) fn select_infodengue_targets_db(
+/// Seleciona os municípios mais ativos/populosos até `limit`, retornando também os omitidos
+/// pelo teto e o total elegível antes do `--limit`.
+pub(crate) fn select_infodengue_targets_with_omitted_db(
     db: &CivicSqlDb,
     uf_filter: Option<&str>,
     limit: usize,
-) -> StoreResult<Vec<InfodengueTarget>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
+) -> StoreResult<(Vec<InfodengueTarget>, Vec<InfodengueTarget>, usize)> {
     let uf_parent = uf_filter
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -216,16 +218,36 @@ pub(crate) fn select_infodengue_targets_db(
         )?
     };
 
-    rows
+    let all_targets = rows
         .into_iter()
-        .take(limit)
         .map(|r| {
             Ok(InfodengueTarget {
                 territory_id: r.get_string(0)?,
                 ibge7: r.get_string(1)?,
             })
         })
-        .collect::<StoreResult<Vec<_>>>()
+        .collect::<StoreResult<Vec<_>>>()?;
+    let total_eligible = all_targets.len();
+    let take_n = limit.min(total_eligible);
+    let mut iter = all_targets.into_iter();
+    let selected: Vec<InfodengueTarget> = iter.by_ref().take(take_n).collect();
+    let omitted: Vec<InfodengueTarget> = iter.collect();
+    Ok((selected, omitted, total_eligible))
+}
+
+/// Seleciona os municípios mais ativos/populosos até `limit`, opcionalmente filtrados por UF.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn select_infodengue_targets_db(
+    db: &CivicSqlDb,
+    uf_filter: Option<&str>,
+    limit: usize,
+) -> StoreResult<Vec<InfodengueTarget>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (selected, _omitted, _total) =
+        select_infodengue_targets_with_omitted_db(db, uf_filter, limit)?;
+    Ok(selected)
 }
 
 enum CityOutcome {
@@ -509,7 +531,9 @@ pub(crate) async fn sync_infodengue_with_cache_db(
     db.init_schema()?;
     let y0 = years_window.0.min(years_window.1);
     let y1 = years_window.0.max(years_window.1);
-    let targets = select_infodengue_targets_db(db, uf_filter, limit)?;
+    let (targets, omitted, total_eligible) =
+        select_infodengue_targets_with_omitted_db(db, uf_filter, limit)?;
+    let hit_limit_truncation = total_eligible > targets.len();
 
     if targets.is_empty() {
         return Ok(InfodengueSyncReport {
@@ -517,6 +541,8 @@ pub(crate) async fn sync_infodengue_with_cache_db(
             years_window: (y0, y1),
             uf_filter: uf_filter.map(|s| s.trim().to_uppercase()),
             municipalities_targeted: 0,
+            total_eligible_municipalities: total_eligible,
+            is_truncated: hit_limit_truncation,
             municipalities_ingested: 0,
             municipalities_measured_zero: 0,
             municipalities_unavailable: 0,
@@ -631,6 +657,78 @@ pub(crate) async fn sync_infodengue_with_cache_db(
         }
     }
 
+    if hit_limit_truncation {
+        let now = utc_now_iso();
+        let ref_period = format!("{y0}..={y1}");
+        let meta = ProvenanceMeta {
+            source_total_records: Some(total_eligible as i64),
+            is_truncated: true,
+            reference_period: Some(&ref_period),
+            is_provisional: false,
+            budget_basis: None,
+        };
+        let scope_tid = uf_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|u| format!("br-{}", u.to_lowercase()))
+            .unwrap_or_else(|| String::from("br"));
+        let has_scope_tid = db
+            .query_opt(
+                "SELECT 1 FROM territories WHERE id = ?1",
+                &[SqlParam::from(&scope_tid)],
+            )?
+            .is_some();
+        let omitted_detail = format!(
+            "InfoDengue/Fiocruz omitido por teto --limit={limit} ({} de {total_eligible} municípios elegíveis consultados).",
+            targets.len()
+        );
+        db.in_transaction(|tx| {
+            for om in &omitted {
+                let om_url = infodengue_alertcity_url(&om.ibge7, y0, y1);
+                upsert_data_provenance_with_meta_db(
+                    tx,
+                    &om.territory_id,
+                    "C",
+                    INFODENGUE_SOURCE_CODE,
+                    INFODENGUE_SOURCE_NAME,
+                    "source_unavailable",
+                    Some(y1),
+                    0,
+                    Some(&om_url),
+                    None,
+                    &omitted_detail,
+                    &now,
+                    &meta,
+                )?;
+            }
+            if has_scope_tid {
+                let scope_status = if ingested > 0 {
+                    "ingested"
+                } else if measured_zero > 0 {
+                    "measured_zero"
+                } else {
+                    "source_unavailable"
+                };
+                upsert_data_provenance_with_meta_db(
+                    tx,
+                    &scope_tid,
+                    "C",
+                    INFODENGUE_SOURCE_CODE,
+                    INFODENGUE_SOURCE_NAME,
+                    scope_status,
+                    Some(y1),
+                    (ingested + measured_zero) as i64,
+                    Some(INFODENGUE_API_BASE),
+                    None,
+                    &omitted_detail,
+                    &now,
+                    &meta,
+                )?;
+            }
+            Ok(())
+        })?;
+    }
+
     let overall_status = if ingested > 0 {
         "ingested"
     } else if measured_zero > 0 {
@@ -644,12 +742,15 @@ pub(crate) async fn sync_infodengue_with_cache_db(
         years_window: (y0, y1),
         uf_filter: uf_filter.map(|s| s.trim().to_uppercase()),
         municipalities_targeted: targets.len(),
+        total_eligible_municipalities: total_eligible,
+        is_truncated: hit_limit_truncation,
         municipalities_ingested: ingested,
         municipalities_measured_zero: measured_zero,
         municipalities_unavailable: unavailable,
         indicators_upserted,
         detail: format!(
-            "InfoDengue/Fiocruz ({y0}..={y1}): {ingested} ingested, {measured_zero} measured_zero, {unavailable} source_unavailable ({indicators_upserted} indicadores)."
+            "InfoDengue/Fiocruz ({y0}..={y1}, {}/{total_eligible} municípios, truncated={hit_limit_truncation}): {ingested} ingested, {measured_zero} measured_zero, {unavailable} source_unavailable ({indicators_upserted} indicadores).",
+            targets.len()
         ),
     })
 }
@@ -970,6 +1071,64 @@ mod tests {
         // Somente semanas fechadas (202501+202502 = 150) entram no anual consolidado; pico = 4.
         assert_eq!(get_val("infodengue_casos_observados_anual"), 1_500_000);
         assert_eq!(get_val("infodengue_nivel_alerta_pico_anual"), 40_000);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn marks_truncated_when_eligible_municipalities_exceed_limit() {
+        let (tmp, raw_dir, db) = setup_test_db("limit-trunc");
+        let now = utc_now_iso();
+        let inf_dir = raw_dir.join("infodengue");
+        std::fs::create_dir_all(&inf_dir).unwrap();
+        let sample = r#"[{"SE": 202601, "casos": 3, "casos_est": 4.0, "casos_est_min": 2, "casos_est_max": 6, "nivel": 1}]"#;
+        std::fs::write(inf_dir.join("infodengue_2611606_2026_2026.json"), sample).unwrap();
+
+        db.in_transaction(|tx| {
+            for i in 1..=61_usize {
+                let id = format!("br-pe-mun{i:03}");
+                let ibge = format!("2600{:03}", i);
+                let name = format!("Municipio {i}");
+                tx.execute(
+                    "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                     VALUES (?1, 'br-pe', 'municipality', ?2, ?3, ?4)
+                     ON CONFLICT DO NOTHING",
+                    &[
+                        SqlParam::from(&id),
+                        SqlParam::from(&name),
+                        SqlParam::from(&ibge),
+                        SqlParam::from(&now),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let rep = sync_infodengue_with_cache_db(&db, &raw_dir, Some("PE"), 60, (2026, 2026), false)
+            .await
+            .expect("sync 60");
+        assert!(rep.is_truncated);
+        assert_eq!(rep.municipalities_targeted, 60);
+        assert_eq!(rep.total_eligible_municipalities, 62);
+
+        let scope_prov = db
+            .query_opt(
+                "SELECT is_truncated, source_total_records FROM territory_data_provenance
+                 WHERE territory_id = 'br-pe' AND source_code = 'infodengue_fiocruz'",
+                &[],
+            )
+            .unwrap()
+            .expect("scope provenance");
+        assert_eq!(scope_prov.get_i64(0).unwrap(), 1);
+        assert_eq!(scope_prov.get_opt_i64(1).unwrap(), Some(62));
+
+        let rep_full =
+            sync_infodengue_with_cache_db(&db, &raw_dir, Some("PE"), 100, (2026, 2026), false)
+                .await
+                .expect("sync 100");
+        assert!(!rep_full.is_truncated);
+        assert_eq!(rep_full.municipalities_targeted, 62);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

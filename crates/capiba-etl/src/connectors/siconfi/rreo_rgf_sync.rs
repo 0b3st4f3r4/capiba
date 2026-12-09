@@ -1,11 +1,12 @@
 //! Batch synchronization for SICONFI RREO (Annexes 01, 02, 02 subfunctions, 07),
 //! RGF (Annexes 01, 05), DCA (Annexes I-AB, I-E), delivery audit, and Treasury CKAN transfers.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use capiba_store::error::StoreResult;
 use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::sql_db::CivicSqlDb;
+use capiba_store::sql_db::{CivicSqlDb, SqlExec, SqlParam};
 use capiba_store::territory_repo::ProvenanceMeta;
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +57,14 @@ type RreoWithDcaPayload = (
     Vec<(Vec<SiconfiLoaRow>, String)>,
     Vec<ExtratoYearTuple>,
 );
+
+struct MunicipalityRreoRgfFetchResult {
+    tid: String,
+    rreo_out: OfficialFetchOutcome<RreoWithDcaPayload>,
+    rgf_out: OfficialFetchOutcome<Vec<SiconfiRgfMetrics>>,
+    historical_rreo_payload: Option<RreoWithDcaPayload>,
+    historical_rgf: Vec<(SiconfiRgfMetrics, String)>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiconfiRreoBatchReport {
@@ -330,11 +339,7 @@ async fn fetch_municipality_rreo_rgf_bundle(
     target_years: Vec<i64>,
     current_year: i64,
     client: Option<reqwest::Client>,
-) -> (
-    String,
-    OfficialFetchOutcome<RreoWithDcaPayload>,
-    OfficialFetchOutcome<Vec<SiconfiRgfMetrics>>,
-) {
+) -> MunicipalityRreoRgfFetchResult {
     if is_distrito_federal_ibge(&ibge) {
         let df_rreo = OfficialFetchOutcome::Inapplicable {
             reference_year: None,
@@ -352,7 +357,13 @@ async fn fetch_municipality_rreo_rgf_bundle(
                 "Distrito Federal (CF/88 art. 32): RGF municipal no SICONFI é estruturalmente inaplicável.",
             ),
         };
-        return (tid, df_rreo, df_rgf);
+        return MunicipalityRreoRgfFetchResult {
+            tid,
+            rreo_out: df_rreo,
+            rgf_out: df_rgf,
+            historical_rreo_payload: None,
+            historical_rgf: Vec::new(),
+        };
     }
 
     let Some(ref c) = client else {
@@ -364,12 +375,18 @@ async fn fetch_municipality_rreo_rgf_bundle(
             source_url: format!("{SICONFI_RGF_BASE}?id_ente={ibge}"),
             detail: String::from("Modo offline ou cliente HTTP indisponível."),
         };
-        return (tid, off_rreo, off_rgf);
+        return MunicipalityRreoRgfFetchResult {
+            tid,
+            rreo_out: off_rreo,
+            rgf_out: off_rgf,
+            historical_rreo_payload: None,
+            historical_rgf: Vec::new(),
+        };
     };
 
     let mut rreo_bundles = Vec::new();
     let mut rreo_empty: Option<(i64, String, String)> = None;
-    let mut rgf_list = Vec::new();
+    let mut rgf_list: Vec<(SiconfiRgfMetrics, String)> = Vec::new();
     let mut rgf_empty: Option<(i64, String, String)> = None;
     let mut dca_ab_list: Vec<(SiconfiDcaAbMetrics, String)> = Vec::new();
     let mut dca_ie_list: Vec<(Vec<SiconfiLoaRow>, String)> = Vec::new();
@@ -404,18 +421,30 @@ async fn fetch_municipality_rreo_rgf_bundle(
                 source_url,
                 payload_sha256,
                 ..
-            } => rreo_empty = Some((reference_year.unwrap_or(yr), source_url, payload_sha256)),
+            } => {
+                let empty_yr = reference_year.unwrap_or(yr);
+                if rreo_empty.as_ref().is_none_or(|(y, _, _)| empty_yr >= *y) {
+                    rreo_empty = Some((empty_yr, source_url, payload_sha256));
+                }
+            }
             _ => {}
         }
         match fetch_siconfi_rgf_year_with_client(c, &ibge, yr, current_year, extrato.as_ref()).await
         {
-            OfficialFetchOutcome::Ingested { items, .. } => rgf_list.push(items),
+            OfficialFetchOutcome::Ingested {
+                items, source_url, ..
+            } => rgf_list.push((items, source_url)),
             OfficialFetchOutcome::EntityOmissionVerified {
                 reference_year,
                 source_url,
                 payload_sha256,
                 ..
-            } => rgf_empty = Some((reference_year.unwrap_or(yr), source_url, payload_sha256)),
+            } => {
+                let empty_yr = reference_year.unwrap_or(yr);
+                if rgf_empty.as_ref().is_none_or(|(y, _, _)| empty_yr >= *y) {
+                    rgf_empty = Some((empty_yr, source_url, payload_sha256));
+                }
+            }
             _ => {}
         }
     }
@@ -425,67 +454,218 @@ async fn fetch_municipality_rreo_rgf_bundle(
         .map(|dt| format!("; source_published_at={dt}"))
         .unwrap_or_default();
 
-    let rreo_out = if let Some(latest) = rreo_bundles
+    let (rreo_out, historical_rreo_payload) = fold_rreo_year_outcomes(
+        &ibge,
+        &pub_suffix,
+        rreo_bundles,
+        dca_ab_list,
+        dca_ie_list,
+        extrato_list,
+        rreo_empty,
+    );
+
+    let (rgf_out, historical_rgf) =
+        fold_rgf_year_outcomes(&ibge, &pub_suffix, rgf_list, rgf_empty);
+
+    MunicipalityRreoRgfFetchResult {
+        tid,
+        rreo_out,
+        rgf_out,
+        historical_rreo_payload,
+        historical_rgf,
+    }
+}
+
+fn fold_rreo_year_outcomes(
+    ibge: &str,
+    pub_suffix: &str,
+    rreo_bundles: Vec<RreoYearBundle>,
+    dca_ab_list: Vec<(SiconfiDcaAbMetrics, String)>,
+    dca_ie_list: Vec<(Vec<SiconfiLoaRow>, String)>,
+    extrato_list: Vec<ExtratoYearTuple>,
+    rreo_empty: Option<(i64, String, String)>,
+) -> (
+    OfficialFetchOutcome<RreoWithDcaPayload>,
+    Option<RreoWithDcaPayload>,
+) {
+    let latest_ingested = rreo_bundles
         .iter()
-        .max_by_key(|b| b.rows.first().map_or(0, |r| r.fiscal_year))
+        .max_by_key(|b| b.rows.first().map_or(0, |r| r.fiscal_year));
+    let latest_ingested_yr = latest_ingested.and_then(|b| b.rows.first().map(|r| r.fiscal_year));
+
+    // Preserva inadimplência/omissão recente (empty_yr > latest_ingested_yr) sem apagar
+    // o registro de omissão com safras históricas mais antigas.
+    if let Some((empty_yr, url, hash)) = rreo_empty.as_ref()
+        && latest_ingested_yr.is_none_or(|ing_yr| *empty_yr > ing_yr)
     {
+        let hist = (!rreo_bundles.is_empty()
+            || !dca_ab_list.is_empty()
+            || !dca_ie_list.is_empty()
+            || !extrato_list.is_empty())
+            .then_some((rreo_bundles, dca_ab_list, dca_ie_list, extrato_list));
+        return (
+            OfficialFetchOutcome::EntityOmissionVerified {
+                reference_year: Some(*empty_yr),
+                source_url: url.clone(),
+                payload_sha256: hash.clone(),
+                detail: format!(
+                    "Omissão verificada recente: município sem RREO publicado no SICONFI em {empty_yr} (última entrega anterior: {:?}){pub_suffix}.",
+                    latest_ingested_yr
+                ),
+            },
+            hist,
+        );
+    }
+
+    if let Some(latest) = latest_ingested {
         let latest_yr = latest.rows.first().map_or(0, |r| r.fiscal_year);
         let total_rows: usize = rreo_bundles.iter().map(|b| b.rows.len()).sum();
-        OfficialFetchOutcome::Ingested {
-            reference_year: Some(latest_yr),
-            source_url: latest.source_url.clone(),
-            payload_sha256: latest.payload_sha256.clone(),
-            detail: format!(
-                "SICONFI RREO Anexos 01/02 ({} anos, última safra {}): {total_rows} funções LOA reais (budget_basis=loa_authorized){pub_suffix}.",
-                rreo_bundles.len(),
-                latest.reference_period
-            ),
-            items: (rreo_bundles, dca_ab_list, dca_ie_list, extrato_list),
-        }
+        let src_url = latest.source_url.clone();
+        let sha = latest.payload_sha256.clone();
+        let ref_period = latest.reference_period.clone();
+        let len_bundles = rreo_bundles.len();
+        (
+            OfficialFetchOutcome::Ingested {
+                reference_year: Some(latest_yr),
+                source_url: src_url,
+                payload_sha256: sha,
+                detail: format!(
+                    "SICONFI RREO Anexos 01/02 ({len_bundles} anos, última safra {ref_period}): {total_rows} funções LOA reais (budget_basis=loa_authorized){pub_suffix}."
+                ),
+                items: (rreo_bundles, dca_ab_list, dca_ie_list, extrato_list),
+            },
+            None,
+        )
     } else if let Some((yr, url, hash)) = rreo_empty {
-        OfficialFetchOutcome::EntityOmissionVerified {
-            reference_year: Some(yr),
-            source_url: url,
-            payload_sha256: hash,
-            detail: format!("Omissão verificada: município sem RREO publicado no SICONFI ({yr})."),
-        }
+        (
+            OfficialFetchOutcome::EntityOmissionVerified {
+                reference_year: Some(yr),
+                source_url: url,
+                payload_sha256: hash,
+                detail: format!("Omissão verificada: município sem RREO publicado no SICONFI ({yr})."),
+            },
+            None,
+        )
     } else {
-        OfficialFetchOutcome::SourceUnavailable {
-            source_url: format!("{SICONFI_RREO_BASE}?id_ente={ibge}"),
-            detail: String::from("API SICONFI RREO temporariamente indisponível."),
-        }
-    };
+        (
+            OfficialFetchOutcome::SourceUnavailable {
+                source_url: format!("{SICONFI_RREO_BASE}?id_ente={ibge}"),
+                detail: String::from("API SICONFI RREO temporariamente indisponível."),
+            },
+            None,
+        )
+    }
+}
 
-    let rgf_out = if let Some(latest) = rgf_list.iter().max_by_key(|m| m.fiscal_year) {
+fn fold_rgf_year_outcomes(
+    ibge: &str,
+    pub_suffix: &str,
+    rgf_list: Vec<(SiconfiRgfMetrics, String)>,
+    rgf_empty: Option<(i64, String, String)>,
+) -> (
+    OfficialFetchOutcome<Vec<SiconfiRgfMetrics>>,
+    Vec<(SiconfiRgfMetrics, String)>,
+) {
+    let latest_ingested = rgf_list.iter().max_by_key(|(m, _)| m.fiscal_year);
+    let latest_ingested_yr = latest_ingested.map(|(m, _)| m.fiscal_year);
+
+    if let Some((empty_yr, url, hash)) = rgf_empty.as_ref()
+        && latest_ingested_yr.is_none_or(|ing_yr| *empty_yr > ing_yr)
+    {
+        return (
+            OfficialFetchOutcome::EntityOmissionVerified {
+                reference_year: Some(*empty_yr),
+                source_url: url.clone(),
+                payload_sha256: hash.clone(),
+                detail: format!(
+                    "Omissão verificada recente: município sem RGF publicado no SICONFI em {empty_yr} (última entrega anterior: {:?}){pub_suffix}.",
+                    latest_ingested_yr
+                ),
+            },
+            rgf_list,
+        );
+    }
+
+    if let Some((latest, _)) = latest_ingested {
         let latest_yr = latest.fiscal_year;
         let cnt = rgf_list.len();
-        OfficialFetchOutcome::Ingested {
-            reference_year: Some(latest_yr),
-            source_url: format!(
-                "{SICONFI_RGF_BASE}?an_exercicio={latest_yr}&in_periodicidade=Q&nr_periodo=3&co_tipo_demonstrativo=RGF&co_poder=E&id_ente={ibge}"
-            ),
-            payload_sha256: sha256_hex(latest.reference_period.as_bytes()),
-            detail: format!(
-                "SICONFI RGF Poder Executivo ({cnt} anos, última safra {}){pub_suffix}.",
-                latest.reference_period
-            ),
-            items: rgf_list,
-        }
+        let ref_period = latest.reference_period.clone();
+        let items: Vec<SiconfiRgfMetrics> = rgf_list.into_iter().map(|(m, _)| m).collect();
+        (
+            OfficialFetchOutcome::Ingested {
+                reference_year: Some(latest_yr),
+                source_url: format!(
+                    "{SICONFI_RGF_BASE}?an_exercicio={latest_yr}&in_periodicidade=Q&nr_periodo=3&co_tipo_demonstrativo=RGF&co_poder=E&id_ente={ibge}"
+                ),
+                payload_sha256: sha256_hex(ref_period.as_bytes()),
+                detail: format!(
+                    "SICONFI RGF Poder Executivo ({cnt} anos, última safra {ref_period}){pub_suffix}."
+                ),
+                items,
+            },
+            Vec::new(),
+        )
     } else if let Some((yr, url, hash)) = rgf_empty {
-        OfficialFetchOutcome::EntityOmissionVerified {
-            reference_year: Some(yr),
-            source_url: url,
-            payload_sha256: hash,
-            detail: format!("Omissão verificada: município sem RGF publicado no SICONFI ({yr})."),
-        }
+        (
+            OfficialFetchOutcome::EntityOmissionVerified {
+                reference_year: Some(yr),
+                source_url: url,
+                payload_sha256: hash,
+                detail: format!("Omissão verificada: município sem RGF publicado no SICONFI ({yr})."),
+            },
+            Vec::new(),
+        )
     } else {
-        OfficialFetchOutcome::SourceUnavailable {
-            source_url: format!("{SICONFI_RGF_BASE}?id_ente={ibge}"),
-            detail: String::from("API SICONFI RGF temporariamente indisponível."),
-        }
-    };
+        (
+            OfficialFetchOutcome::SourceUnavailable {
+                source_url: format!("{SICONFI_RGF_BASE}?id_ente={ibge}"),
+                detail: String::from("API SICONFI RGF temporariamente indisponível."),
+            },
+            Vec::new(),
+        )
+    }
+}
 
-    (tid, rreo_out, rgf_out)
+fn merge_dca_ie_rows_by_domain(rows: &[SiconfiLoaRow]) -> Vec<SiconfiLoaRow> {
+    let mut merged: Vec<SiconfiLoaRow> = Vec::new();
+    let mut idx_map: HashMap<(&'static str, i64), usize> = HashMap::new();
+    for r in rows {
+        if let Some(&idx) = idx_map.get(&(r.policy_domain_code, r.fiscal_year)) {
+            let ex = &mut merged[idx];
+            ex.authorized_cents = ex.authorized_cents.saturating_add(r.authorized_cents.max(0));
+            ex.committed_cents = ex.committed_cents.saturating_add(r.committed_cents.max(0));
+            ex.liquidated_cents = ex.liquidated_cents.saturating_add(r.liquidated_cents.max(0));
+            ex.paid_cents = ex.paid_cents.saturating_add(r.paid_cents.max(0));
+        } else {
+            idx_map.insert((r.policy_domain_code, r.fiscal_year), merged.len());
+            merged.push(r.clone());
+        }
+    }
+    merged
+}
+
+fn existing_newer_omission_preserves_status(
+    tx: &impl SqlExec,
+    tid: &str,
+    source_code: &str,
+    new_ingested_year: Option<i64>,
+) -> StoreResult<bool> {
+    let Some(new_yr) = new_ingested_year else {
+        return Ok(false);
+    };
+    let row = tx.query_opt(
+        "SELECT status, reference_year FROM territory_data_provenance
+         WHERE territory_id = ?1 AND source_code = ?2",
+        &[SqlParam::from(tid), SqlParam::from(source_code)],
+    )?;
+    if let Some(r) = row {
+        let st = r.get_string(0)?;
+        let yr_opt = r.get_opt_i64(1)?;
+        if st == "entity_omission_verified" && yr_opt.is_some_and(|existing_yr| existing_yr > new_yr) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Batch-synchronizes SICONFI RREO (`RREO-Anexo 01` and `02`, `2019..=2025`, `budget_basis='loa_authorized'`),
@@ -548,104 +728,129 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
 
         let now = utc_now_iso();
         db.in_transaction(|tx| {
-            for (tid, rreo_out, rgf_out) in &batch_outcomes {
-                let (rreo_ref_p, rreo_prov) = match rreo_out {
-                    OfficialFetchOutcome::Ingested {
-                        items: (items, dca_ab_items, dca_ie_items, extrato_items),
-                        ..
-                    } => {
-                        for b in items {
-                            report.loa_rows_upserted +=
-                                persist_siconfi_rreo_rows_db(tx, tid, &b.rows, &b.source_url, &now)?;
-                            if let Some(ref s1) = b.summary_01 {
-                                report.rreo_01_indicators_upserted +=
-                                    persist_siconfi_rreo_01_indicators_db(
-                                        tx,
-                                        tid,
-                                        s1,
-                                        &b.source_url,
-                                        &now,
-                                    )?;
-                            }
-                            if let Some((ref s7, ref url_07)) = b.summary_07 {
-                                report.rreo_01_indicators_upserted +=
-                                    persist_siconfi_rreo_07_indicators_db(
-                                        tx,
-                                        tid,
-                                        s7,
-                                        url_07,
-                                        &now,
-                                    )?;
-                            }
-                            if let Some(ref sf) = b.subfuncs {
-                                report.rreo_01_indicators_upserted +=
-                                    persist_siconfi_rreo_subfunc_indicators_db(
-                                        tx,
-                                        tid,
-                                        sf,
-                                        &b.source_url,
-                                        &now,
-                                    )?;
-                            }
-                        }
-                        for (ie_rows, ie_url) in dca_ie_items {
-                            let _ = persist_siconfi_loa_rows_db(tx, tid, ie_rows, ie_url, &now)?;
-                        }
-                        for (ab, ab_url) in dca_ab_items {
+            for res in &batch_outcomes {
+                let tid = &res.tid;
+                let rreo_out = &res.rreo_out;
+                let rgf_out = &res.rgf_out;
+                let persist_rreo_payload = |report: &mut SiconfiRreoBatchReport,
+                                            payload: &RreoWithDcaPayload|
+                 -> StoreResult<()> {
+                    let (items, dca_ab_items, dca_ie_items, extrato_items) = payload;
+                    for b in items {
+                        report.loa_rows_upserted +=
+                            persist_siconfi_rreo_rows_db(tx, tid, &b.rows, &b.source_url, &now)?;
+                        if let Some(ref s1) = b.summary_01 {
                             report.rreo_01_indicators_upserted +=
-                                persist_siconfi_dca_ab_indicators_db(tx, tid, ab, ab_url, &now)?;
-                        }
-                        for (ext_yr, ext_sum, ext_url) in extrato_items {
-                            report.rreo_01_indicators_upserted +=
-                                persist_siconfi_extrato_indicators_db(
-                                    tx, tid, *ext_yr, ext_sum, ext_url, &now,
+                                persist_siconfi_rreo_01_indicators_db(
+                                    tx,
+                                    tid,
+                                    s1,
+                                    &b.source_url,
+                                    &now,
                                 )?;
                         }
+                        if let Some((ref s7, ref url_07)) = b.summary_07 {
+                            report.rreo_01_indicators_upserted +=
+                                persist_siconfi_rreo_07_indicators_db(
+                                    tx,
+                                    tid,
+                                    s7,
+                                    url_07,
+                                    &now,
+                                )?;
+                        }
+                        if let Some(ref sf) = b.subfuncs {
+                            report.rreo_01_indicators_upserted +=
+                                persist_siconfi_rreo_subfunc_indicators_db(
+                                    tx,
+                                    tid,
+                                    sf,
+                                    &b.source_url,
+                                    &now,
+                                )?;
+                        }
+                    }
+                    for (ie_rows, ie_url) in dca_ie_items {
+                        let merged_ie = merge_dca_ie_rows_by_domain(ie_rows);
+                        let _ = persist_siconfi_loa_rows_db(tx, tid, &merged_ie, ie_url, &now)?;
+                    }
+                    for (ab, ab_url) in dca_ab_items {
+                        report.rreo_01_indicators_upserted +=
+                            persist_siconfi_dca_ab_indicators_db(tx, tid, ab, ab_url, &now)?;
+                    }
+                    for (ext_yr, ext_sum, ext_url) in extrato_items {
+                        report.rreo_01_indicators_upserted +=
+                            persist_siconfi_extrato_indicators_db(
+                                tx, tid, *ext_yr, ext_sum, ext_url, &now,
+                            )?;
+                    }
+                    Ok(())
+                };
+
+                let (rreo_ref_p, rreo_prov, rreo_ing_yr) = match rreo_out {
+                    OfficialFetchOutcome::Ingested {
+                        items: payload,
+                        reference_year,
+                        ..
+                    } => {
+                        persist_rreo_payload(&mut report, payload)?;
                         report.rreo_municipalities_ingested += 1;
-                        let latest = items
+                        let latest = payload
+                            .0
                             .iter()
                             .max_by_key(|b| b.rows.first().map_or(0, |r| r.fiscal_year));
                         (
                             latest.map(|l| l.reference_period.as_str()),
                             latest.is_some_and(|l| l.is_provisional),
+                            *reference_year,
                         )
                     }
                     OfficialFetchOutcome::Inapplicable { .. } => {
                         report.rreo_municipalities_inapplicable += 1;
-                        (None, false)
+                        (None, false, None)
                     }
-                    OfficialFetchOutcome::EntityOmissionVerified { .. } => {
+                    OfficialFetchOutcome::EntityOmissionVerified { reference_year, .. } => {
+                        if let Some(ref hist_payload) = res.historical_rreo_payload {
+                            persist_rreo_payload(&mut report, hist_payload)?;
+                        }
                         report.rreo_municipalities_omission_verified += 1;
-                        (None, false)
+                        (None, false, *reference_year)
                     }
-                    OfficialFetchOutcome::MeasuredZero { .. } => (None, false),
+                    OfficialFetchOutcome::MeasuredZero { .. } => (None, false, None),
                     OfficialFetchOutcome::SourceUnavailable { .. } => {
                         report.rreo_municipalities_unavailable += 1;
-                        (None, false)
+                        (None, false, None)
                     }
                 };
-                let rreo_meta = ProvenanceMeta {
-                    source_total_records: None,
-                    is_truncated: false,
-                    reference_period: rreo_ref_p,
-                    is_provisional: rreo_prov,
-                    budget_basis: Some("loa_authorized"),
-                };
-                record_outcome_provenance_with_meta_db(
-                    tx,
-                    tid,
-                    "A",
-                    "siconfi_rreo",
-                    "Tesouro Nacional — SICONFI (RREO Anexos 01/02)",
-                    rreo_out,
-                    |(bundles, _, _, _)| bundles.iter().map(|b| b.rows.len() as i64).sum(),
-                    &now,
-                    &rreo_meta,
-                )?;
+                let preserve_rreo_omission = matches!(rreo_out, OfficialFetchOutcome::Ingested { .. })
+                    && existing_newer_omission_preserves_status(tx, tid, "siconfi_rreo", rreo_ing_yr)?;
+                if !preserve_rreo_omission {
+                    let rreo_meta = ProvenanceMeta {
+                        source_total_records: None,
+                        is_truncated: false,
+                        reference_period: rreo_ref_p,
+                        is_provisional: rreo_prov,
+                        budget_basis: Some("loa_authorized"),
+                    };
+                    record_outcome_provenance_with_meta_db(
+                        tx,
+                        tid,
+                        "A",
+                        "siconfi_rreo",
+                        "Tesouro Nacional — SICONFI (RREO Anexos 01/02)",
+                        rreo_out,
+                        |(bundles, _, _, _)| bundles.iter().map(|b| b.rows.len() as i64).sum(),
+                        &now,
+                        &rreo_meta,
+                    )?;
+                }
 
-                let (rgf_ref_p, rgf_prov) = match rgf_out {
+                let (rgf_ref_p, rgf_prov, rgf_ing_yr) = match rgf_out {
                     OfficialFetchOutcome::Ingested {
-                        items, source_url, ..
+                        items,
+                        source_url,
+                        reference_year,
+                        ..
                     } => {
                         for m in items {
                             report.rgf_indicators_upserted +=
@@ -666,28 +871,50 @@ pub async fn sync_siconfi_rreo_batch_with_options_db(
                         (
                             latest.map(|l| l.reference_period.as_str()),
                             latest.is_some_and(|l| l.is_provisional),
+                            *reference_year,
                         )
                     }
-                    _ => (None, false),
+                    OfficialFetchOutcome::EntityOmissionVerified { reference_year, .. } => {
+                        for (m, src_url) in &res.historical_rgf {
+                            report.rgf_indicators_upserted +=
+                                persist_siconfi_rgf_indicators_db(tx, tid, m, src_url, &now)?;
+                            if let Some((ref m05, ref url_05)) = m.rgf_05 {
+                                report.rgf_indicators_upserted +=
+                                    persist_siconfi_rgf_05_indicators_db(
+                                        tx,
+                                        tid,
+                                        m05,
+                                        url_05,
+                                        &now,
+                                    )?;
+                            }
+                        }
+                        (None, false, *reference_year)
+                    }
+                    _ => (None, false, None),
                 };
-                let rgf_meta = ProvenanceMeta {
-                    source_total_records: None,
-                    is_truncated: false,
-                    reference_period: rgf_ref_p,
-                    is_provisional: rgf_prov,
-                    budget_basis: None,
-                };
-                record_outcome_provenance_with_meta_db(
-                    tx,
-                    tid,
-                    "A",
-                    "siconfi_rgf",
-                    "Tesouro Nacional — SICONFI (RGF Poder Executivo)",
-                    rgf_out,
-                    |v| v.len() as i64,
-                    &now,
-                    &rgf_meta,
-                )?;
+                let preserve_rgf_omission = matches!(rgf_out, OfficialFetchOutcome::Ingested { .. })
+                    && existing_newer_omission_preserves_status(tx, tid, "siconfi_rgf", rgf_ing_yr)?;
+                if !preserve_rgf_omission {
+                    let rgf_meta = ProvenanceMeta {
+                        source_total_records: None,
+                        is_truncated: false,
+                        reference_period: rgf_ref_p,
+                        is_provisional: rgf_prov,
+                        budget_basis: None,
+                    };
+                    record_outcome_provenance_with_meta_db(
+                        tx,
+                        tid,
+                        "A",
+                        "siconfi_rgf",
+                        "Tesouro Nacional — SICONFI (RGF Poder Executivo)",
+                        rgf_out,
+                        |v| v.len() as i64,
+                        &now,
+                        &rgf_meta,
+                    )?;
+                }
             }
             Ok(())
         })?;
@@ -713,4 +940,81 @@ pub async fn sync_siconfi_rreo_batch_db(
 ) -> StoreResult<SiconfiRreoBatchReport> {
     sync_siconfi_rreo_batch_with_options_db(db, raw_dir, online, uf_filter, limit, years, false)
         .await
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+    use crate::connectors::siconfi::rreo_rgf_parse::SiconfiRreoLoaRow;
+
+    #[test]
+    fn preserves_recent_omission_over_older_ingested_years_and_older_syncs() {
+        let bundle_2023 = RreoYearBundle {
+            rows: vec![SiconfiRreoLoaRow {
+                policy_domain_code: "educacao",
+                loa_function_code: "12",
+                fiscal_year: 2023,
+                authorized_cents: 120_000,
+                committed_cents: 100_000,
+                liquidated_cents: 90_000,
+                reference_period: String::from("2023-B6"),
+                is_provisional: false,
+            }],
+            summary_01: None,
+            summary_07: None,
+            subfuncs: None,
+            source_url: String::from("https://siconfi.test/2023"),
+            payload_sha256: String::from("sha2023"),
+            reference_period: String::from("2023-B6"),
+            is_provisional: false,
+        };
+
+        // 2025 omisso (EntityOmissionVerified) + 2023 ingerido -> status principal preserva omissão 2025 e hist preserva dados 2023
+        let (rreo_out, hist) = fold_rreo_year_outcomes(
+            "2611606",
+            "",
+            vec![bundle_2023],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some((2025, String::from("https://siconfi.test/2025"), String::from("sha2025"))),
+        );
+        assert!(matches!(
+            rreo_out,
+            OfficialFetchOutcome::EntityOmissionVerified {
+                reference_year: Some(2025),
+                ..
+            }
+        ));
+        assert!(hist.is_some());
+
+        // DB já com omissão verificada de 2025 não pode ser sobrescrito por sync parcial de 2023
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            capiba_store::territory_repo::upsert_data_provenance_db(
+                tx,
+                "br-pe-recife",
+                "A",
+                "siconfi_rreo",
+                "Tesouro Nacional — SICONFI (RREO)",
+                "entity_omission_verified",
+                Some(2025),
+                0,
+                None,
+                None,
+                "Omisso 2025",
+                "2026-01-01T00:00:00Z",
+            )?;
+            assert!(existing_newer_omission_preserves_status(tx, "br-pe-recife", "siconfi_rreo", Some(2023))?);
+            assert!(!existing_newer_omission_preserves_status(tx, "br-pe-recife", "siconfi_rreo", Some(2025))?);
+            Ok(())
+        })
+        .unwrap();
+    }
 }

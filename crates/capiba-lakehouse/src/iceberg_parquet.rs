@@ -18,6 +18,7 @@ use arrow_array::{
     RecordBatch, StringArray, UInt8Array, UInt32Array,
 };
 use arrow_schema::{DataType, Field, Schema};
+use capiba_core::cpf::normalize_pt_ascii;
 use capiba_core::sha256::sha256_hex;
 use capiba_stoch::disclosure::CoddStatusTag;
 use capiba_store::ports::BoxFuture;
@@ -41,6 +42,97 @@ use crate::vector::{
 
 fn pq_err(ctx: &str, err: impl std::fmt::Display) -> LakehouseError {
     LakehouseError::BadRequest(format!("Parquet/Arrow ({ctx}): {err}"))
+}
+
+const RESPONSES_AND_S3STAR_ALLOWED_PREFIXES: &[&str] = &[
+    "s3:",
+    "s3star:",
+    "equiv:",
+    "omission:",
+    "resolution_confirmed:",
+    "contest_delta_zero:",
+];
+
+fn validate_responses_and_s3star_chunk(chunk: &SanitizedVectorChunk) -> LakehouseResult<()> {
+    let ref_low = chunk.source_ref_id.trim().to_ascii_lowercase();
+    let allowed_prefix = RESPONSES_AND_S3STAR_ALLOWED_PREFIXES
+        .iter()
+        .any(|prefix| ref_low.starts_with(prefix));
+    let verified_provenance = chunk.provenance != EvidenceProvenanceClass::UnverifiedLead;
+    if !allowed_prefix || !verified_provenance {
+        return Err(LakehouseError::BadRequest(format!(
+            "Guarda anti-circularidade (allowlist estrita) em ResponsesAndS3Star rejeitou '{}': requer prefixo auditado (s3:/s3star:/equiv:/omission:/resolution_confirmed:/contest_delta_zero:) e proveniência verificada.",
+            chunk.source_ref_id
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_filter_key_pt(raw: &str) -> String {
+    normalize_pt_ascii(raw)
+        .replace(['-', ' '], "_")
+        .split('_')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+fn parquet_filter_matches(filter: &VectorScopeFilter, chunk: &SanitizedVectorChunk) -> bool {
+    if let Some(ref tid) = filter.territory_id {
+        let wanted = normalize_filter_key_pt(tid);
+        let actual = chunk.territory_id.as_deref().map(normalize_filter_key_pt);
+        if actual.as_deref() != Some(wanted.as_str()) {
+            return false;
+        }
+    }
+    if !filter.territory_ids.is_empty() {
+        let Some(actual) = chunk.territory_id.as_deref().map(normalize_filter_key_pt) else {
+            return false;
+        };
+        if !filter
+            .territory_ids
+            .iter()
+            .any(|t| normalize_filter_key_pt(t) == actual)
+        {
+            return false;
+        }
+    }
+    if let Some(ref prefix) = filter.source_ref_prefix {
+        let ref_low = chunk.source_ref_id.trim().to_ascii_lowercase();
+        let pref_low = prefix.trim().to_ascii_lowercase();
+        if !ref_low.starts_with(&pref_low) {
+            return false;
+        }
+    }
+    if let Some(ref uf) = filter.uf
+        && !chunk
+            .uf
+            .as_deref()
+            .is_some_and(|u| u.trim().eq_ignore_ascii_case(uf.trim()))
+    {
+        return false;
+    }
+    if let Some(ref dom) = filter.policy_domain_code {
+        let wanted_dom = normalize_filter_key_pt(dom);
+        let actual_dom = chunk
+            .policy_domain_code
+            .as_deref()
+            .map(normalize_filter_key_pt);
+        if actual_dom.as_deref() != Some(wanted_dom.as_str()) {
+            return false;
+        }
+    }
+    if let Some(yr) = filter.valid_year
+        && chunk.valid_year != Some(yr)
+    {
+        return false;
+    }
+    if let Some(min_p) = filter.min_provenance
+        && chunk.provenance.trust_rank() < min_p.trust_rank()
+    {
+        return false;
+    }
+    true
 }
 
 /// Ensures Silver and Gold tables never use `Float16`, `Float32`, or `Float64`.
@@ -1160,6 +1252,9 @@ impl ParquetVectorStore {
         };
 
         for (chunk, vec) in chunks.iter().zip(vectors.iter()) {
+            if collection == VectorCollection::ResponsesAndS3Star {
+                validate_responses_and_s3star_chunk(chunk)?;
+            }
             let mut v_norm = vec.clone();
             if spec.normalized_l2 {
                 l2_normalize(&mut v_norm);
@@ -1243,11 +1338,11 @@ impl ParquetVectorStore {
         }
 
         let cached = self.load_or_build_cached(collection, &manifest)?;
-        let prepared_filter = filter.prepare();
+        let _prepared_filter = filter.prepare();
         let mut filtered_indices: Vec<usize> = Vec::new();
         let mut filtered_items: Vec<HybridSearchItem<'_>> = Vec::new();
         for (idx, rec) in cached.entries.iter().enumerate() {
-            if prepared_filter.matches(&rec.chunk) {
+            if parquet_filter_matches(filter, &rec.chunk) {
                 filtered_indices.push(idx);
                 filtered_items.push(HybridSearchItem {
                     chunk: &rec.chunk,
@@ -1337,6 +1432,9 @@ impl ParquetVectorStore {
 
         let mut by_id: BTreeMap<String, ParquetVectorEntry> = BTreeMap::new();
         for (chunk, vec) in chunks.iter().zip(vectors.iter()) {
+            if collection == VectorCollection::ResponsesAndS3Star {
+                validate_responses_and_s3star_chunk(chunk)?;
+            }
             let mut v_norm = vec.clone();
             if new_spec.normalized_l2 {
                 l2_normalize(&mut v_norm);
@@ -2362,6 +2460,113 @@ mod tests {
                 assert!(hits.iter().all(|h| h.ref_id.starts_with("qd:")));
             }
             other => panic!("esperava 2 Hits Parquet multi-região qd:, obteve {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parquet_vector_enforces_s3star_allowlist_and_pt_accented_filters() {
+        use crate::vector::EmbeddingPort;
+        let dir = std::env::temp_dir().join(format!("capiba_pq_vec_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ParquetVectorStore::new(dir.clone());
+        let emb = crate::vector::DeterministicHashEmbedder::new(256);
+
+        let bad_prefix = SanitizedVectorChunk::from_official_public_text(
+            String::from("bad-1"),
+            String::from("pncp:1234"),
+            capiba_core::sha256::sha256_hex(b"bad-1"),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("saude")),
+            Some(2025),
+            "Texto sem s3star",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap();
+        let bad_vec = emb.embed_batch(&[bad_prefix.text()]).await.unwrap();
+        let err = store
+            .upsert_chunks(
+                VectorCollection::ResponsesAndS3Star,
+                emb.spec(),
+                &[bad_prefix],
+                &bad_vec,
+            )
+            .await
+            .expect_err("must reject non-allowlisted ResponsesAndS3Star prefix");
+        assert!(format!("{err}").contains("allowlist estrita"));
+
+        let unverified = SanitizedVectorChunk::from_official_public_text(
+            String::from("bad-2"),
+            String::from("s3star:recife:1"),
+            capiba_core::sha256::sha256_hex(b"bad-2"),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("saude")),
+            Some(2025),
+            "Lead não verificado",
+            EvidenceProvenanceClass::UnverifiedLead,
+        )
+        .unwrap();
+        let unv_vec = emb.embed_batch(&[unverified.text()]).await.unwrap();
+        store
+            .upsert_chunks(
+                VectorCollection::ResponsesAndS3Star,
+                emb.spec(),
+                &[unverified],
+                &unv_vec,
+            )
+            .await
+            .expect_err("must reject UnverifiedLead in ResponsesAndS3Star");
+
+        let ok_chunk = SanitizedVectorChunk::from_official_public_text(
+            String::from("ok-1"),
+            String::from("s3star:recife:saude:2025"),
+            capiba_core::sha256::sha256_hex(b"ok-1"),
+            Some(String::from("br-pe-recife")),
+            Some(String::from("PE")),
+            Some(String::from("saude")),
+            Some(2025),
+            "Relatório auditado de atenção primária e medicamentos em saúde.",
+            EvidenceProvenanceClass::OfficialPrimary,
+        )
+        .unwrap();
+        let ok_vec = emb.embed_batch(&[ok_chunk.text()]).await.unwrap();
+        store
+            .upsert_chunks(
+                VectorCollection::ResponsesAndS3Star,
+                emb.spec(),
+                &[ok_chunk],
+                &ok_vec,
+            )
+            .await
+            .expect("valid s3star upsert");
+
+        let query = "atenção primária saúde medicamentos";
+        let qv = emb.embed_sync(query);
+        let accented_filter = VectorScopeFilter {
+            policy_domain_code: Some(String::from("Saúde")),
+            min_provenance: Some(EvidenceProvenanceClass::OfficialPrimary),
+            ..VectorScopeFilter::default()
+        };
+        let out = store
+            .hybrid_search(
+                VectorCollection::ResponsesAndS3Star,
+                emb.spec(),
+                query,
+                &qv,
+                &accented_filter,
+                5,
+            )
+            .await
+            .unwrap();
+        match out {
+            HybridRetrievalOutcome::Hits { hits, .. } => {
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].ref_id, "s3star:recife:saude:2025");
+            }
+            other => panic!("esperava Hit com filtro PT acentuado, obteve {other:?}"),
         }
 
         let _ = std::fs::remove_dir_all(&dir);

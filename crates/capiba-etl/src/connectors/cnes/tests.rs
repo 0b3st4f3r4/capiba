@@ -13,7 +13,8 @@ use crate::common::provenance::OfficialFetchOutcome;
 use crate::connectors::test_helpers::setup_axis_b_test_db;
 
 use super::bulk_parse::{
-    classify_cnes_bulk_facility_type, infer_bulk_cnes_sphere, is_valid_cnes_id,
+    CnesMunCapacity, classify_cnes_bulk_facility_type, infer_bulk_cnes_sphere, is_valid_cnes_id,
+    parse_teams_from_zip,
 };
 use super::online::MAX_CNES_DETAIL_REQUESTS_PER_CITY;
 use super::*;
@@ -685,4 +686,53 @@ fn cnes_private_2xxx_gate_anti_sentinel_and_samu_192() {
     assert!(!is_valid_cnes_id("999999999"));
     assert!(!is_valid_cnes_id("NAO INFORMADO"));
     assert!(is_valid_cnes_id("1234567890"));
+}
+
+#[test]
+fn cnes_deduplicates_esf_teams_and_skips_deactivated_rows() {
+    use std::collections::HashMap;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let tmp = std::env::temp_dir().join(format!("capiba_cnes_esf_dedup_{}.zip", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    {
+        let file = std::fs::File::create(&tmp).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("tbEquipe202602.csv", opts).unwrap();
+        zw.write_all(
+            b"CO_UNIDADE;CO_MUNICIPIO;CO_INE;CO_EQUIPE;SEQ_EQUIPE;DT_DESATIVACAO\n\
+              U1;261160;0001234567;EQ1;10;\n\
+              U1;261160;0001234567;EQ2;11;\n\
+              U1;261160;0009999999;EQ9;12;202501\n",
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+
+    let f = std::fs::File::open(&tmp).unwrap();
+    let mut archive = zip::ZipArchive::new(f).unwrap();
+    let mut unit_to_mun = HashMap::new();
+    unit_to_mun.insert(String::from("U1"), String::from("br-pe-recife"));
+    let mun_by_ibge6 = HashMap::new();
+    let mut cap_by_mun = HashMap::new();
+    let mut cap = CnesMunCapacity::default();
+    // Carga horária provisória inserida antes de tbEquipe deve ser substituída, nunca somada em dobro.
+    cap.equipes_hashes.insert(111_u128);
+    cap.equipes_hashes.insert(222_u128);
+    cap_by_mun.insert(String::from("br-pe-recife"), cap);
+
+    parse_teams_from_zip(
+        &mut archive,
+        Some(0),
+        &unit_to_mun,
+        &mun_by_ibge6,
+        "test-salt",
+        &mut cap_by_mun,
+    )
+    .expect("parse teams");
+
+    assert_eq!(cap_by_mun["br-pe-recife"].equipes_hashes.len(), 1);
+    let _ = std::fs::remove_file(&tmp);
 }

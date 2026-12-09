@@ -29,6 +29,20 @@ pub const MTE_LISTA_SUJA_CSV_URL: &str =
 pub const MTE_LISTA_SUJA_SOURCE_CODE: &str = "mte_lista_suja";
 pub const MTE_LISTA_SUJA_SOURCE_NAME: &str =
     "MTE — Cadastro de Empregadores (Lista Suja Oficial, Zero-PII)";
+pub(crate) const MTE_CACHE_TTL_SECS: u64 = 24 * 3600;
+
+fn is_mte_cache_fresh(path: &Path, ttl_secs: u64) -> bool {
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    meta.modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < ttl_secs)
+}
 
 use crate::connectors::axis_c_common::INDICATOR_UPSERT_NONPROVISIONAL_SQL as INDICATOR_UPSERT_SQL;
 
@@ -351,6 +365,15 @@ pub(crate) fn persist_mte_lista_suja_rows_db(
     let mut pj_rows = 0_usize;
     let mut pf_rows = 0_usize;
     let mut unmatched_muns = 0_usize;
+    let mut uf_scoped_rows: HashMap<String, usize> = HashMap::new();
+    let mut uf_unmatched_muns: HashMap<String, usize> = HashMap::new();
+    let mut tid_uf: HashMap<String, String> = HashMap::new();
+    for (uf_name, _) in lookup.keys() {
+        let _ = uf_name;
+    }
+    for ((uf_k, _), tid_v) in &lookup {
+        tid_uf.entry(tid_v.clone()).or_insert_with(|| uf_k.clone());
+    }
 
     for row in rows {
         if let Some(ref req) = norm_uf
@@ -359,6 +382,7 @@ pub(crate) fn persist_mte_lista_suja_rows_db(
             continue;
         }
         scoped_rows += 1;
+        *uf_scoped_rows.entry(row.uf.clone()).or_insert(0) += 1;
         if let Some(ref cnpj) = row.cnpj_14 {
             pj_rows += 1;
             pj_hits.insert(
@@ -381,6 +405,7 @@ pub(crate) fn persist_mte_lista_suja_rows_db(
         });
         let Some(tid) = tid_opt else {
             unmatched_muns += 1;
+            *uf_unmatched_muns.entry(row.uf.clone()).or_insert(0) += 1;
             continue;
         };
         let e = by_tid.entry(tid.clone()).or_default();
@@ -391,7 +416,20 @@ pub(crate) fn persist_mte_lista_suja_rows_db(
         e.workers_rescued += row.workers_rescued;
     }
 
-    let allow_measured_zero = scoped_rows > 0 && unmatched_muns * 10 <= scoped_rows;
+    let allow_measured_zero_global = scoped_rows > 0 && unmatched_muns * 10 <= scoped_rows;
+    let allow_measured_zero_for_tid = |tid: &str| -> bool {
+        if rows.is_empty() {
+            return false;
+        }
+        if let Some(uf) = tid_uf.get(tid) {
+            let uf_scoped = uf_scoped_rows.get(uf).copied().unwrap_or(0);
+            if uf_scoped > 0 {
+                let uf_unmatched = uf_unmatched_muns.get(uf).copied().unwrap_or(0);
+                return uf_unmatched * 10 <= uf_scoped;
+            }
+        }
+        allow_measured_zero_global
+    };
     let now = utc_now_iso();
     let mut muns_ingested = 0_usize;
     let mut muns_zero = 0_usize;
@@ -503,7 +541,7 @@ pub(crate) fn persist_mte_lista_suja_rows_db(
                     &now,
                     &meta,
                 )?;
-            } else if allow_measured_zero {
+            } else if allow_measured_zero_for_tid(tid) {
                 muns_zero += 1;
                 for (key, unit) in [
                     ("mte_lista_suja_empregadores_total", "empregadores"),
@@ -652,7 +690,24 @@ pub async fn sync_mte_lista_suja_db(
     uf_filter: Option<&str>,
     online: bool,
 ) -> StoreResult<MteListaSujaSyncReport> {
-    let cache_dir = source_cache_dir(Path::new("data/raw"), "mte");
+    sync_mte_lista_suja_with_raw_dir_ttl_db(
+        db,
+        Path::new("data/raw"),
+        uf_filter,
+        online,
+        MTE_CACHE_TTL_SECS,
+    )
+    .await
+}
+
+pub(crate) async fn sync_mte_lista_suja_with_raw_dir_ttl_db(
+    db: &CivicSqlDb,
+    raw_dir: &Path,
+    uf_filter: Option<&str>,
+    online: bool,
+    cache_ttl_secs: u64,
+) -> StoreResult<MteListaSujaSyncReport> {
+    let cache_dir = source_cache_dir(raw_dir, "mte");
     let csv_path = cache_dir.join("cadastro_de_empregadores.csv");
 
     if online {
@@ -673,7 +728,8 @@ pub async fn sync_mte_lista_suja_db(
             }
             Err(upstream_err) => {
                 let _ = std::fs::remove_file(&staging_path);
-                if let Ok(bytes) = std::fs::read(&csv_path)
+                if is_mte_cache_fresh(&csv_path, cache_ttl_secs)
+                    && let Ok(bytes) = std::fs::read(&csv_path)
                     && let Ok(rows) = parse_mte_lista_suja_csv(&bytes)
                     && !rows.is_empty()
                 {
@@ -681,7 +737,7 @@ pub async fn sync_mte_lista_suja_db(
                     return persist_mte_lista_suja_rows_db(db, &rows, uf_filter, &sha);
                 }
                 return Ok(mte_unavailable_report(format!(
-                    "Portal MTE indisponível/restrito e sem cache CSV válido em {}: {upstream_err}",
+                    "Portal MTE indisponível/restrito e sem cache CSV válido dentro do TTL ({cache_ttl_secs}s) em {}: {upstream_err}",
                     csv_path.display()
                 )));
             }
@@ -691,6 +747,13 @@ pub async fn sync_mte_lista_suja_db(
     if !csv_path.exists() {
         return Ok(mte_unavailable_report(String::from(
             "Cache local da Lista Suja MTE ausente no modo offline.",
+        )));
+    }
+    if !is_mte_cache_fresh(&csv_path, cache_ttl_secs) {
+        return Ok(mte_unavailable_report(format!(
+            "Cache local {} expirado (TTL={}s); recusado cache eterno em modo offline.",
+            csv_path.display(),
+            cache_ttl_secs
         )));
     }
     let Ok(bytes) = std::fs::read(&csv_path) else {
@@ -886,6 +949,71 @@ mod tests {
             std::fs::read_to_string(&dest).expect("read preserved cache"),
             valid_csv
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mte_enforces_cache_ttl_and_per_uf_local_10pct_guard() {
+        let dir = std::env::temp_dir().join(format!("capiba_mte_ttl_uf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mte_dir = source_cache_dir(&dir, "mte");
+        std::fs::create_dir_all(&mte_dir).unwrap();
+        std::fs::write(
+            mte_dir.join("cadastro_de_empregadores.csv"),
+            "ID;UF;Estabelecimento;CNPJ/CPF;Trabalhadores envolvidos\n1;PE;RUA X, RECIFE/PE;;5\n",
+        )
+        .unwrap();
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+
+        // 1. TTL=0 expirado em modo offline retorna source_unavailable (sem cache eterno)
+        let expired = sync_mte_lista_suja_with_raw_dir_ttl_db(&db, &dir, None, false, 0)
+            .await
+            .expect("ttl check");
+        assert_eq!(expired.status, "source_unavailable");
+        assert!(expired.detail.contains("TTL"));
+
+        // 2. Guarda >10% é local por UF: PE tem 0% não pareado (Olinda = measured_zero),
+        //    enquanto MG tem 50% não pareado (Belo Horizonte = source_unavailable).
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                        ('br-mg', 'br', 'state', 'Minas Gerais', '31', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z'),
+                        ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', '2026-01-01T00:00:00Z'),
+                        ('br-mg-bh', 'br-mg', 'municipality', 'Belo Horizonte', '3106200', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let csv_multi_uf = "\
+ID;UF;Estabelecimento;CNPJ/CPF;Trabalhadores envolvidos
+1;PE;FAZENDA A, RECIFE/PE;;4
+2;MG;DISTRITO DESCONHECIDO NAO MAPEADO/MG;;7
+";
+        let rows = parse_mte_lista_suja_csv(csv_multi_uf.as_bytes()).expect("parse");
+        let rep = persist_mte_lista_suja_rows_db(&db, &rows, None, "sha-local-uf").expect("persist");
+        assert_eq!(rep.municipalities_measured_zero, 1);
+        assert_eq!(rep.municipalities_unavailable, 1);
+
+        let prov_status = |tid: &str| -> String {
+            db.query_opt(
+                "SELECT status FROM territory_data_provenance WHERE territory_id = ?1 AND source_code = 'mte_lista_suja'",
+                &[SqlParam::from(tid)],
+            )
+            .unwrap()
+            .unwrap()
+            .get_string(0)
+            .unwrap()
+        };
+        assert_eq!(prov_status("br-pe-olinda"), "measured_zero");
+        assert_eq!(prov_status("br-mg-bh"), "source_unavailable");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

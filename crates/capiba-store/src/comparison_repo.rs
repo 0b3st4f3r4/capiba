@@ -398,34 +398,47 @@ pub(crate) fn build_extended_state_metric_summaries_with_totals(
             .push((mun_id.clone(), mun_name.clone(), val_i128, *ref_yr));
     }
 
-    let enrich_and_summarize =
-        |raw_map: RawStateBucketsI128| -> HashMap<String, StateMetricSummaryOut> {
-            let mut out = HashMap::new();
-            for (sid, vec) in raw_map {
-                let yrs: Vec<i64> = vec.iter().filter_map(|(_, _, _, y)| *y).collect();
-                let samples: Vec<(String, String, i128, Option<i128>)> = vec
-                    .into_iter()
-                    .map(|(mid, mname, v_x10k, _)| {
-                        let pop = pop_by_mun.get(&mid).copied();
-                        (mid, mname, v_x10k, pop)
-                    })
-                    .collect();
-                let yr_slice = (!yrs.is_empty()).then_some(yrs.as_slice());
-                let total_mun = totals_by_state.get(&sid).copied();
-                if let Some(summary) = summarize_state_metric_i128(&samples, yr_slice, total_mun) {
-                    out.insert(sid, summary);
+    let enrich_and_summarize = |metric_code: &str,
+                              raw_map: RawStateBucketsI128|
+     -> HashMap<String, StateMetricSummaryOut> {
+        let mut out = HashMap::new();
+        if !capiba_core::regional::classify_metric_scale_kind(metric_code).permits_arithmetic_mean()
+        {
+            return out;
+        }
+        let allow_simple_mean =
+            capiba_core::regional::permits_simple_arithmetic_mean(metric_code);
+        for (sid, vec) in raw_map {
+            let yrs: Vec<i64> = vec.iter().filter_map(|(_, _, _, y)| *y).collect();
+            let samples: Vec<(String, String, i128, Option<i128>)> = vec
+                .into_iter()
+                .map(|(mid, mname, v_x10k, _)| {
+                    let pop = pop_by_mun.get(&mid).copied();
+                    (mid, mname, v_x10k, pop)
+                })
+                .collect();
+            let yr_slice = (!yrs.is_empty()).then_some(yrs.as_slice());
+            let total_mun = totals_by_state.get(&sid).copied();
+            if let Some(mut summary) = summarize_state_metric_i128(&samples, yr_slice, total_mun) {
+                if !allow_simple_mean {
+                    // Gini / IDHM are non-additive intensive indices: veto simple arithmetic mean
+                    // while retaining population-weighted mean, median, extremes, and coverage.
+                    summary.unweighted_mean = None;
+                    summary.unweighted_mean_x10000 = None;
                 }
+                out.insert(sid, summary);
             }
-            out
-        };
+        }
+        out
+    };
 
     ExtendedStateMetricSummaries {
-        ideb_early: enrich_and_summarize(ideb_early_raw),
-        ideb_late: enrich_and_summarize(ideb_late_raw),
-        income: enrich_and_summarize(income_raw),
-        gini: enrich_and_summarize(gini_raw),
-        sanitation: enrich_and_summarize(sanitation_raw),
-        infant_mortality: enrich_and_summarize(mortality_raw),
+        ideb_early: enrich_and_summarize("ideb_anos_iniciais", ideb_early_raw),
+        ideb_late: enrich_and_summarize("ideb_anos_finais", ideb_late_raw),
+        income: enrich_and_summarize("renda_domiciliar_per_capita_brl", income_raw),
+        gini: enrich_and_summarize("adh_gini", gini_raw),
+        sanitation: enrich_and_summarize("saneamento_adequado_pct", sanitation_raw),
+        infant_mortality: enrich_and_summarize("taxa_mortalidade_infantil", mortality_raw),
     }
 }
 
@@ -1020,6 +1033,10 @@ pub struct DidLevelEstimateOut {
     pub control_mean_delta_x10000: Option<i64>,
     pub att_x10000: Option<i64>,
     pub att_ppm: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard_error_x10000: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard_error_ppm: Option<i64>,
     pub identified: bool,
 }
 
@@ -1027,6 +1044,10 @@ pub struct DidLevelEstimateOut {
 pub struct DidThreeLevelResult {
     pub territory_id: String,
     pub metric_key: String,
+    #[serde(default)]
+    pub scale_kind: String,
+    #[serde(default)]
+    pub vintages_aligned: bool,
     pub stratum: DidStratumKey,
     pub treated_delta_x10000: i64,
     pub level_1_state: DidLevelEstimateOut,
@@ -1052,14 +1073,17 @@ fn summarize_did_level(
             control_mean_delta_x10000: None,
             att_x10000: None,
             att_ppm: None,
+            standard_error_x10000: None,
+            standard_error_ppm: None,
             identified: false,
         };
     }
-    let n = i128::try_from(controls.len()).unwrap_or(1).max(1);
-    let delta_sum: i128 = controls
+    let ctrl_deltas: Vec<i128> = controls
         .iter()
         .map(|c| c.post_value_x10000.saturating_sub(c.pre_value_x10000))
-        .sum();
+        .collect();
+    let n = i128::try_from(controls.len()).unwrap_or(1).max(1);
+    let delta_sum: i128 = ctrl_deltas.iter().copied().sum();
     let ctrl_mean = round_div_i128(delta_sum, n);
     let att_x10k = treated_delta_x10k.saturating_sub(ctrl_mean);
     let att_ppm = if treated_pre_x10k != 0 {
@@ -1071,6 +1095,21 @@ fn summarize_did_level(
     } else {
         i64::try_from(att_x10k.saturating_mul(100)).ok()
     };
+    let standard_error_x10000 =
+        capiba_core::regional::compute_did_att_and_se_i128(treated_delta_x10k, &ctrl_deltas)
+            .and_then(|(_, se)| se);
+    let standard_error_ppm = standard_error_x10000.and_then(|se| {
+        let se_i128 = i128::from(se);
+        if treated_pre_x10k != 0 {
+            i64::try_from(round_div_i128(
+                se_i128.saturating_mul(COMPARISON_SCALE_PPM),
+                treated_pre_x10k.abs(),
+            ))
+            .ok()
+        } else {
+            i64::try_from(se_i128.saturating_mul(100)).ok()
+        }
+    });
     DidLevelEstimateOut {
         level,
         scope_label,
@@ -1078,6 +1117,8 @@ fn summarize_did_level(
         control_mean_delta_x10000: i64::try_from(ctrl_mean).ok(),
         att_x10000: i64::try_from(att_x10k).ok(),
         att_ppm,
+        standard_error_x10000,
+        standard_error_ppm,
         identified: !controls.is_empty(),
     }
 }
@@ -1092,6 +1133,8 @@ pub fn compute_did_3_level_stratified_i128(
     metric_key: &str,
     observations: &[DidObservationInput],
 ) -> StoreResult<DidThreeLevelResult> {
+    let scale = capiba_core::regional::validate_did_metric_scale(metric_key)
+        .map_err(|msg| StoreError::BadRequest(format!("{msg}: '{metric_key}'")))?;
     let treated = observations
         .iter()
         .find(|o| o.territory_id == treated_territory_id)
@@ -1178,6 +1221,8 @@ pub fn compute_did_3_level_stratified_i128(
     Ok(DidThreeLevelResult {
         territory_id: String::from(treated_territory_id),
         metric_key: String::from(metric_key),
+        scale_kind: format!("{scale:?}"),
+        vintages_aligned: true,
         stratum: DidStratumKey {
             population_size_tier: String::from(pop_tier),
             rcl_per_capita_tier: String::from(rcl_tier),
@@ -1193,7 +1238,7 @@ pub fn compute_did_3_level_stratified_i128(
 }
 
 /// Evaluates 3-level DiD stratified by `(population_size_tier, rcl_per_capita_tier)` directly
-/// from SQLite `territory_indicators` for `metric_key` between `pre_year` and `post_year`.
+/// from SQLite `territory_indicators` for `metric_key` strictly matching `pre_year` and `post_year`.
 #[cfg(feature = "sqlite")]
 pub fn evaluate_did_3_level_for_municipality(
     conn: &Connection,
@@ -1203,18 +1248,29 @@ pub fn evaluate_did_3_level_for_municipality(
     post_year: i64,
     treated_territory_ids: &[String],
 ) -> StoreResult<DidThreeLevelResult> {
-    let mut stmt = conn.prepare(
+    let _ = capiba_core::regional::validate_did_metric_scale(metric_key)
+        .map_err(|msg| StoreError::BadRequest(format!("{msg}: '{metric_key}'")))?;
+    let codd_filter = if crate::territory_repo::sqlite_territory_indicators_has_codd_tag(conn) {
+        " AND COALESCE(ti.codd_tag, 0) = 0"
+    } else {
+        ""
+    };
+    let sql = format!(
         "SELECT m.id, COALESCE(m.metadata_json, ''), COALESCE(m.parent_id, ''),
                 ti.metric_key, ti.reference_year, ti.metric_value_x10000
          FROM territories m
          JOIN territory_indicators ti ON ti.territory_id = m.id
          WHERE m.level = 'municipality'
-           AND ti.metric_key IN ('populacao_total', 'capag_rcl_brl', ?1)
-           AND ti.reference_year <= ?2
-         ORDER BY m.id ASC, ti.metric_key ASC, ti.reference_year DESC, ti.updated_at DESC, ti.id DESC",
-    )?;
+           AND (
+               ti.metric_key IN ('populacao_total', 'capag_rcl_brl')
+               OR (ti.metric_key = ?1 AND ti.reference_year IN (?2, ?3))
+           )
+           AND ti.reference_year <= ?3{codd_filter}
+         ORDER BY m.id ASC, ti.metric_key ASC, ti.reference_year DESC, ti.updated_at DESC, ti.id DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let raw_rows: Vec<(String, String, String, String, i64, i64)> = stmt
-        .query_map(rusqlite::params![metric_key, post_year], |r| {
+        .query_map(rusqlite::params![metric_key, pre_year, post_year], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -1269,10 +1325,10 @@ pub(crate) fn assemble_did_observations_from_rows(
         } else if key == "capag_rcl_brl" && acc.rcl_cents.is_none() && val_i128 > 0 {
             acc.rcl_cents = Some(round_div_i128(val_i128, 100));
         } else if key == metric_key {
-            if *ref_year <= pre_year && acc.pre_val.is_none() {
+            // Strict vintage alignment: only exact `pre_year` and `post_year` safras enter DiD.
+            if *ref_year == pre_year && acc.pre_val.is_none() {
                 acc.pre_val = Some(val_i128);
-            }
-            if *ref_year <= post_year && *ref_year > pre_year && acc.post_val.is_none() {
+            } else if *ref_year == post_year && acc.post_val.is_none() {
                 acc.post_val = Some(val_i128);
             }
         }
@@ -1409,8 +1465,13 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
     }
 
     // 4. Means, medians, min..max extremes, vintages, and population-weighted mean per state (`DEC-015`, `Cap. 39`)
+    let codd_filter = if crate::territory_repo::sqlite_territory_indicators_has_codd_tag(conn) {
+        " AND COALESCE(codd_tag, 0) = 0"
+    } else {
+        ""
+    };
     let indicator_rows: Vec<(String, String, String, String, i64, Option<i64>)> = {
-        let mut s = conn.prepare(
+        let sql = format!(
             "SELECT m.parent_id, m.id, m.name, ranked.metric_key, ranked.metric_value_x10000, ranked.reference_year
              FROM (
                  SELECT territory_id, metric_key, metric_value_x10000, reference_year,
@@ -1422,11 +1483,12 @@ pub fn get_states_overview(conn: &Connection) -> StoreResult<Vec<StateOverviewOu
                  WHERE metric_key IN (
                      'ideb_anos_iniciais', 'ideb_anos_finais', 'renda_domiciliar_per_capita_brl',
                      'populacao_total', 'adh_gini', 'saneamento_adequado_pct', 'taxa_mortalidade_infantil'
-                 )
+                 ){codd_filter}
              ) ranked
              JOIN territories m ON m.id = ranked.territory_id AND m.level = 'municipality'
-             WHERE ranked.rn = 1 AND m.parent_id IS NOT NULL",
-        )?;
+             WHERE ranked.rn = 1 AND m.parent_id IS NOT NULL"
+        );
+        let mut s = conn.prepare(&sql)?;
         let rows: Vec<_> = s
             .query_map([], |r| {
                 Ok((
@@ -1726,5 +1788,136 @@ mod tests {
         // Selects L3 because L3 is the finest level with >= 3 stratum-matched controls
         assert_eq!(res.selected_level, Some(3));
         assert_eq!(res.selected_att_x10000, Some(8_000));
+        assert_eq!(res.scale_kind, "IntervalScale");
+        assert!(res.vintages_aligned);
+        assert_eq!(res.level_1_state.standard_error_x10000, None);
+        // L3 deltas: {4000, 6000, 2000} -> mean = 4000 -> SE = sqrt((0 + 2000^2 + 2000^2)/(3*2)) = sqrt(1_333_333) = 1154
+        assert_eq!(res.level_3_national.standard_error_x10000, Some(1_154));
+
+        // Typed ScaleKind gate: reject ordinal/nominal DiD
+        assert!(compute_did_3_level_stratified_i128("m-treated", "capag", &obs).is_err());
+        assert!(compute_did_3_level_stratified_i128("m-treated", "infodengue", &obs).is_err());
+        assert!(compute_did_3_level_stratified_i128("m-treated", "bioma", &obs).is_err());
+    }
+
+    #[test]
+    fn extended_state_summary_vetoes_simple_mean_of_gini_and_aligns_did_vintages() {
+        let rows = vec![
+            (
+                String::from("br-pe"),
+                String::from("m1"),
+                String::from("M1"),
+                String::from("populacao_total"),
+                1_000_000_000, // 100k hab
+                Some(2022),
+            ),
+            (
+                String::from("br-pe"),
+                String::from("m2"),
+                String::from("M2"),
+                String::from("populacao_total"),
+                100_000_000, // 10k hab
+                Some(2022),
+            ),
+            (
+                String::from("br-pe"),
+                String::from("m1"),
+                String::from("M1"),
+                String::from("adh_gini"),
+                5_000,
+                Some(2010),
+            ),
+            (
+                String::from("br-pe"),
+                String::from("m2"),
+                String::from("M2"),
+                String::from("adh_gini"),
+                6_000,
+                Some(2010),
+            ),
+        ];
+        let ext = build_extended_state_metric_summaries_with_totals(&rows, &HashMap::new());
+        let pe_gini = ext.gini.get("br-pe").expect("gini summary");
+        assert_eq!(pe_gini.unweighted_mean, None);
+        assert_eq!(pe_gini.unweighted_mean_x10000, None);
+        assert!(pe_gini.population_weighted_mean.is_some());
+
+        // Vintage alignment: peer with unaligned year (2010/2021) MUST NOT enter 2022->2024 DiD
+        let raw_rows = vec![
+            (
+                String::from("m-tr"),
+                String::from(r#"{"uf":"PE"}"#),
+                String::from("br-pe"),
+                String::from("populacao_total"),
+                2022,
+                500_000_000,
+            ),
+            (
+                String::from("m-tr"),
+                String::from(r#"{"uf":"PE"}"#),
+                String::from("br-pe"),
+                String::from("capag_rcl_brl"),
+                2024,
+                2_000_000_000_000,
+            ),
+            (
+                String::from("m-tr"),
+                String::from(r#"{"uf":"PE"}"#),
+                String::from("br-pe"),
+                String::from("saneamento_adequado_pct"),
+                2022,
+                400_000,
+            ),
+            (
+                String::from("m-tr"),
+                String::from(r#"{"uf":"PE"}"#),
+                String::from("br-pe"),
+                String::from("saneamento_adequado_pct"),
+                2024,
+                550_000,
+            ),
+            (
+                String::from("m-misaligned"),
+                String::from(r#"{"uf":"PE"}"#),
+                String::from("br-pe"),
+                String::from("populacao_total"),
+                2022,
+                500_000_000,
+            ),
+            (
+                String::from("m-misaligned"),
+                String::from(r#"{"uf":"PE"}"#),
+                String::from("br-pe"),
+                String::from("capag_rcl_brl"),
+                2024,
+                2_000_000_000_000,
+            ),
+            (
+                String::from("m-misaligned"),
+                String::from(r#"{"uf":"PE"}"#),
+                String::from("br-pe"),
+                String::from("saneamento_adequado_pct"),
+                2010, // wrong pre vintage!
+                300_000,
+            ),
+            (
+                String::from("m-misaligned"),
+                String::from(r#"{"uf":"PE"}"#),
+                String::from("br-pe"),
+                String::from("saneamento_adequado_pct"),
+                2024,
+                700_000,
+            ),
+        ];
+        let obs = assemble_did_observations_from_rows(
+            "m-tr",
+            "saneamento_adequado_pct",
+            2022,
+            2024,
+            &[],
+            &raw_rows,
+        );
+        assert_eq!(obs.len(), 1);
+        assert_eq!(obs[0].territory_id, "m-tr");
     }
 }

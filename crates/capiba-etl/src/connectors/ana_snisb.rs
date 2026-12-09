@@ -32,10 +32,11 @@ pub const ANA_SNISB_SOURCE_NAME: &str = "ANA / SNIRH — SNISB Barragens";
 pub const ANA_SNISB_SOURCE_CODE: &str = "ana_snisb_barragens";
 const SNISB_PAGE_SIZE: usize = 1000;
 const SNISB_MAX_PAGES: usize = 60;
+pub(crate) const ANA_SNISB_CACHE_TTL_SECS: u64 = 24 * 3600;
 
 use crate::connectors::axis_c_common::INDICATOR_UPSERT_NONPROVISIONAL_SQL as INDICATOR_UPSERT_SQL;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SnisbDamRecord {
     pub uf: String,
     pub municipality_name: String,
@@ -45,12 +46,34 @@ pub struct SnisbDamRecord {
     pub possui_psb: bool,
     pub possui_pae: bool,
     pub autuada: bool,
+    #[serde(default)]
+    pub codigo_snisb: Option<String>,
+    #[serde(default)]
+    pub nome_barragem: Option<String>,
+    #[serde(default)]
+    pub latitude: Option<f64>,
+    #[serde(default)]
+    pub longitude: Option<f64>,
+}
+
+impl SnisbDamRecord {
+    /// Returns `true` when the dam triggers an effective safety veto under PNSB (Lei 12.334/2010):
+    /// high CRI & high DPA together, high DPA lacking PAE, PNSB-regulated lacking PSB, or sanctioned (`autuada`).
+    #[must_use]
+    pub const fn has_effective_veto(&self) -> bool {
+        (self.cri_alto && self.dpa_alto)
+            || (self.dpa_alto && !self.possui_pae)
+            || (self.regulada_pnsb && !self.possui_psb)
+            || self.autuada
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SnisbCachedDump {
     pub expected_total: Option<usize>,
     pub is_truncated: bool,
+    #[serde(default)]
+    pub cached_at_epoch_secs: Option<u64>,
     pub dams: Vec<SnisbDamRecord>,
 }
 
@@ -60,9 +83,11 @@ struct SnisbMunAgg {
     pnsb: usize,
     cri_alto: usize,
     dpa_alto: usize,
+    cri_dpa_alto: usize,
     sem_pae_dpa_alto: usize,
     sem_psb_pnsb: usize,
     autuadas: usize,
+    veto_efetivo_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +129,38 @@ fn is_excluded(val: Option<&Value>) -> bool {
     }
 }
 
+fn extract_snisb_geometry(feature: &Value) -> (Option<f64>, Option<f64>) {
+    let Some(geom) = feature.get("geometry") else {
+        return (None, None);
+    };
+    let lon = geom.get("x").and_then(Value::as_f64);
+    let lat = geom.get("y").and_then(Value::as_f64);
+    match (lat, lon) {
+        (Some(la), Some(lo))
+            if la.is_finite()
+                && lo.is_finite()
+                && (-35.0..=6.0).contains(&la)
+                && (-75.0..=-32.0).contains(&lo) =>
+        {
+            (Some(la), Some(lo))
+        }
+        _ => (None, None),
+    }
+}
+
+fn snisb_str_attr(attrs: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| {
+        attrs.get(*k).and_then(|v| match v {
+            Value::String(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            }
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+    })
+}
+
 /// Faz parsing de uma página ArcGIS JSON do SNISB, ignorando registros `ORG_IC_EXCLUIDO = 1`.
 pub(crate) fn parse_snisb_arcgis_page(raw_bytes: &[u8]) -> Result<(Vec<SnisbDamRecord>, bool), String> {
     let val: Value = serde_json::from_slice(raw_bytes)
@@ -140,6 +197,7 @@ pub(crate) fn parse_snisb_arcgis_page(raw_bytes: &[u8]) -> Result<(Vec<SnisbDamR
         if uf.len() != 2 || mun.is_empty() {
             continue;
         }
+        let (latitude, longitude) = extract_snisb_geometry(f);
         out.push(SnisbDamRecord {
             uf,
             municipality_name: mun.to_owned(),
@@ -149,6 +207,10 @@ pub(crate) fn parse_snisb_arcgis_page(raw_bytes: &[u8]) -> Result<(Vec<SnisbDamR
             possui_psb: is_truthy_sim(attrs.get("POSSUI_PLANO_SEGURANCA")),
             possui_pae: is_truthy_sim(attrs.get("POSSUI_PAE")),
             autuada: is_truthy_sim(attrs.get("BARRAGEM_AUTUADA")),
+            codigo_snisb: snisb_str_attr(attrs, &["CODIGO_SNISB", "OBJECTID"]),
+            nome_barragem: snisb_str_attr(attrs, &["NOME_BARRAGEM", "NOM_BARRAGEM"]),
+            latitude,
+            longitude,
         });
     }
     Ok((out, exceeded))
@@ -246,8 +308,14 @@ pub(crate) fn persist_snisb_dump_db(
                 e.sem_pae_dpa_alto += 1;
             }
         }
+        if dam.cri_alto && dam.dpa_alto {
+            e.cri_dpa_alto += 1;
+        }
         if dam.autuada {
             e.autuadas += 1;
+        }
+        if dam.has_effective_veto() {
+            e.veto_efetivo_count += 1;
         }
     }
 
@@ -262,14 +330,18 @@ pub(crate) fn persist_snisb_dump_db(
         for tid in &scoped_tids {
             if let Some(agg) = by_tid.get(tid) {
                 muns_ingested += 1;
-                for (key, val) in [
-                    ("snisb_barragens_total", agg.total),
-                    ("snisb_barragens_pnsb_count", agg.pnsb),
-                    ("snisb_barragens_cri_alto_count", agg.cri_alto),
-                    ("snisb_barragens_dpa_alto_count", agg.dpa_alto),
-                    ("snisb_barragens_sem_pae_dpa_alto_count", agg.sem_pae_dpa_alto),
-                    ("snisb_barragens_sem_psb_pnsb_count", agg.sem_psb_pnsb),
-                    ("snisb_barragens_autuadas_count", agg.autuadas),
+                let veto_flag = usize::from(agg.veto_efetivo_count > 0);
+                for (key, val, unit) in [
+                    ("snisb_barragens_total", agg.total, "barragens"),
+                    ("snisb_barragens_pnsb_count", agg.pnsb, "barragens"),
+                    ("snisb_barragens_cri_alto_count", agg.cri_alto, "barragens"),
+                    ("snisb_barragens_dpa_alto_count", agg.dpa_alto, "barragens"),
+                    ("snisb_barragens_cri_dpa_alto_count", agg.cri_dpa_alto, "barragens"),
+                    ("snisb_barragens_sem_pae_dpa_alto_count", agg.sem_pae_dpa_alto, "barragens"),
+                    ("snisb_barragens_sem_psb_pnsb_count", agg.sem_psb_pnsb, "barragens"),
+                    ("snisb_barragens_autuadas_count", agg.autuadas, "barragens"),
+                    ("snisb_barragens_veto_efetivo_count", agg.veto_efetivo_count, "barragens"),
+                    ("snisb_barragens_veto_efetivo_flag", veto_flag, "flag_0_1"),
                 ] {
                     if let Some(scaled) = checked_scale_metric_x10000(val as f64) {
                         tx.execute(
@@ -278,7 +350,7 @@ pub(crate) fn persist_snisb_dump_db(
                                 SqlParam::from(tid),
                                 SqlParam::from(key),
                                 SqlParam::Int(scaled),
-                                SqlParam::from("barragens"),
+                                SqlParam::from(unit),
                                 SqlParam::Int(ref_year),
                                 SqlParam::from(ANA_SNISB_SOURCE_NAME),
                                 SqlParam::from(ANA_SNISB_QUERY_URL),
@@ -308,35 +380,42 @@ pub(crate) fn persist_snisb_dump_db(
                     Some(ANA_SNISB_QUERY_URL),
                     Some(payload_sha256),
                     &format!(
-                        "SNISB: {} barragens ({} PNSB, {} CRI alto, {} DPA alto, {} sem PAE, {} autuadas).",
+                        "SNISB: {} barragens ({} PNSB, {} CRI alto, {} DPA alto, {} sem PAE, {} autuadas, veto_efetivo={}).",
                         agg.total,
                         agg.pnsb,
                         agg.cri_alto,
                         agg.dpa_alto,
                         agg.sem_pae_dpa_alto,
-                        agg.autuadas
+                        agg.autuadas,
+                        agg.veto_efetivo_count
                     ),
                     &now,
                     &meta,
                 )?;
             } else if allow_measured_zero {
                 muns_zero += 1;
-                if let Some(scaled) = checked_scale_metric_x10000(0.0) {
-                    tx.execute(
-                        INDICATOR_UPSERT_SQL,
-                        &[
-                            SqlParam::from(tid),
-                            SqlParam::from("snisb_barragens_total"),
-                            SqlParam::Int(scaled),
-                            SqlParam::from("barragens"),
-                            SqlParam::Int(ref_year),
-                            SqlParam::from(ANA_SNISB_SOURCE_NAME),
-                            SqlParam::from(ANA_SNISB_QUERY_URL),
-                            SqlParam::from(&yr_str),
-                            SqlParam::from(&now),
-                        ],
-                    )?;
-                    indicators_upserted += 1;
+                for (key, unit) in [
+                    ("snisb_barragens_total", "barragens"),
+                    ("snisb_barragens_veto_efetivo_count", "barragens"),
+                    ("snisb_barragens_veto_efetivo_flag", "flag_0_1"),
+                ] {
+                    if let Some(scaled) = checked_scale_metric_x10000(0.0) {
+                        tx.execute(
+                            INDICATOR_UPSERT_SQL,
+                            &[
+                                SqlParam::from(tid),
+                                SqlParam::from(key),
+                                SqlParam::Int(scaled),
+                                SqlParam::from(unit),
+                                SqlParam::Int(ref_year),
+                                SqlParam::from(ANA_SNISB_SOURCE_NAME),
+                                SqlParam::from(ANA_SNISB_QUERY_URL),
+                                SqlParam::from(&yr_str),
+                                SqlParam::from(&now),
+                            ],
+                        )?;
+                        indicators_upserted += 1;
+                    }
                 }
                 let meta = ProvenanceMeta {
                     source_total_records: Some(dump.dams.len() as i64),
@@ -421,20 +500,60 @@ pub(crate) fn persist_snisb_dump_db(
     Ok((muns_ingested, muns_zero, indicators_upserted, unmatched))
 }
 
+pub(crate) fn snisb_page_query_url(offset: usize) -> String {
+    let out_fields = "OBJECTID,CODIGO_SNISB,NOME_BARRAGEM,ING_SG_UFMUNICIPIO,ING_NM_MUNICIPIO,REGULADA_PELO_PNSB,CATEGORIA_RISCO,DANO_POTENCIAL,POSSUI_PLANO_SEGURANCA,POSSUI_PAE,BARRAGEM_AUTUADA,ORG_IC_EXCLUIDO";
+    format!(
+        "{ANA_SNISB_QUERY_URL}?where=1%3D1&outFields={out_fields}&returnGeometry=true&outSR=4326&resultRecordCount={SNISB_PAGE_SIZE}&resultOffset={offset}&f=json"
+    )
+}
+
+fn is_snisb_cache_fresh(path: &Path, dump: &SnisbCachedDump, ttl_secs: u64) -> bool {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Some(cached_at) = dump.cached_at_epoch_secs {
+        return now_secs.saturating_sub(cached_at) < ttl_secs;
+    }
+    path.metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age.as_secs() < ttl_secs)
+}
+
 /// Sincroniza barragens do SNISB/ANA (`portal1.snirh.gov.br`, cache em `data/raw/ana_snisb/snisb_barragens.json`).
 pub async fn sync_ana_snisb_db(
     db: &CivicSqlDb,
     uf_filter: Option<&str>,
     online: bool,
 ) -> StoreResult<AnaSnisbSyncReport> {
-    sync_ana_snisb_with_raw_dir_db(db, Path::new("data/raw"), uf_filter, online).await
+    sync_ana_snisb_with_raw_dir_ttl_db(
+        db,
+        Path::new("data/raw"),
+        uf_filter,
+        online,
+        ANA_SNISB_CACHE_TTL_SECS,
+    )
+    .await
 }
 
+#[allow(dead_code)]
 pub(crate) async fn sync_ana_snisb_with_raw_dir_db(
     db: &CivicSqlDb,
     raw_dir: &Path,
     uf_filter: Option<&str>,
     online: bool,
+) -> StoreResult<AnaSnisbSyncReport> {
+    sync_ana_snisb_with_raw_dir_ttl_db(db, raw_dir, uf_filter, online, ANA_SNISB_CACHE_TTL_SECS)
+        .await
+}
+
+pub(crate) async fn sync_ana_snisb_with_raw_dir_ttl_db(
+    db: &CivicSqlDb,
+    raw_dir: &Path,
+    uf_filter: Option<&str>,
+    online: bool,
+    cache_ttl_secs: u64,
 ) -> StoreResult<AnaSnisbSyncReport> {
     db.init_schema()?;
     let cache_dir = source_cache_dir(raw_dir, "ana_snisb");
@@ -447,6 +566,7 @@ pub(crate) async fn sync_ana_snisb_with_raw_dir_db(
         && let Ok(bytes) = std::fs::read(&cache_path)
         && let Ok(parsed) = serde_json::from_slice::<SnisbCachedDump>(&bytes)
         && !parsed.dams.is_empty()
+        && is_snisb_cache_fresh(&cache_path, &parsed, cache_ttl_secs)
     {
         let h = sha256_file(&cache_path).unwrap_or_else(|_| sha256_hex(&bytes));
         (parsed, h)
@@ -464,12 +584,9 @@ pub(crate) async fn sync_ana_snisb_with_raw_dir_db(
 
         let mut dams = Vec::new();
         let mut is_truncated = false;
-        let out_fields = "ING_SG_UFMUNICIPIO,ING_NM_MUNICIPIO,REGULADA_PELO_PNSB,CATEGORIA_RISCO,DANO_POTENCIAL,POSSUI_PLANO_SEGURANCA,POSSUI_PAE,BARRAGEM_AUTUADA,ORG_IC_EXCLUIDO";
         for page_idx in 0..SNISB_MAX_PAGES {
             let offset = page_idx * SNISB_PAGE_SIZE;
-            let page_url = format!(
-                "{ANA_SNISB_QUERY_URL}?where=1%3D1&outFields={out_fields}&returnGeometry=false&resultRecordCount={SNISB_PAGE_SIZE}&resultOffset={offset}&f=json"
-            );
+            let page_url = snisb_page_query_url(offset);
             let Ok((st, bytes)) = get_bytes_with_retry(&client, &page_url, &[], 2).await else {
                 if page_idx == 0 {
                     return Ok(AnaSnisbSyncReport {
@@ -543,9 +660,14 @@ pub(crate) async fn sync_ana_snisb_with_raw_dir_db(
             });
         }
 
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .ok();
         let d = SnisbCachedDump {
             expected_total,
             is_truncated,
+            cached_at_epoch_secs: now_epoch,
             dams,
         };
         let encoded = serde_json::to_vec(&d).unwrap_or_default();
@@ -653,6 +775,7 @@ mod tests {
         let trunc_dump = SnisbCachedDump {
             expected_total: Some(28059),
             is_truncated: true,
+            cached_at_epoch_secs: None,
             dams: recs.clone(),
         };
         let (ing, zero, _ind, _unm) =
@@ -674,6 +797,7 @@ mod tests {
         let full_dump = SnisbCachedDump {
             expected_total: Some(1),
             is_truncated: false,
+            cached_at_epoch_secs: None,
             dams: recs,
         };
         let (ing2, zero2, _ind2, _unm2) =
@@ -700,5 +824,91 @@ mod tests {
             .get_i64(0)
             .unwrap();
         assert_eq!(car_sem_pae, 10_000);
+    }
+
+    #[tokio::test]
+    async fn snisb_requests_geometry_emits_effective_veto_flags_and_enforces_cache_ttl() {
+        let query_url = snisb_page_query_url(0);
+        assert!(query_url.contains("returnGeometry=true"));
+        assert!(query_url.contains("outSR=4326"));
+        assert!(query_url.contains("CODIGO_SNISB"));
+
+        let arcgis_json = r#"{
+            "exceededTransferLimit": false,
+            "features": [{
+                "attributes": {
+                    "OBJECTID": 42,
+                    "CODIGO_SNISB": "SNISB-42",
+                    "NOME_BARRAGEM": "Barragem Jucazinho",
+                    "ING_SG_UFMUNICIPIO": "PE",
+                    "ING_NM_MUNICIPIO": "Caruaru",
+                    "REGULADA_PELO_PNSB": "Sim",
+                    "CATEGORIA_RISCO": "Alto",
+                    "DANO_POTENCIAL": "Alto",
+                    "POSSUI_PLANO_SEGURANCA": "Não",
+                    "POSSUI_PAE": "Não",
+                    "BARRAGEM_AUTUADA": "Sim",
+                    "ORG_IC_EXCLUIDO": 0
+                },
+                "geometry": { "x": -35.75, "y": -8.28 }
+            }]
+        }"#
+        .as_bytes();
+        let (dams, exceeded) = parse_snisb_arcgis_page(arcgis_json).expect("parse arcgis");
+        assert!(!exceeded);
+        assert_eq!(dams.len(), 1);
+        assert_eq!(dams[0].latitude, Some(-8.28));
+        assert_eq!(dams[0].longitude, Some(-35.75));
+        assert!(dams[0].has_effective_veto());
+
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        let now = utc_now_iso();
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, ?1),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', ?1),
+                        ('br-pe-caruaru', 'br-pe', 'municipality', 'Caruaru', '2604106', ?1)",
+                &[SqlParam::from(&now)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let dump = SnisbCachedDump {
+            expected_total: Some(1),
+            is_truncated: false,
+            cached_at_epoch_secs: Some(1), // Timestamp expirado (< now - ttl)
+            dams,
+        };
+        persist_snisb_dump_db(&db, &dump, Some("PE"), "sha-veto", 2026).expect("persist");
+        let veto_flag: i64 = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-caruaru' AND metric_key = 'snisb_barragens_veto_efetivo_flag'",
+                &[],
+            )
+            .unwrap()
+            .unwrap()
+            .get_i64(0)
+            .unwrap();
+        assert_eq!(veto_flag, 10_000);
+
+        let tmp = std::env::temp_dir().join(format!("capiba_snisb_ttl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snisb_dir = source_cache_dir(&tmp, "ana_snisb");
+        std::fs::create_dir_all(&snisb_dir).unwrap();
+        std::fs::write(
+            snisb_dir.join("snisb_barragens.json"),
+            serde_json::to_vec(&dump).unwrap(),
+        )
+        .unwrap();
+        let expired_rep =
+            sync_ana_snisb_with_raw_dir_ttl_db(&db, &tmp, Some("PE"), false, 60)
+                .await
+                .expect("offline expired ttl");
+        assert_eq!(expired_rep.status, "source_unavailable");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

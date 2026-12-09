@@ -12,6 +12,7 @@ use std::path::Path;
 use capiba_core::capital::{DEFAULT_S3STAR_SPOT_CHECK_RATE_PPM, is_s3star_random_spot_check};
 use capiba_core::sha256::sha256_hex;
 use capiba_stoch::core::SCALE;
+use capiba_stoch::math::{Interval, integer_root, moulton_cluster_deff, widen_before_seal};
 use capiba_store::ledger_repo::utc_now_iso;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,12 @@ pub const DEFAULT_SPOT_CHECK_RATE_PPM: i64 = DEFAULT_S3STAR_SPOT_CHECK_RATE_PPM;
 /// Minimum quorum for descriptive bunching snapshot (`DEC-071`, reducing false positives under H0 from 18.75% at n=5 to 5.77% at n=20).
 pub const BUNCHING_MIN_QUORUM: usize = 20;
 pub const BUNCHING_ALERT_SHARE_PPM: i64 = 700_000;
+/// Full Brazilian municipal testing family (`M = 5,571`) for e-BH FDR multiplicity control.
+pub const NATIONAL_MUNICIPALITY_UNIVERSE: usize = 5_571;
+/// Conservative intraclass correlation (`rho_cl = 0.10`) for Moulton contractor-cluster DEFF.
+pub const MOULTON_DEFAULT_ICC_PPM: i64 = 100_000;
+/// Benjamini-Hochberg / e-BH FDR target level (`alpha = 0.05`).
+pub const EBH_ALPHA_PPM: i64 = 50_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractDiagnosticInput {
@@ -69,6 +76,16 @@ pub struct TerritorialBunchingEntry {
     pub just_above_n: usize,
     pub just_below_share_ppm: i64,
     pub bunching_alert: bool,
+    #[serde(default)]
+    pub moulton_deff_ppm: i64,
+    #[serde(default)]
+    pub widened_lo_ppm: i64,
+    #[serde(default)]
+    pub widened_hi_ppm: i64,
+    #[serde(default)]
+    pub e_value_ppm: i64,
+    #[serde(default)]
+    pub ebh_rejected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +111,18 @@ pub struct ThresholdBunchingReport {
     pub alerted_territories_n: usize,
     #[serde(default)]
     pub multiplicity_warning: bool,
+    #[serde(default)]
+    pub moulton_deff_ppm: i64,
+    #[serde(default)]
+    pub widened_lo_ppm: Option<i64>,
+    #[serde(default)]
+    pub widened_hi_ppm: Option<i64>,
+    #[serde(default)]
+    pub ebh_universe_n: usize,
+    #[serde(default)]
+    pub ebh_alpha_ppm: i64,
+    #[serde(default)]
+    pub ebh_rejected_n: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,7 +471,65 @@ pub fn detect_cross_unit_domain_watches(
     watches
 }
 
-/// Descriptive bunching ratio snapshot in `[80%, 100%)` vs `[100%, 120%]` of the S3* threshold (`DEC-036(a)`, `DEC-076`: not an anytime-valid sequential test).
+fn compute_moulton_widened_interval(
+    share_ppm: i64,
+    band_n: usize,
+    cluster_sizes: &[u64],
+) -> (i64, i64, i64) {
+    let deff_ppm = if cluster_sizes.is_empty() {
+        SCALE
+    } else {
+        moulton_cluster_deff(cluster_sizes, MOULTON_DEFAULT_ICC_PPM).unwrap_or(SCALE)
+    };
+    let n = i128::try_from(band_n.max(1)).unwrap_or(1);
+    let p = i128::from(share_ppm.clamp(0, SCALE));
+    let var_num = p.saturating_mul(i128::from(SCALE).saturating_sub(p));
+    let var_ppm2 = var_num / n;
+    let se_ppm = integer_root(var_ppm2).unwrap_or(0);
+    // Conservative 2-sigma baseline half-width widened by Moulton contractor-cluster DEFF.
+    let raw_hw = se_ppm.saturating_mul(2).clamp(1, i128::from(SCALE));
+    let raw_lo = (i128::from(share_ppm) - raw_hw).max(0) as i64;
+    let raw_hi = (i128::from(share_ppm) + raw_hw).min(i128::from(SCALE)) as i64;
+    let widened = Interval::new(raw_lo, raw_hi)
+        .and_then(|iv| widen_before_seal(iv, 0, deff_ppm, 0))
+        .unwrap_or(Interval {
+            lo: raw_lo,
+            hi: raw_hi,
+        });
+    (deff_ppm, widened.lo.max(0), widened.hi.min(SCALE))
+}
+
+/// Exact integer DEFF-adjusted binomial likelihood-ratio e-value in ppm (`p1 = 0.7` vs `H0: p <= 0.5`).
+fn compute_deff_adjusted_bunching_e_value_ppm(
+    below: usize,
+    above: usize,
+    moulton_deff_ppm: i64,
+) -> i64 {
+    let band_n = below.saturating_add(above);
+    if band_n == 0 || below <= above {
+        return 0;
+    }
+    let deff = i128::from(moulton_deff_ppm.max(SCALE));
+    let scale = i128::from(SCALE);
+    let k_eff = ((i128::try_from(below).unwrap_or(0) * scale) / deff).max(0) as usize;
+    let n_eff = ((i128::try_from(band_n).unwrap_or(0) * scale + deff - 1) / deff).max(k_eff as i128)
+        as usize;
+    let a_eff = n_eff.saturating_sub(k_eff);
+
+    let cap = i128::from(i64::MAX / 4);
+    let mut e_ppm: i128 = scale;
+    for _ in 0..k_eff {
+        e_ppm = (e_ppm.saturating_mul(7) / 5).min(cap);
+    }
+    for _ in 0..a_eff {
+        e_ppm = e_ppm.saturating_mul(3) / 5;
+    }
+    i64::try_from(e_ppm.clamp(0, i128::from(i64::MAX))).unwrap_or(i64::MAX)
+}
+
+/// Descriptive bunching ratio snapshot in `[80%, 100%)` vs `[100%, 120%]` of the S3* threshold
+/// (`DEC-036(a)`, `DEC-076`), coupled with Moulton cluster DEFF, `widen_before_seal`, and
+/// exact `e-BH` FDR control across the `5,571`-municipality national testing family.
 #[must_use]
 pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> ThresholdBunchingReport {
     let mut just_below_n = 0_usize;
@@ -450,8 +537,10 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
     let mut distinct_territories: BTreeSet<&str> = BTreeSet::new();
     let mut distinct_contractors: BTreeSet<&str> = BTreeSet::new();
     let mut by_territory: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    let mut by_territory_contractor: BTreeMap<&str, BTreeMap<String, u64>> = BTreeMap::new();
+    let mut global_contractor_clusters: BTreeMap<String, u64> = BTreeMap::new();
 
-    for c in contracts {
+    for (idx, c) in contracts.iter().enumerate() {
         if c.total_value_cents <= 0 || c.silence_threshold_cents <= 0 {
             continue;
         }
@@ -473,11 +562,20 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
             false
         };
         if in_band {
+            let cluster_key = if c.contractor_cnpj.trim().is_empty() {
+                format!("__anon_{idx}")
+            } else {
+                distinct_contractors.insert(c.contractor_cnpj.as_str());
+                c.contractor_cnpj.clone()
+            };
+            *global_contractor_clusters.entry(cluster_key.clone()).or_insert(0) += 1;
             if !c.territory_id.trim().is_empty() {
                 distinct_territories.insert(c.territory_id.as_str());
-            }
-            if !c.contractor_cnpj.trim().is_empty() {
-                distinct_contractors.insert(c.contractor_cnpj.as_str());
+                *by_territory_contractor
+                    .entry(c.territory_id.as_str())
+                    .or_default()
+                    .entry(cluster_key)
+                    .or_insert(0) += 1;
             }
         }
     }
@@ -491,11 +589,24 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
     } else {
         None
     };
+    let global_clusters: Vec<u64> = global_contractor_clusters.into_values().collect();
+    let global_deff_ppm = if global_clusters.is_empty() {
+        SCALE
+    } else {
+        moulton_cluster_deff(&global_clusters, MOULTON_DEFAULT_ICC_PPM).unwrap_or(SCALE)
+    };
+    let (widened_lo_ppm, widened_hi_ppm) = if let Some(share) = just_below_share_ppm {
+        let (_, lo, hi) = compute_moulton_widened_interval(share, evaluated_band_n, &global_clusters);
+        (Some(lo), Some(hi))
+    } else {
+        (None, None)
+    };
     let bunching_alert = just_below_share_ppm.is_some_and(|s| s >= BUNCHING_ALERT_SHARE_PPM);
     let distinct_territories_n = distinct_territories.len();
     let distinct_contractors_n = distinct_contractors.len();
     let single_entity_concentration_warning = bunching_alert && distinct_contractors_n <= 1;
-    let territorial_bunching: Vec<TerritorialBunchingEntry> = by_territory
+
+    let mut territorial_bunching: Vec<TerritorialBunchingEntry> = by_territory
         .into_iter()
         .filter_map(|(territory_id, (below, above))| {
             let band_n = below + above;
@@ -506,6 +617,13 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
                 i128::try_from(below).unwrap_or(0) * i128::from(SCALE),
                 i128::try_from(band_n).unwrap_or(1),
             );
+            let cluster_sizes: Vec<u64> = by_territory_contractor
+                .get(territory_id)
+                .map(|m| m.values().copied().collect())
+                .unwrap_or_default();
+            let (deff_ppm, t_lo, t_hi) =
+                compute_moulton_widened_interval(share_ppm, band_n, &cluster_sizes);
+            let e_value_ppm = compute_deff_adjusted_bunching_e_value_ppm(below, above, deff_ppm);
             Some(TerritorialBunchingEntry {
                 territory_id: String::from(territory_id),
                 evaluated_band_n: band_n,
@@ -513,15 +631,52 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
                 just_above_n: above,
                 just_below_share_ppm: share_ppm,
                 bunching_alert: share_ppm >= BUNCHING_ALERT_SHARE_PPM,
+                moulton_deff_ppm: deff_ppm,
+                widened_lo_ppm: t_lo,
+                widened_hi_ppm: t_hi,
+                e_value_ppm,
+                ebh_rejected: false,
             })
         })
         .collect();
+
+    // e-BH step-up FDR control across M = NATIONAL_MUNICIPALITY_UNIVERSE (5,571 municipalities):
+    // Sort quorum territories by e_value_ppm descending and find largest k such that
+    // e_{(k)} >= M / (alpha * k)  <=>  e_{(k)}_ppm * EBH_ALPHA_PPM * k >= M * SCALE * SCALE.
+    let mut ranked: Vec<(usize, i64)> = territorial_bunching
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (i, e.e_value_ppm))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    let rhs = i128::try_from(NATIONAL_MUNICIPALITY_UNIVERSE)
+        .unwrap_or(5_571)
+        .saturating_mul(i128::from(SCALE))
+        .saturating_mul(i128::from(SCALE));
+    let mut k_max: usize = 0;
+    for (pos, &(_, e_ppm)) in ranked.iter().enumerate() {
+        let rank = i128::try_from(pos + 1).unwrap_or(1);
+        let lhs = i128::from(e_ppm)
+            .saturating_mul(i128::from(EBH_ALPHA_PPM))
+            .saturating_mul(rank);
+        if lhs >= rhs {
+            k_max = pos + 1;
+        }
+    }
+    for (pos, &(idx, _)) in ranked.iter().enumerate() {
+        if pos < k_max {
+            territorial_bunching[idx].ebh_rejected = true;
+        }
+    }
+
     let quorum_territories_n = territorial_bunching.len();
     let alerted_territories_n = territorial_bunching
         .iter()
         .filter(|e| e.bunching_alert)
         .count();
-    let multiplicity_warning = quorum_territories_n >= 5 && alerted_territories_n > 0;
+    let ebh_rejected_n = k_max;
+    let multiplicity_warning =
+        alerted_territories_n > ebh_rejected_n || (quorum_territories_n >= 5 && alerted_territories_n > 0);
 
     ThresholdBunchingReport {
         evaluated_band_n,
@@ -537,6 +692,12 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
         quorum_territories_n,
         alerted_territories_n,
         multiplicity_warning,
+        moulton_deff_ppm: global_deff_ppm,
+        widened_lo_ppm,
+        widened_hi_ppm,
+        ebh_universe_n: NATIONAL_MUNICIPALITY_UNIVERSE,
+        ebh_alpha_ppm: EBH_ALPHA_PPM,
+        ebh_rejected_n,
     }
 }
 
@@ -1260,5 +1421,86 @@ mod tests {
         let rep = build_gold_diagnostics_report(&mixed_contracts, "2026-12", 50_000, &cal_ok);
         assert!(rep.splitting_clusters.is_empty());
         assert_eq!(rep.unattributed_authority_unit_contracts_n, 2);
+    }
+
+    #[test]
+    fn threshold_bunching_connects_moulton_deff_widen_before_seal_and_ebh_5571_fdr() {
+        // Case A: n = 50 below-threshold contracts across 50 distinct contractors -> low DEFF (= 1.0),
+        // e = (7/5)^50 ≈ 55.6M >> 5571 / 0.05 (= 111,420) -> survives e-BH over 5,571 municipalities.
+        let diversified: Vec<ContractDiagnosticInput> = (0..50)
+            .map(|i| ContractDiagnosticInput {
+                contract_id: format!("div-{i}"),
+                territory_id: String::from("br-pe-diversified"),
+                uf: String::from("PE"),
+                contractor_cnpj: format!("1111111100{:04}", i + 1),
+                authority_unit_id: String::from("sec-obras"),
+                policy_domain_code: String::from("obras"),
+                fiscal_year: 2025,
+                total_value_cents: 45_000_000,
+                silence_threshold_cents: 50_000_000,
+            })
+            .collect();
+
+        // Case B: n = 50 below-threshold contracts all captured by a SINGLE contractor -> Moulton DEFF = 5.9,
+        // deflating effective sample size so e-value fails 5,571-municipality e-BH FDR!
+        let concentrated: Vec<ContractDiagnosticInput> = (0..50)
+            .map(|i| ContractDiagnosticInput {
+                contract_id: format!("conc-{i}"),
+                territory_id: String::from("br-pe-concentrated"),
+                uf: String::from("PE"),
+                contractor_cnpj: String::from("99999999000199"),
+                authority_unit_id: String::from("sec-obras"),
+                policy_domain_code: String::from("obras"),
+                fiscal_year: 2025,
+                total_value_cents: 45_000_000,
+                silence_threshold_cents: 50_000_000,
+            })
+            .collect();
+
+        let rep_div = compute_threshold_bunching(&diversified);
+        assert_eq!(rep_div.ebh_universe_n, 5_571);
+        assert_eq!(rep_div.ebh_alpha_ppm, 50_000);
+        assert_eq!(rep_div.moulton_deff_ppm, SCALE);
+        assert_eq!(rep_div.ebh_rejected_n, 1);
+        assert!(rep_div.territorial_bunching[0].ebh_rejected);
+
+        let rep_conc = compute_threshold_bunching(&concentrated);
+        assert_eq!(rep_conc.moulton_deff_ppm, 5_900_000);
+        assert_eq!(rep_conc.ebh_rejected_n, 0);
+        assert!(!rep_conc.territorial_bunching[0].ebh_rejected);
+        assert!(rep_conc.multiplicity_warning);
+
+        // Verify widen_before_seal expands interval width strictly more under higher Moulton DEFF
+        let mixed_40_div: Vec<ContractDiagnosticInput> = (0..40)
+            .map(|i| ContractDiagnosticInput {
+                contract_id: format!("wdiv-{i}"),
+                territory_id: String::from("br-pe-w1"),
+                uf: String::from("PE"),
+                contractor_cnpj: format!("1212121200{:04}", i + 1),
+                authority_unit_id: String::from("sec-a"),
+                policy_domain_code: String::from("saude"),
+                fiscal_year: 2025,
+                total_value_cents: if i < 28 { 45_000_000 } else { 52_000_000 },
+                silence_threshold_cents: 50_000_000,
+            })
+            .collect();
+        let mixed_40_conc: Vec<ContractDiagnosticInput> = (0..40)
+            .map(|i| ContractDiagnosticInput {
+                contract_id: format!("wconc-{i}"),
+                territory_id: String::from("br-pe-w2"),
+                uf: String::from("PE"),
+                contractor_cnpj: String::from("34343434000199"),
+                authority_unit_id: String::from("sec-a"),
+                policy_domain_code: String::from("saude"),
+                fiscal_year: 2025,
+                total_value_cents: if i < 28 { 45_000_000 } else { 52_000_000 },
+                silence_threshold_cents: 50_000_000,
+            })
+            .collect();
+        let r1 = compute_threshold_bunching(&mixed_40_div);
+        let r2 = compute_threshold_bunching(&mixed_40_conc);
+        let w1 = r1.widened_hi_ppm.unwrap() - r1.widened_lo_ppm.unwrap();
+        let w2 = r2.widened_hi_ppm.unwrap() - r2.widened_lo_ppm.unwrap();
+        assert!(w2 > w1, "expected concentrated Moulton DEFF width {w2} > {w1}");
     }
 }

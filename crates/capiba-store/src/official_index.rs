@@ -433,7 +433,7 @@ pub fn empirical_bayes_infant_mortality_x100(
     None
 }
 
-pub(crate) fn extract_mortality_multiyear_series(rows: &[(String, i64, i64)]) -> Vec<(i64, i64)> {
+pub fn extract_mortality_multiyear_series(rows: &[(String, i64, i64)]) -> Vec<(i64, i64)> {
     let div_round = |v: i64, d: i64| -> i64 { (v + v.signum() * (d / 2)) / d };
     #[derive(Default)]
     struct YearAcc {
@@ -477,7 +477,7 @@ pub(crate) fn extract_mortality_multiyear_series(rows: &[(String, i64, i64)]) ->
         .collect()
 }
 
-pub(crate) fn select_peer_mortality_prior_x100(
+pub fn select_peer_mortality_prior_x100(
     target_pop: Option<i64>,
     peers: &[(Option<i64>, i64)],
 ) -> Option<i64> {
@@ -555,12 +555,17 @@ fn load_territory_official_indicators(
 ) -> StoreResult<BTreeMap<String, RawIndicatorValue>> {
     let mut raw_indicators: BTreeMap<String, RawIndicatorValue> = BTreeMap::new();
     let ph = vec!["?"; OFFICIAL_INDICATOR_KEYS.len()].join(",");
+    let codd_filter = if crate::territory_repo::sqlite_territory_indicators_has_codd_tag(conn) {
+        " AND COALESCE(codd_tag, 0) = 0"
+    } else {
+        ""
+    };
     let sql = format!(
         "SELECT metric_key, metric_value_x10000, reference_year,
                 COALESCE(is_provisional, 0), reference_period
          FROM territory_indicators
          WHERE territory_id = ?
-           AND metric_key IN ({ph})
+           AND metric_key IN ({ph}){codd_filter}
          ORDER BY reference_year DESC, updated_at DESC, id DESC"
     );
     let mut ind_stmt = conn.prepare(&sql)?;
@@ -770,7 +775,7 @@ fn load_territory_provenance_counts(
             "inapplicable" => counts.inapplicable_sources = c,
             "entity_omission_verified" => counts.entity_omissions_verified = c,
             "connector_pending" => counts.pending_connectors = c,
-            "source_unavailable" => counts.unavailable_sources = c,
+            "source_unavailable" | "unavailable" => counts.unavailable_sources = c,
             _ => {}
         }
     }
@@ -899,7 +904,7 @@ pub(crate) fn sqlite_public_facilities_has_metadata(conn: &Connection) -> StoreR
 /// SQLite predicate to keep only active facilities (excluding INEP schools/daycares marked
 /// `paralisada`/`extinta`, while keeping UBS/CAPS/cultural spaces and legacy schemas without `metadata_json`).
 #[cfg(feature = "sqlite")]
-pub(crate) fn sqlite_active_facilities_filter(
+pub fn sqlite_active_facilities_filter(
     conn: &Connection,
     table_alias: Option<&str>,
 ) -> StoreResult<String> {
@@ -1238,7 +1243,11 @@ pub(crate) fn assemble_official_outcome_bundle(
         .saturating_add(inputs.prov.measured_zero_sources)
         .saturating_add(inputs.prov.inapplicable_sources);
     let audited_ok = audited_ok_total.saturating_sub(truncated_audited);
-    let prov_denom = audited_ok.saturating_add(inputs.prov.entity_omissions_verified);
+    // Include truncated and down/unavailable portals in the provenance denominator so outages
+    // or partial scrapes never produce a false 100% coverage readout.
+    let prov_denom = audited_ok_total
+        .saturating_add(inputs.prov.entity_omissions_verified)
+        .saturating_add(inputs.prov.unavailable_sources);
     let official_provenance_coverage_ppm = if prov_denom >= 3 {
         Some((i64::from(audited_ok).saturating_mul(SCALE)) / i64::from(prov_denom))
     } else {
@@ -1693,7 +1702,12 @@ pub(crate) type UfMortalityPeersMap = HashMap<String, Vec<(String, Option<i64>, 
 pub(crate) fn load_all_uf_mortality_peers_sqlite(
     conn: &Connection,
 ) -> StoreResult<UfMortalityPeersMap> {
-    let mut stmt = conn.prepare(
+    let codd_filter = if crate::territory_repo::sqlite_territory_indicators_has_codd_tag(conn) {
+        " AND COALESCE(codd_tag, 0) = 0"
+    } else {
+        ""
+    };
+    let peer_map_sql = format!(
         "SELECT t.parent_id, t.id, ranked.metric_key, ranked.metric_value_x10000
          FROM (
              SELECT territory_id, metric_key, metric_value_x10000,
@@ -1702,13 +1716,14 @@ pub(crate) fn load_all_uf_mortality_peers_sqlite(
                         ORDER BY reference_year DESC, id DESC
                     ) AS rn
              FROM territory_indicators
-             WHERE metric_key IN ('populacao_total', 'taxa_mortalidade_infantil')
+             WHERE metric_key IN ('populacao_total', 'taxa_mortalidade_infantil'){codd_filter}
          ) ranked
          JOIN territories t ON t.id = ranked.territory_id
          WHERE t.level = 'municipality'
            AND t.parent_id IS NOT NULL
-           AND ranked.rn = 1",
-    )?;
+           AND ranked.rn = 1"
+    );
+    let mut stmt = conn.prepare(&peer_map_sql)?;
     let mut by_mun: HashMap<(String, String), (Option<i64>, Option<i64>)> = HashMap::new();
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
@@ -1803,13 +1818,19 @@ pub(crate) fn compute_official_outcome_bundle_with_peers(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
-    let mut mort_stmt = conn.prepare(
+    let codd_filter = if crate::territory_repo::sqlite_territory_indicators_has_codd_tag(conn) {
+        " AND COALESCE(codd_tag, 0) = 0"
+    } else {
+        ""
+    };
+    let mort_sql = format!(
         "SELECT metric_key, metric_value_x10000, reference_year
          FROM territory_indicators
          WHERE territory_id = ?1
-           AND metric_key IN ('taxa_mortalidade_infantil', 'sinasc_nascidos_vivos', 'nascidos_vivos', 'registro_civil_nascidos_vivos')
-         ORDER BY reference_year DESC, updated_at DESC, id DESC",
-    )?;
+           AND metric_key IN ('taxa_mortalidade_infantil', 'sinasc_nascidos_vivos', 'nascidos_vivos', 'registro_civil_nascidos_vivos'){codd_filter}
+         ORDER BY reference_year DESC, updated_at DESC, id DESC"
+    );
+    let mut mort_stmt = conn.prepare(&mort_sql)?;
     let mort_rows: Vec<(String, i64, i64)> = mort_stmt
         .query_map([&prov_and_loa_tid], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -1841,17 +1862,18 @@ pub(crate) fn compute_official_outcome_bundle_with_peers(
                 .unwrap_or_default();
             select_peer_mortality_prior_x100(target_pop, &peer_rows)
         } else {
-            let mut peer_stmt = conn.prepare(
+            let peer_sql = format!(
                 "SELECT
                     (SELECT ti_pop.metric_value_x10000 FROM territory_indicators ti_pop
-                     WHERE ti_pop.territory_id = t.id AND ti_pop.metric_key = 'populacao_total'
+                     WHERE ti_pop.territory_id = t.id AND ti_pop.metric_key = 'populacao_total'{codd_filter}
                      ORDER BY ti_pop.reference_year DESC, ti_pop.id DESC LIMIT 1) AS pop_x10000,
                     (SELECT ti_m.metric_value_x10000 FROM territory_indicators ti_m
-                     WHERE ti_m.territory_id = t.id AND ti_m.metric_key = 'taxa_mortalidade_infantil'
+                     WHERE ti_m.territory_id = t.id AND ti_m.metric_key = 'taxa_mortalidade_infantil'{codd_filter}
                      ORDER BY ti_m.reference_year DESC, ti_m.id DESC LIMIT 1) AS mort_x10000
                  FROM territories t
-                 WHERE t.parent_id = ?1 AND t.level = 'municipality' AND t.id != ?2",
-            )?;
+                 WHERE t.parent_id = ?1 AND t.level = 'municipality' AND t.id != ?2"
+            );
+            let mut peer_stmt = conn.prepare(&peer_sql)?;
             let peer_rows: Vec<(Option<i64>, i64)> = peer_stmt
                 .query_map(params![uf_tid, &prov_and_loa_tid], |r| {
                     let p_opt: Option<i64> = r.get(0)?;
@@ -2501,5 +2523,29 @@ mod tests {
             ..Default::default()
         });
         assert!(small_city.index.capacity_support_needed);
+    }
+
+    #[test]
+    fn prov_denom_includes_unavailable_and_truncated_sources_avoiding_false_100_pct() {
+        let mut prov_by_source = BTreeMap::new();
+        prov_by_source.insert(
+            String::from("cnes_datasus"),
+            SourceProvenanceInfo {
+                status: String::from("ingested"),
+                is_truncated: true,
+                is_provisional: false,
+            },
+        );
+        let bundle = assemble_official_outcome_bundle(OfficialBundleInputs {
+            prov: ProvenanceCounts {
+                ingested_sources: 3, // 2 non-truncated + 1 truncated
+                unavailable_sources: 2,
+                ..Default::default()
+            },
+            prov_by_source,
+            ..Default::default()
+        });
+        // audited_ok = 3 - 1 = 2; prov_denom = 3 + 2 = 5 -> 40.0%, NOT 100%!
+        assert_eq!(bundle.index.indicators.official_provenance_coverage_pct, Some(40.0));
     }
 }

@@ -906,6 +906,9 @@ pub async fn territory_did_3_level_handler(
         .filter(|s| !s.is_empty())
         .unwrap_or("saneamento_adequado_pct")
         .to_owned();
+    if let Err(msg) = capiba_core::regional::validate_did_metric_scale(&metric_key) {
+        return Err(StoreError::BadRequest(format!("{msg}: '{metric_key}'")).into());
+    }
     let pre_year = q.pre_year.unwrap_or(2022);
     let post_year = q.post_year.unwrap_or(2024);
     if pre_year >= post_year {
@@ -1575,6 +1578,32 @@ mod tests {
         assert_eq!(opt_val["flagged_anomaly_count"], 1);
         assert_eq!(opt_val["signals"].as_array().unwrap().len(), 2);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn territory_did_3_level_handler_vetoes_ordinal_and_nominal_metrics() {
+        let (state, tmp) = make_territories_test_state("did_scale_veto");
+        for bad_metric in ["capag", "capag_nota_score", "infodengue", "infodengue_nivel_alerta", "bioma"] {
+            let err = territory_did_3_level_handler(
+                State(state.clone()),
+                AxumPath(String::from("recife")),
+                Query(DidThreeLevelQuery {
+                    metric_key: Some(String::from(bad_metric)),
+                    pre_year: Some(2022),
+                    post_year: Some(2024),
+                    treated_ids: None,
+                }),
+            )
+            .await
+            .expect_err("ordinal/nominal DiD must fail closed with BadRequest");
+            assert!(
+                matches!(err.0, StoreError::BadRequest(_)),
+                "expected BadRequest for {bad_metric}, got {:?}",
+                err.0
+            );
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

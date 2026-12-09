@@ -846,7 +846,11 @@ pub(super) fn parse_equipment_from_zip(
     })
 }
 
-/// Streams `tbEquipe` / `rlEstabEquipe` to count unique ESF/SUS teams per municipality.
+/// Streams `tbEquipe` / `rlEstabEquipe` to count unique active ESF/SUS teams per municipality.
+///
+/// When `tbEquipe` yields valid team records, those canonical deduplicated team IDs replace
+/// provisional `co_equipe` entries gathered from `tbCargaHorariaSus`, preventing 2x double-counting
+/// between `seq_equipe`/`co_ine` and `co_equipe`.
 pub(super) fn parse_teams_from_zip(
     archive: &mut zip::ZipArchive<File>,
     equipe_idx: Option<usize>,
@@ -861,6 +865,7 @@ pub(super) fn parse_teams_from_zip(
     let entry = archive
         .by_index(idx)
         .map_err(|e| StoreError::BadRequest(format!("Erro tbEquipe: {e}")))?;
+    let mut team_hashes_by_mun: HashMap<String, HashSet<u128>> = HashMap::new();
     let _ = stream_csv_lines(entry, |hdr, cols| {
         let cu = col_str(hdr, cols, "co_unidade");
         let mun_opt = if let Some(mid) = unit_to_mun.get(cu) {
@@ -872,17 +877,53 @@ pub(super) fn parse_teams_from_zip(
         let Some(mun_id) = mun_opt else {
             return Ok(());
         };
-        let seq = col_str(hdr, cols, "seq_equipe");
-        let cod = if !seq.is_empty() { seq } else { col_str(hdr, cols, "co_equipe") };
-        if is_valid_cnes_id(cod) {
-            cap_by_mun
-                .entry(mun_id.to_owned())
-                .or_default()
-                .equipes_hashes
-                .insert(hash_ephemeral_u128(run_salt, cod));
+        let dt_desat = col_str(hdr, cols, "dt_desativacao");
+        if !dt_desat.is_empty() && is_valid_cnes_id(dt_desat) {
+            return Ok(());
         }
+        let ine = {
+            let c1 = col_str(hdr, cols, "co_ine");
+            if is_valid_cnes_id(c1) {
+                c1
+            } else {
+                let c2 = col_str(hdr, cols, "cd_ine");
+                if is_valid_cnes_id(c2) {
+                    c2
+                } else {
+                    col_str(hdr, cols, "nu_ine")
+                }
+            }
+        };
+        let co_eq = col_str(hdr, cols, "co_equipe");
+        let seq = col_str(hdr, cols, "seq_equipe");
+        let canonical = if is_valid_cnes_id(ine) {
+            format!("ine:{ine}")
+        } else if is_valid_cnes_id(co_eq) {
+            format!("eq:{co_eq}")
+        } else if is_valid_cnes_id(seq) {
+            let area = col_str(hdr, cols, "co_area");
+            if is_valid_cnes_id(area) {
+                format!("seq:{area}:{seq}")
+            } else {
+                format!("seq:{seq}")
+            }
+        } else {
+            return Ok(());
+        };
+        team_hashes_by_mun
+            .entry(mun_id.to_owned())
+            .or_default()
+            .insert(hash_ephemeral_u128(run_salt, &canonical));
         Ok(())
     })?;
+    if !team_hashes_by_mun.is_empty() {
+        for cap in cap_by_mun.values_mut() {
+            cap.equipes_hashes.clear();
+        }
+        for (mun_id, hashes) in team_hashes_by_mun {
+            cap_by_mun.entry(mun_id).or_default().equipes_hashes = hashes;
+        }
+    }
     Ok(())
 }
 

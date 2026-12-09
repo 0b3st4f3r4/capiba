@@ -117,6 +117,66 @@ fn parse_ibge_pesquisa_multi_period(
     out
 }
 
+/// Parsers for DataSUS SIM / SINASC (`pesquisas/39`):
+/// preserves IBGE `"-"` as known zero (`0.0`) for infant deaths (`78160`) — and infant
+/// mortality rate (`30279`) when deaths are `0.0` — strictly when live births (`78159 > 0`)
+/// are present for the same `(localidade, ano)`. Suppressed cells (`"..."`, `".."`, `"X"`)
+/// remain absent.
+fn parse_sim_pesquisa_multi_period(
+    raw: &[u8],
+    periods: &[i64],
+) -> HashMap<(i64, String, i64), f64> {
+    let mut out = parse_ibge_pesquisa_multi_period(raw, periods);
+    let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(raw) else {
+        return out;
+    };
+    let mut dash_cells: std::collections::HashSet<(i64, String, i64)> =
+        std::collections::HashSet::new();
+    let mut birth_keys: Vec<(String, i64)> = Vec::new();
+    for ind in arr {
+        let Some(ind_id) = ind.get("id").and_then(Value::as_i64) else {
+            continue;
+        };
+        let Some(res_arr) = ind.get("res").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in res_arr {
+            let Some(loc) = item.get("localidade").and_then(Value::as_str) else {
+                continue;
+            };
+            for &yr in periods {
+                if ind_id == 78159
+                    && out.get(&(78159, loc.to_owned(), yr)).is_some_and(|&nv| nv > 0.0)
+                {
+                    birth_keys.push((loc.to_owned(), yr));
+                }
+                let ptr = format!("/res/{yr}");
+                if item
+                    .pointer(&ptr)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.trim() == "-")
+                {
+                    dash_cells.insert((ind_id, loc.to_owned(), yr));
+                }
+            }
+        }
+    }
+    for (loc, yr) in birth_keys {
+        if !out.contains_key(&(78160, loc.clone(), yr))
+            && dash_cells.contains(&(78160, loc.clone(), yr))
+        {
+            out.insert((78160, loc.clone(), yr), 0.0);
+        }
+        if !out.contains_key(&(30279, loc.clone(), yr))
+            && dash_cells.contains(&(30279, loc.clone(), yr))
+            && out.get(&(78160, loc.clone(), yr)) == Some(&0.0)
+        {
+            out.insert((30279, loc, yr), 0.0);
+        }
+    }
+    out
+}
+
 fn parse_ibge_pesquisa_map(raw: &[u8], period: &str) -> HashMap<(i64, String), f64> {
     let Ok(yr) = period.parse::<i64>() else {
         return HashMap::new();
@@ -255,10 +315,10 @@ pub(crate) fn classify_city_outcomes_payloads(
     }
     if let Some(b) = b_sim {
         combined.extend_from_slice(b);
-        let m = parse_ibge_pesquisa_map(b, "2022");
-        metrics.taxa_mortalidade_infantil = m.get(&(30279, ibge6.to_owned())).copied();
-        metrics.sinasc_nascidos_vivos = m.get(&(78159, ibge6.to_owned())).copied();
-        metrics.sim_obitos_infantis = m.get(&(78160, ibge6.to_owned())).copied();
+        let m = parse_sim_pesquisa_multi_period(b, &[2022]);
+        metrics.taxa_mortalidade_infantil = m.get(&(30279, ibge6.to_owned(), 2022)).copied();
+        metrics.sinasc_nascidos_vivos = m.get(&(78159, ibge6.to_owned(), 2022)).copied();
+        metrics.sim_obitos_infantis = m.get(&(78160, ibge6.to_owned(), 2022)).copied();
     }
     if let Some(b) = b_pib {
         combined.extend_from_slice(b);
@@ -739,7 +799,7 @@ pub async fn sync_outcomes_batch_db(
             .as_ref()
             .map(|b| {
                 combined.extend_from_slice(b);
-                parse_ibge_pesquisa_multi_period(b, &[2019, 2020, 2021, 2022])
+                parse_sim_pesquisa_multi_period(b, &[2019, 2020, 2021, 2022])
             })
             .unwrap_or_default();
         let m_pib = b_pib
@@ -1141,6 +1201,32 @@ mod tests {
             }
             other => panic!("esperado Ingested PIB 2021, obtido {other:?}"),
         }
+    }
+
+    #[test]
+    fn treats_sim_hyphen_as_known_zero_when_live_births_exist_keeping_ideb_hyphen_none() {
+        let sim_zero_raw = br#"[
+            {"id": 30279, "res": [{"localidade": "261160", "res": {"2022": "-"}}]},
+            {"id": 78159, "res": [{"localidade": "261160", "res": {"2022": "120"}}]},
+            {"id": 78160, "res": [{"localidade": "261160", "res": {"2022": "-"}}]}
+        ]"#;
+        let out = classify_city_outcomes_payloads(None, Some(sim_zero_raw), None, "261160", IBGE_SIM_2022_BASE);
+        let OfficialFetchOutcome::Ingested { items, .. } = out else {
+            panic!("esperado Ingested para SIM com '-' + nascidos vivos > 0");
+        };
+        assert_eq!(items.sinasc_nascidos_vivos, Some(120.0));
+        assert_eq!(items.sim_obitos_infantis, Some(0.0));
+        assert_eq!(items.taxa_mortalidade_infantil, Some(0.0));
+
+        // IDEB '-' e SIM '...' permanecem None (ausente / sigilo)
+        let sim_suppressed = br#"[
+            {"id": 30279, "res": [{"localidade": "261160", "res": {"2022": "..."}}]},
+            {"id": 78159, "res": [{"localidade": "261160", "res": {"2022": "120"}}]},
+            {"id": 78160, "res": [{"localidade": "261160", "res": {"2022": "..."}}]}
+        ]"#;
+        let parsed_supp = parse_sim_pesquisa_multi_period(sim_suppressed, &[2022]);
+        assert_eq!(parsed_supp.get(&(78160, String::from("261160"), 2022)), None);
+        assert_eq!(parsed_supp.get(&(30279, String::from("261160"), 2022)), None);
     }
 }
 

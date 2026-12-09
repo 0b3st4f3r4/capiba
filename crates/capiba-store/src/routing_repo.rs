@@ -48,9 +48,11 @@ pub const fn evaluate_cooptation_bypass_rule(
     }
 }
 
-/// Resolves the exact Brazilian Audit Court jurisdiction (`TCM` vs `TCE` vs `TCU`) for `(uf, ibge_code, federative_sphere)`:
+/// Resolves the exact Brazilian Audit Court jurisdiction (`TCM` vs `TCE` vs `TCDF` vs `TCU`)
+/// for `(uf, ibge_code, federative_sphere)`:
 /// - `federal` -> `TCU`
-/// - `state` -> `TCE-{UF}`
+/// - `DF` (IBGE `53*` / `5300108` or UF `DF`) -> `TCDF` (both state and municipal/sub-municipal)
+/// - `state` (non-DF) -> `TCE-{UF}`
 /// - `municipal` / `sub_municipal`:
 ///   - `BA`, `GO`, `PA`: statewide `TCM-{UF}`
 ///   - `SP`: `TCM-SP` ONLY for IBGE `3550308` (São Paulo capital); all other SP municipalities -> `TCE-SP`
@@ -65,7 +67,44 @@ pub fn expected_audit_court_code(
     if federative_sphere == "federal" {
         return String::from("TCU");
     }
-    let uf_up = uf.trim().to_ascii_uppercase();
+    let clean_ibge = ibge_code.map(str::trim).unwrap_or("");
+    let mut uf_up = uf.trim().to_ascii_uppercase();
+    if uf_up.is_empty() && clean_ibge.len() == 7 && clean_ibge.bytes().all(|b| b.is_ascii_digit()) {
+        uf_up = match &clean_ibge[..2] {
+            "11" => "RO",
+            "12" => "AC",
+            "13" => "AM",
+            "14" => "RR",
+            "15" => "PA",
+            "16" => "AP",
+            "17" => "TO",
+            "21" => "MA",
+            "22" => "PI",
+            "23" => "CE",
+            "24" => "RN",
+            "25" => "PB",
+            "26" => "PE",
+            "27" => "AL",
+            "28" => "SE",
+            "29" => "BA",
+            "31" => "MG",
+            "32" => "ES",
+            "33" => "RJ",
+            "35" => "SP",
+            "41" => "PR",
+            "42" => "SC",
+            "43" => "RS",
+            "50" => "MS",
+            "51" => "MT",
+            "52" => "GO",
+            "53" => "DF",
+            _ => "",
+        }
+        .to_owned();
+    }
+    if uf_up == "DF" || clean_ibge == "5300108" || (clean_ibge.len() == 7 && clean_ibge.starts_with("53")) {
+        return String::from("TCDF");
+    }
     if federative_sphere == "state" {
         return if uf_up.is_empty() {
             String::from("TCE")
@@ -73,26 +112,31 @@ pub fn expected_audit_court_code(
             format!("TCE-{uf_up}")
         };
     }
-    let clean_ibge = ibge_code.map(str::trim).unwrap_or("");
+    if clean_ibge == "3550308" {
+        return String::from("TCM-SP");
+    }
+    if clean_ibge == "3304557" {
+        return String::from("TCM-RJ");
+    }
     match uf_up.as_str() {
         "BA" | "GO" | "PA" => format!("TCM-{uf_up}"),
-        "SP" => {
-            if clean_ibge == "3550308" {
-                String::from("TCM-SP")
-            } else {
-                String::from("TCE-SP")
-            }
-        }
-        "RJ" => {
-            if clean_ibge == "3304557" {
-                String::from("TCM-RJ")
-            } else {
-                String::from("TCE-RJ")
-            }
-        }
+        "SP" => String::from("TCE-SP"),
+        "RJ" => String::from("TCE-RJ"),
         "" => String::from("TCE"),
         other => format!("TCE-{other}"),
     }
+}
+
+pub(crate) fn is_tcdf_unit(id: &str, name: &str) -> bool {
+    let id_l = id.to_ascii_lowercase();
+    let name_l = name.to_ascii_lowercase();
+    id_l == "tcdf"
+        || id_l.starts_with("tcdf-")
+        || id_l.starts_with("tcdf_")
+        || id_l.contains("tc-df")
+        || id_l.contains("tc_df")
+        || name_l.contains("tcdf")
+        || name_l.contains("distrito federal")
 }
 
 pub(crate) fn is_tcm_sp_unit(id: &str, name: &str) -> bool {
@@ -100,7 +144,9 @@ pub(crate) fn is_tcm_sp_unit(id: &str, name: &str) -> bool {
     let name_l = name.to_ascii_lowercase();
     id_l.contains("tcm-sp")
         || id_l.contains("tcm_sp")
-        || (name_l.contains("tcm") && (name_l.contains("são paulo") || name_l.contains("sao paulo") || name_l.contains("sp")))
+        || name_l.contains("tcm-sp")
+        || name_l.contains("tcm sp")
+        || (name_l.contains("tcm") && (name_l.contains("são paulo") || name_l.contains("sao paulo")))
 }
 
 pub(crate) fn is_tcm_rj_unit(id: &str, name: &str) -> bool {
@@ -109,7 +155,39 @@ pub(crate) fn is_tcm_rj_unit(id: &str, name: &str) -> bool {
     id_l.contains("tcm-rj")
         || id_l.contains("tcm_rj")
         || id_l.contains("tcmrio")
-        || (name_l.contains("tcm") && (name_l.contains("rio de janeiro") || name_l.contains("rj")))
+        || name_l.contains("tcm-rj")
+        || name_l.contains("tcm rj")
+        || (name_l.contains("tcm") && name_l.contains("rio de janeiro"))
+}
+
+pub(crate) fn is_tcm_ba_unit(id: &str, name: &str) -> bool {
+    let id_l = id.to_ascii_lowercase();
+    let name_l = name.to_ascii_lowercase();
+    id_l.contains("tcm-ba")
+        || id_l.contains("tcm_ba")
+        || name_l.contains("tcm-ba")
+        || name_l.contains("tcm ba")
+        || (name_l.contains("tcm") && name_l.contains("bahia"))
+}
+
+pub(crate) fn is_tcm_go_unit(id: &str, name: &str) -> bool {
+    let id_l = id.to_ascii_lowercase();
+    let name_l = name.to_ascii_lowercase();
+    id_l.contains("tcm-go")
+        || id_l.contains("tcm_go")
+        || name_l.contains("tcm-go")
+        || name_l.contains("tcm go")
+        || (name_l.contains("tcm") && (name_l.contains("goiás") || name_l.contains("goias")))
+}
+
+pub(crate) fn is_tcm_pa_unit(id: &str, name: &str) -> bool {
+    let id_l = id.to_ascii_lowercase();
+    let name_l = name.to_ascii_lowercase();
+    id_l.contains("tcm-pa")
+        || id_l.contains("tcm_pa")
+        || name_l.contains("tcm-pa")
+        || name_l.contains("tcm pa")
+        || (name_l.contains("tcm") && (name_l.contains("pará") || name_l.contains(" do para")))
 }
 
 pub(crate) fn is_tcm_unit(id: &str, name: &str) -> bool {
@@ -128,6 +206,9 @@ pub(crate) fn is_tcm_unit(id: &str, name: &str) -> bool {
 }
 
 pub(crate) fn is_tce_unit(id: &str, name: &str) -> bool {
+    if is_tcdf_unit(id, name) {
+        return false;
+    }
     let id_l = id.to_ascii_lowercase();
     let name_l = name.to_ascii_lowercase();
     id_l.starts_with("tce-")
@@ -137,6 +218,23 @@ pub(crate) fn is_tce_unit(id: &str, name: &str) -> bool {
         || name_l.contains("tribunal de contas do estado")
 }
 
+fn unit_matches_court_uf(id: &str, name: &str, uf_up: &str) -> bool {
+    if uf_up.is_empty() {
+        return false;
+    }
+    let uf_low = uf_up.to_ascii_lowercase();
+    let id_l = id.to_ascii_lowercase();
+    let name_l = name.to_ascii_lowercase();
+    id_l.ends_with(&format!("-{uf_low}"))
+        || id_l.ends_with(&format!("_{uf_low}"))
+        || id_l.contains(&format!("tce-{uf_low}"))
+        || id_l.contains(&format!("tcm-{uf_low}"))
+        || name_l.contains(&format!("tce-{uf_low}"))
+        || name_l.contains(&format!("tcm-{uf_low}"))
+        || name_l.contains(&format!("tce {uf_low}"))
+        || name_l.contains(&format!("tcm {uf_low}"))
+}
+
 pub(crate) fn is_audit_court_unit_forbidden_for_municipality(
     id: &str,
     name: &str,
@@ -144,11 +242,45 @@ pub(crate) fn is_audit_court_unit_forbidden_for_municipality(
     ibge_code: Option<&str>,
 ) -> bool {
     let clean_ibge = ibge_code.map(str::trim).unwrap_or("");
-    let uf_up = uf.trim().to_ascii_uppercase();
+    let uf_up = match uf.trim().to_ascii_uppercase().as_str() {
+        "" => match clean_ibge.get(..2) {
+            Some("53") => String::from("DF"),
+            Some("35") => String::from("SP"),
+            Some("33") => String::from("RJ"),
+            Some("29") => String::from("BA"),
+            Some("52") => String::from("GO"),
+            Some("15") => String::from("PA"),
+            _ => String::new(),
+        },
+        other => other.to_owned(),
+    };
+    let is_df = uf_up == "DF" || clean_ibge == "5300108" || clean_ibge.starts_with("53");
+    if is_df {
+        return !is_tcdf_unit(id, name) && (is_tcm_unit(id, name) || is_tce_unit(id, name));
+    }
+    if is_tcdf_unit(id, name) {
+        return true;
+    }
     if is_tcm_sp_unit(id, name) && (uf_up != "SP" || clean_ibge != "3550308") {
         return true;
     }
     if is_tcm_rj_unit(id, name) && (uf_up != "RJ" || clean_ibge != "3304557") {
+        return true;
+    }
+    if is_tcm_ba_unit(id, name) && uf_up != "BA" {
+        return true;
+    }
+    if is_tcm_go_unit(id, name) && uf_up != "GO" {
+        return true;
+    }
+    if is_tcm_pa_unit(id, name) && uf_up != "PA" {
+        return true;
+    }
+    if is_tcm_unit(id, name)
+        && !matches!(uf_up.as_str(), "BA" | "GO" | "PA")
+        && !(uf_up == "SP" && clean_ibge == "3550308")
+        && !(uf_up == "RJ" && clean_ibge == "3304557")
+    {
         return true;
     }
     false
@@ -163,44 +295,56 @@ pub(crate) fn filter_audit_court_units<T>(
     name_fn: impl Fn(&T) -> &str,
 ) -> Vec<T> {
     let expected = expected_audit_court_code(uf, ibge_code, federative_sphere);
+    let uf_up = uf.trim().to_ascii_uppercase();
     let mut allowed: Vec<T> = units
         .into_iter()
-        .filter(|u| !is_audit_court_unit_forbidden_for_municipality(id_fn(u), name_fn(u), uf, ibge_code))
+        .filter(|u| {
+            !is_audit_court_unit_forbidden_for_municipality(id_fn(u), name_fn(u), uf, ibge_code)
+        })
         .collect();
     if allowed.is_empty() {
         return allowed;
     }
-    if expected.starts_with("TCM-") {
-        let tcm_matches: Vec<T> = allowed
+    let mut pick_matching = |pred: &dyn Fn(&T) -> bool| -> Vec<T> {
+        let mut selected = Vec::new();
+        let idxs: Vec<usize> = allowed
             .iter()
             .enumerate()
-            .filter(|(_, u)| is_tcm_unit(id_fn(u), name_fn(u)))
-            .map(|(idx, _)| idx)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(|idx| allowed.swap_remove(idx))
+            .filter(|(_, u)| pred(u))
+            .map(|(i, _)| i)
             .collect();
+        for idx in idxs.into_iter().rev() {
+            selected.push(allowed.swap_remove(idx));
+        }
+        selected.reverse();
+        selected
+    };
+    if expected == "TCDF" {
+        let tcdf_matches = pick_matching(&|u| is_tcdf_unit(id_fn(u), name_fn(u)));
+        if !tcdf_matches.is_empty() {
+            return tcdf_matches;
+        }
+    } else if expected.starts_with("TCM-") {
+        let exact_tcm = pick_matching(&|u| {
+            is_tcm_unit(id_fn(u), name_fn(u)) && unit_matches_court_uf(id_fn(u), name_fn(u), &uf_up)
+        });
+        if !exact_tcm.is_empty() {
+            return exact_tcm;
+        }
+        let tcm_matches = pick_matching(&|u| is_tcm_unit(id_fn(u), name_fn(u)));
         if !tcm_matches.is_empty() {
-            let mut ordered = tcm_matches;
-            ordered.reverse();
-            return ordered;
+            return tcm_matches;
         }
     } else if expected.starts_with("TCE-") {
-        let tce_matches: Vec<T> = allowed
-            .iter()
-            .enumerate()
-            .filter(|(_, u)| is_tce_unit(id_fn(u), name_fn(u)))
-            .map(|(idx, _)| idx)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(|idx| allowed.swap_remove(idx))
-            .collect();
+        let exact_tce = pick_matching(&|u| {
+            is_tce_unit(id_fn(u), name_fn(u)) && unit_matches_court_uf(id_fn(u), name_fn(u), &uf_up)
+        });
+        if !exact_tce.is_empty() {
+            return exact_tce;
+        }
+        let tce_matches = pick_matching(&|u| is_tce_unit(id_fn(u), name_fn(u)));
         if !tce_matches.is_empty() {
-            let mut ordered = tce_matches;
-            ordered.reverse();
-            return ordered;
+            return tce_matches;
         }
     }
     allowed
@@ -1644,5 +1788,71 @@ mod tests {
         assert!(bypass.rubber_stamp_divergence);
         assert!(bypass.elevate_to_state_mp_immediately);
         let _ = now;
+    }
+
+    #[test]
+    fn maps_tcdf_tcm_ba_go_pa_and_avoids_sp_rj_substring_false_positives() {
+        assert_eq!(expected_audit_court_code("DF", Some("5300108"), "municipal"), "TCDF");
+        assert_eq!(expected_audit_court_code("DF", Some("5300108"), "state"), "TCDF");
+        assert_eq!(expected_audit_court_code("GO", Some("5208707"), "municipal"), "TCM-GO");
+        assert_eq!(expected_audit_court_code("GO", Some("5208707"), "state"), "TCE-GO");
+        assert_eq!(expected_audit_court_code("PA", Some("1501402"), "municipal"), "TCM-PA");
+        assert_eq!(expected_audit_court_code("PA", Some("1501402"), "state"), "TCE-PA");
+        assert_eq!(expected_audit_court_code("BA", Some("2927408"), "municipal"), "TCM-BA");
+        assert_eq!(expected_audit_court_code("BA", Some("2927408"), "state"), "TCE-BA");
+        // UF ausente usa fallback pelo prefixo IBGE-2
+        assert_eq!(expected_audit_court_code("", Some("5300108"), "municipal"), "TCDF");
+        assert_eq!(expected_audit_court_code("", Some("3550308"), "municipal"), "TCM-SP");
+        assert_eq!(expected_audit_court_code("", Some("3509502"), "municipal"), "TCE-SP");
+
+        // Substring "sp" / "rj" dentro de outros nomes não deve disparar falso positivo de TCM-SP/TCM-RJ
+        assert!(!is_tcm_sp_unit("hospital-municipal", "Hospital Especializado"));
+        assert!(is_tcm_sp_unit("tcm-sp", "TCM-SP"));
+        assert!(!is_tcm_rj_unit("projeto-social", "Projeto Rio Claro"));
+        assert!(is_tcm_rj_unit("tcm-rj", "TCM-RJ"));
+
+        assert!(is_audit_court_unit_forbidden_for_municipality(
+            "tce-df",
+            "TCE-DF",
+            "DF",
+            Some("5300108")
+        ));
+        assert!(!is_audit_court_unit_forbidden_for_municipality(
+            "tcdf",
+            "Tribunal de Contas do Distrito Federal",
+            "DF",
+            Some("5300108")
+        ));
+        let go_units = vec![("tce-go", "TCE-GO"), ("tcm-go", "TCM-GO")];
+        let go_mun = filter_audit_court_units(
+            go_units.clone(),
+            "GO",
+            Some("5208707"),
+            "municipal",
+            |u| u.0,
+            |u| u.1,
+        );
+        assert_eq!(go_mun, vec![("tcm-go", "TCM-GO")]);
+        let go_state = filter_audit_court_units(
+            go_units,
+            "GO",
+            Some("5208707"),
+            "state",
+            |u| u.0,
+            |u| u.1,
+        );
+        assert_eq!(go_state, vec![("tce-go", "TCE-GO")]);
+        assert!(is_audit_court_unit_forbidden_for_municipality(
+            "tcm-sp",
+            "TCM-SP",
+            "SP",
+            Some("3509502")
+        ));
+        assert!(!is_audit_court_unit_forbidden_for_municipality(
+            "hosp-sp",
+            "Hospital Municipal Especial",
+            "SP",
+            Some("3509502")
+        ));
     }
 }

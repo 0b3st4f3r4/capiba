@@ -52,8 +52,15 @@ pub(crate) struct S2idMunYearAgg {
     pub obitos: f64,
     pub obitos_observed: bool,
     pub prejuizo_economico_brl: f64,
+    pub prejuizo_cr_nominal: f64,
+    pub prejuizo_cr_real_nominal: f64,
+    pub prejuizo_pre_real_ambiguous: f64,
     pub has_dm: bool,
     pub has_pe: bool,
+    pub has_brl_loss: bool,
+    pub has_cr_loss: bool,
+    pub has_cr_real_loss: bool,
+    pub has_pre_real_ambiguous: bool,
     pub maior_evento_brl: Option<f64>,
     pub atraso_registro_dias_sum: i64,
     pub atraso_registro_count: usize,
@@ -268,6 +275,12 @@ pub(crate) fn stream_parse_s2id_csv<R: BufRead>(
                 entry.atraso_registro_count += 1;
             }
         }
+        let ev_date = get(i_data_evento)
+            .and_then(parse_s2id_naive_date)
+            .or_else(|| get(i_data_reg).and_then(parse_s2id_naive_date));
+        let real_start = NaiveDate::from_ymd_opt(1994, 7, 1).expect("1994-07-01");
+        let cr_real_start = NaiveDate::from_ymd_opt(1993, 8, 1).expect("1993-08-01");
+
         let dm = get(i_dm_val)
             .and_then(parse_br_float)
             .filter(|v| v.is_finite() && *v >= 0.0);
@@ -278,12 +291,26 @@ pub(crate) fn stream_parse_s2id_csv<R: BufRead>(
             entry.has_dm |= dm.is_some();
             entry.has_pe |= pe.is_some();
             let event_loss = dm.unwrap_or(0.0) + pe.unwrap_or(0.0);
-            entry.prejuizo_economico_brl += event_loss;
-            entry.maior_evento_brl = Some(
-                entry
-                    .maior_evento_brl
-                    .map_or(event_loss, |cur| cur.max(event_loss)),
-            );
+            let is_real_regime = ev_date.map_or(yr >= 1995, |d| d >= real_start);
+            let is_cr_real_regime = ev_date.map_or(yr == 1994, |d| d >= cr_real_start && d < real_start);
+            if is_real_regime {
+                entry.has_brl_loss = true;
+                entry.prejuizo_economico_brl += event_loss;
+                entry.maior_evento_brl = Some(
+                    entry
+                        .maior_evento_brl
+                        .map_or(event_loss, |cur| cur.max(event_loss)),
+                );
+            } else if is_cr_real_regime {
+                entry.has_cr_real_loss = true;
+                entry.prejuizo_cr_real_nominal += event_loss;
+            } else if ev_date.is_some() {
+                entry.has_cr_loss = true;
+                entry.prejuizo_cr_nominal += event_loss;
+            } else {
+                entry.has_pre_real_ambiguous = true;
+                entry.prejuizo_pre_real_ambiguous += event_loss;
+            }
         }
     }
 
@@ -321,10 +348,19 @@ pub(crate) fn persist_s2id_agg_db(
     let mut indicators_upserted = 0_usize;
     db.in_transaction(|tx| {
         tx.execute(
-            "DELETE FROM territory_indicators WHERE metric_key = 's2id_prejuizo_economico_brl' AND reference_year <= 1994",
+            "DELETE FROM territory_indicators WHERE metric_key IN ('s2id_prejuizo_economico_brl', 's2id_maior_evento_brl') AND reference_year <= 1993",
             &[],
         )?;
         for tid in &all_tids {
+            let has_1994_brl = by_tid
+                .get(tid)
+                .is_some_and(|series| series.iter().any(|(yr, st)| *yr == 1994 && st.has_brl_loss));
+            if !has_1994_brl {
+                tx.execute(
+                    "DELETE FROM territory_indicators WHERE territory_id = ?1 AND metric_key IN ('s2id_prejuizo_economico_brl', 's2id_maior_evento_brl') AND reference_year = 1994",
+                    &[SqlParam::from(tid.as_str())],
+                )?;
+            }
             if let Some(series) = by_tid.get(tid) {
                 let mut total_recs = 0_i64;
                 let mut latest_yr = 0_i64;
@@ -356,8 +392,8 @@ pub(crate) fn persist_s2id_agg_db(
                         metrics.push((String::from("s2id_obitos"), st.obitos, "obitos"));
                     }
                     if st.has_dm || st.has_pe {
-                        // DEC-066: Plano Real (1995+) in BRL vs 1991-1994 segregated in pre-Real currency
-                        if *yr >= 1995 {
+                        // Regimes monetários separados por corte real (`1994-07-01` = BRL; `1993-08-01..1994-06-30` = CR$; `< 1993-08-01` = Cr$).
+                        if st.has_brl_loss {
                             metrics.push((
                                 String::from("s2id_prejuizo_economico_brl"),
                                 st.prejuizo_economico_brl,
@@ -370,12 +406,39 @@ pub(crate) fn persist_s2id_agg_db(
                                     "BRL",
                                 ));
                             }
-                        } else if (1991..=1994).contains(yr) {
+                        }
+                        if st.has_cr_loss {
                             metrics.push((
-                                String::from("s2id_prejuizo_economico_pre_real_nominal"),
-                                st.prejuizo_economico_brl,
-                                "moeda_pre_real",
+                                String::from("s2id_prejuizo_economico_cr_nominal"),
+                                st.prejuizo_cr_nominal,
+                                "Cr$",
                             ));
+                        }
+                        if st.has_cr_real_loss {
+                            metrics.push((
+                                String::from("s2id_prejuizo_economico_cr_real_nominal"),
+                                st.prejuizo_cr_real_nominal,
+                                "CR$",
+                            ));
+                        }
+                        if (1991..=1994).contains(yr) {
+                            let pre_real_regimes = usize::from(st.has_cr_loss)
+                                + usize::from(st.has_cr_real_loss)
+                                + usize::from(st.has_pre_real_ambiguous);
+                            if pre_real_regimes == 1 {
+                                let nominal = if st.has_cr_loss {
+                                    st.prejuizo_cr_nominal
+                                } else if st.has_cr_real_loss {
+                                    st.prejuizo_cr_real_nominal
+                                } else {
+                                    st.prejuizo_pre_real_ambiguous
+                                };
+                                metrics.push((
+                                    String::from("s2id_prejuizo_economico_pre_real_nominal"),
+                                    nominal,
+                                    "moeda_pre_real",
+                                ));
+                            }
                         }
                     }
                     if st.atraso_registro_count > 0 {
@@ -930,5 +993,51 @@ P2;Recife;PE;12/05/2024;10/05/2024;2611606;Reconhecido;Hidrológico;12100;10;200
         assert!(st.has_decree_type_col);
         assert_eq!(st.decretos_se, 1);
         assert_eq!(st.decretos_ecp, 1);
+    }
+
+    #[test]
+    fn segregates_monetary_regimes_across_1993_and_1994_07_01_cutoffs() {
+        let s2id_csv = "\
+Protocolo_S2iD;Nome_Municipio;Sigla_UF;Data_Registro;Data_Evento;Cod_IBGE_Mun;Status;DH_total_danos_humanos_diretos;DM_total_danos_materiais;PE_PLePR
+P_CR_93;Recife;PE;10/05/1993;09/05/1993;2611606;Reconhecido;1;500000;
+P_CRREAL_93;Recife;PE;10/09/1993;09/09/1993;2611606;Reconhecido;1;2000;
+P_CRREAL_94;Recife;PE;10/03/1994;09/03/1994;2611606;Reconhecido;1;3000;
+P_BRL_94;Recife;PE;10/08/1994;09/08/1994;2611606;Reconhecido;1;400;100
+";
+        let (_, s_agg) = stream_parse_s2id_csv(&mut Cursor::new(s2id_csv.as_bytes())).expect("s2id");
+
+        let conn = open_connection(Path::new(":memory:")).expect("mem");
+        init_schema(&conn).expect("schema");
+        let now = utc_now_iso();
+        conn.execute_batch(&format!(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+             ('br', NULL, 'country', 'Brasil', NULL, '{now}'),
+             ('br-pe', 'br', 'state', 'Pernambuco', '26', '{now}'),
+             ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '{now}');"
+        ))
+        .expect("seed");
+        let db = CivicSqlDb::from_sqlite_connection(conn);
+        persist_s2id_agg_db(&db, &s_agg, "sha-s2id-regimes", Some("PE")).expect("persist");
+
+        let query_metric = |key: &str, yr: i64| -> Option<(i64, String)> {
+            db.query_opt(
+                "SELECT metric_value_x10000, unit FROM territory_indicators
+                 WHERE territory_id = 'br-pe-recife' AND metric_key = ?1 AND reference_year = ?2",
+                &[SqlParam::from(key), SqlParam::Int(yr)],
+            )
+            .unwrap()
+            .map(|r| (r.get_i64(0).unwrap(), r.get_string(1).unwrap()))
+        };
+
+        // 1993 teve Cr$ (antes 1993-08-01) E CR$ (a partir de 1993-08-01): nunca somar regimes diferentes!
+        assert_eq!(query_metric("s2id_prejuizo_economico_cr_nominal", 1993), Some((5_000_000_000, String::from("Cr$"))));
+        assert_eq!(query_metric("s2id_prejuizo_economico_cr_real_nominal", 1993), Some((20_000_000, String::from("CR$"))));
+        assert!(query_metric("s2id_prejuizo_economico_pre_real_nominal", 1993).is_none());
+        assert!(query_metric("s2id_prejuizo_economico_brl", 1993).is_none());
+
+        // 1994 separa CR$ (pré-1994-07-01) de BRL (pós-1994-07-01)
+        assert_eq!(query_metric("s2id_prejuizo_economico_cr_real_nominal", 1994), Some((30_000_000, String::from("CR$"))));
+        assert_eq!(query_metric("s2id_prejuizo_economico_pre_real_nominal", 1994), Some((30_000_000, String::from("moeda_pre_real"))));
+        assert_eq!(query_metric("s2id_prejuizo_economico_brl", 1994), Some((5_000_000, String::from("BRL"))));
     }
 }

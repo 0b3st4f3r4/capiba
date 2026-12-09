@@ -2524,9 +2524,10 @@ fn wave1b2b_round1_epistemic_and_mandate_window_guards() {
         .expect("oi ok")
         .expect("oi some");
     assert_eq!(oi.indicators.pncp_transparency_pct, None);
-    // DEC-135: truncated sources are excluded from the provenance denominator (`prov_denom = 1 < 3`),
+    // Truncated sources remain in the provenance denominator (`prov_denom = 3`), while only
+    // non-truncated audited OK sources count in the numerator (`audited_ok = 1 -> 33.3%`),
     // and corresponding axes enter `±50_000 ppm` uncertainty.
-    assert_eq!(oi.indicators.official_provenance_coverage_pct, None);
+    assert_eq!(oi.indicators.official_provenance_coverage_pct, Some(33.3));
     assert!(oi.binding_axis_inconclusive || oi.s_vital_ppm.is_none());
     assert_eq!(
         oi.indicators.ideb_anchor_basis.as_deref(),
@@ -2559,7 +2560,7 @@ fn wave1b2b_round1_epistemic_and_mandate_window_guards() {
     assert!(!bs.warning);
     assert_eq!(bs.official_vulnerability_markers, 0);
 
-    // DEC-135: 3 non-truncated sources + 1 truncated source -> prov_denom = 3 -> 100.0% coverage
+    // 3 non-truncated sources + 1 truncated source -> prov_denom = 4 -> 75.0% coverage
     // and the truncated source marks its axis as uncertain (`hw = 50_000` -> overlapping axes).
     conn.execute_batch(
         "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
@@ -2578,7 +2579,7 @@ fn wave1b2b_round1_epistemic_and_mandate_window_guards() {
     let pos_oi = evaluate_official_outcome_index(&conn, Some("br-pe-pos-trunc"))
         .expect("pos oi ok")
         .expect("pos oi some");
-    assert_eq!(pos_oi.indicators.official_provenance_coverage_pct, Some(100.0));
+    assert_eq!(pos_oi.indicators.official_provenance_coverage_pct, Some(75.0));
     assert!(pos_oi.truncated_sources.contains(&String::from("cnes_datasus")));
 
     // Mixed valid municipal target (early years) + PNE fallback (late years)

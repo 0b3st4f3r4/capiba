@@ -435,10 +435,32 @@ fn bundle_table_exists(conn: &Connection, table_name: &str) -> StoreResult<bool>
 }
 
 #[cfg(feature = "sqlite")]
+fn sqlite_schema_table_has_column(
+    conn: &Connection,
+    schema: &str,
+    table_name: &str,
+    column_name: &str,
+) -> bool {
+    let sql = format!("PRAGMA {schema}.table_info({table_name})");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    rows.flatten().any(|c| c == column_name)
+}
+
+#[cfg(feature = "sqlite")]
 fn merge_bundle_tables(conn: &Connection, bundle_db_path: &Path) -> StoreResult<Vec<String>> {
     conn.execute("ATTACH DATABASE ?1 AS bundle_db", [bundle_db_path.to_string_lossy().as_ref()])?;
 
     let mut merged_tables = Vec::new();
+    let bundle_has_codd = sqlite_schema_table_has_column(conn, "bundle_db", "territory_indicators", "codd_tag");
+    if bundle_has_codd {
+        capiba_store::territory_repo::ensure_territory_indicators_codd_tag_column(conn)?;
+    }
+    let main_has_codd = sqlite_schema_table_has_column(conn, "main", "territory_indicators", "codd_tag");
     let prev_fk: i64 = conn
         .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
         .unwrap_or(1);
@@ -621,16 +643,20 @@ fn merge_bundle_tables(conn: &Connection, bundle_db_path: &Path) -> StoreResult<
                 "territory_indicators",
                 "INSERT INTO main.territory_indicators (
                     territory_id, metric_key, metric_value_x10000, unit,
-                    reference_year, source_name, source_url, updated_at
+                    reference_year, source_name, source_url, is_provisional,
+                    reference_period, updated_at
                  )
                  SELECT territory_id, metric_key, metric_value_x10000, unit,
-                        reference_year, source_name, source_url, updated_at
+                        reference_year, source_name, source_url,
+                        COALESCE(is_provisional, 0), reference_period, updated_at
                  FROM bundle_db.territory_indicators
                  WHERE 1=1
                  ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
                     metric_value_x10000 = excluded.metric_value_x10000,
                     unit = excluded.unit,
                     source_url = COALESCE(excluded.source_url, main.territory_indicators.source_url),
+                    is_provisional = excluded.is_provisional,
+                    reference_period = COALESCE(excluded.reference_period, main.territory_indicators.reference_period),
                     updated_at = excluded.updated_at",
             ),
             (
@@ -826,7 +852,31 @@ fn merge_bundle_tables(conn: &Connection, bundle_db_path: &Path) -> StoreResult<
 
         for &(table, sql) in steps {
             if bundle_table_exists(&tx, table)? {
-                tx.execute_batch(sql)?;
+                if table == "territory_indicators" && bundle_has_codd && main_has_codd {
+                    tx.execute_batch(
+                        "INSERT INTO main.territory_indicators (
+                            territory_id, metric_key, metric_value_x10000, unit,
+                            reference_year, source_name, source_url, is_provisional,
+                            reference_period, codd_tag, updated_at
+                         )
+                         SELECT territory_id, metric_key, metric_value_x10000, unit,
+                                reference_year, source_name, source_url,
+                                COALESCE(is_provisional, 0), reference_period,
+                                COALESCE(codd_tag, 0), updated_at
+                         FROM bundle_db.territory_indicators
+                         WHERE 1=1
+                         ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                            metric_value_x10000 = excluded.metric_value_x10000,
+                            unit = excluded.unit,
+                            source_url = COALESCE(excluded.source_url, main.territory_indicators.source_url),
+                            is_provisional = excluded.is_provisional,
+                            reference_period = COALESCE(excluded.reference_period, main.territory_indicators.reference_period),
+                            codd_tag = excluded.codd_tag,
+                            updated_at = excluded.updated_at",
+                    )?;
+                } else {
+                    tx.execute_batch(sql)?;
+                }
                 merged_tables.push(String::from(table));
             }
         }
@@ -959,6 +1009,17 @@ fn copy_corpus_tables_between_dbs(
         }
         Ok(())
     }
+
+    let src_has_codd = has_table("territory_indicators")?
+        && src_db
+            .query_opt("SELECT codd_tag FROM territory_indicators LIMIT 1", &[])
+            .is_ok();
+    if src_has_codd {
+        capiba_store::territory_repo::ensure_territory_indicators_codd_tag_db(dst_db)?;
+    }
+    let dst_has_codd = dst_db
+        .query_opt("SELECT codd_tag FROM territory_indicators LIMIT 1", &[])
+        .is_ok();
 
     dst_db.in_transaction(|tx| {
         let mut merged = Vec::new();
@@ -1368,42 +1429,95 @@ fn copy_corpus_tables_between_dbs(
             merged.push(String::from("competence_routing_rules"));
         }
         if has_table("territory_indicators")? {
-            stream_table_chunks(
-                src_db,
-                check_sqlite_master,
-                "territory_id, metric_key, metric_value_x10000, unit,
-                 reference_year, source_name, source_url, updated_at",
-                "territory_indicators",
-                |rows| {
-                    exec_batched_upsert(
-                        tx,
-                        "INSERT INTO territory_indicators (
-                            territory_id, metric_key, metric_value_x10000, unit,
-                            reference_year, source_name, source_url, updated_at
-                         )",
-                        8,
-                        "ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
-                            metric_value_x10000 = excluded.metric_value_x10000,
-                            unit = excluded.unit,
-                            source_url = COALESCE(excluded.source_url, territory_indicators.source_url),
-                            updated_at = excluded.updated_at",
-                        rows,
-                        |r, p| {
-                            p.extend([
-                                p_str(r, 0)?,
-                                p_str(r, 1)?,
-                                p_i64(r, 2)?,
-                                p_str(r, 3)?,
-                                p_i64(r, 4)?,
-                                p_str(r, 5)?,
-                                p_opt_str(r, 6)?,
-                                p_str(r, 7)?,
-                            ]);
-                            Ok(())
-                        },
-                    )
-                },
-            )?;
+            if src_has_codd && dst_has_codd {
+                stream_table_chunks(
+                    src_db,
+                    check_sqlite_master,
+                    "territory_id, metric_key, metric_value_x10000, unit,
+                     reference_year, source_name, source_url, COALESCE(is_provisional, 0),
+                     reference_period, COALESCE(codd_tag, 0), updated_at",
+                    "territory_indicators",
+                    |rows| {
+                        exec_batched_upsert(
+                            tx,
+                            "INSERT INTO territory_indicators (
+                                territory_id, metric_key, metric_value_x10000, unit,
+                                reference_year, source_name, source_url, is_provisional,
+                                reference_period, codd_tag, updated_at
+                             )",
+                            11,
+                            "ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                                metric_value_x10000 = excluded.metric_value_x10000,
+                                unit = excluded.unit,
+                                source_url = COALESCE(excluded.source_url, territory_indicators.source_url),
+                                is_provisional = excluded.is_provisional,
+                                reference_period = COALESCE(excluded.reference_period, territory_indicators.reference_period),
+                                codd_tag = excluded.codd_tag,
+                                updated_at = excluded.updated_at",
+                            rows,
+                            |r, p| {
+                                p.extend([
+                                    p_str(r, 0)?,
+                                    p_str(r, 1)?,
+                                    p_i64(r, 2)?,
+                                    p_str(r, 3)?,
+                                    p_i64(r, 4)?,
+                                    p_str(r, 5)?,
+                                    p_opt_str(r, 6)?,
+                                    p_i64(r, 7)?,
+                                    p_opt_str(r, 8)?,
+                                    p_i64(r, 9)?,
+                                    p_str(r, 10)?,
+                                ]);
+                                Ok(())
+                            },
+                        )
+                    },
+                )?;
+            } else {
+                stream_table_chunks(
+                    src_db,
+                    check_sqlite_master,
+                    "territory_id, metric_key, metric_value_x10000, unit,
+                     reference_year, source_name, source_url, COALESCE(is_provisional, 0),
+                     reference_period, updated_at",
+                    "territory_indicators",
+                    |rows| {
+                        exec_batched_upsert(
+                            tx,
+                            "INSERT INTO territory_indicators (
+                                territory_id, metric_key, metric_value_x10000, unit,
+                                reference_year, source_name, source_url, is_provisional,
+                                reference_period, updated_at
+                             )",
+                            10,
+                            "ON CONFLICT(territory_id, metric_key, reference_year, source_name) DO UPDATE SET
+                                metric_value_x10000 = excluded.metric_value_x10000,
+                                unit = excluded.unit,
+                                source_url = COALESCE(excluded.source_url, territory_indicators.source_url),
+                                is_provisional = excluded.is_provisional,
+                                reference_period = COALESCE(excluded.reference_period, territory_indicators.reference_period),
+                                updated_at = excluded.updated_at",
+                            rows,
+                            |r, p| {
+                                p.extend([
+                                    p_str(r, 0)?,
+                                    p_str(r, 1)?,
+                                    p_i64(r, 2)?,
+                                    p_str(r, 3)?,
+                                    p_i64(r, 4)?,
+                                    p_str(r, 5)?,
+                                    p_opt_str(r, 6)?,
+                                    p_i64(r, 7)?,
+                                    p_opt_str(r, 8)?,
+                                    p_str(r, 9)?,
+                                ]);
+                                Ok(())
+                            },
+                        )
+                    },
+                )?;
+            }
             merged.push(String::from("territory_indicators"));
         }
         if has_table("public_facilities")? {
@@ -2338,6 +2452,97 @@ mod tests {
         assert_eq!(sig_count, 0, "runtime algedonic_signals must be stripped from corpus bundle");
         assert_eq!(cit_count, 0, "citizen_accounts must be stripped from corpus bundle");
         assert_eq!(fac_count, 1, "curated public_facilities must be preserved");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_corpus_bundle_preserves_provisional_reference_period_and_codd_tag() {
+        let root = unique_tmp_dir("bitemporal_codd");
+        let src_db = root.join("src.db");
+        let src_static = root.join("src_static");
+        let bundle_dir = root.join("bundle");
+        let dst_db = root.join("dst.db");
+        let dst_static = root.join("dst_static");
+        fs::create_dir_all(&src_static).expect("mkdir src_static");
+        fs::create_dir_all(&dst_static).expect("mkdir dst_static");
+
+        {
+            let conn = open_connection(&src_db).expect("open src");
+            init_schema(&conn).expect("init src");
+            conn.execute_batch(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                    ('br', NULL, 'country', 'Brasil', '76', '{}', '2026-01-01T00:00:00Z'),
+                    ('br-pe-rec', 'br', 'municipality', 'Recife', '2611606', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z');",
+            )
+            .expect("seed territories");
+            let db = capiba_store::sql_db::SqliteConnRef(&conn);
+            capiba_store::territory_repo::upsert_territory_indicator_with_codd_db(
+                &db,
+                "br-pe-rec",
+                "siconfi_rgf05_caixa_liquida_brl",
+                -15_000_000,
+                "brl",
+                2025,
+                "SICONFI RGF",
+                Some("https://apidatalake.tesouro.gov.br/rgf"),
+                true,
+                Some("2025-Q2"),
+                capiba_store::territory_repo::CODD_TAG_KNOWN,
+                "2025-07-31T00:00:00Z",
+            )
+            .expect("known provisional");
+            capiba_store::territory_repo::upsert_territory_indicator_with_codd_db(
+                &db,
+                "br-pe-rec",
+                "anatel_sombra_digital_flag",
+                0,
+                "flag_0_1",
+                2026,
+                "ANATEL",
+                None,
+                false,
+                Some("2026"),
+                capiba_store::territory_repo::CODD_TAG_INAPPLICABLE,
+                "2026-01-15T00:00:00Z",
+            )
+            .expect("imark");
+        }
+        {
+            let dst_conn = open_connection(&dst_db).expect("open dst");
+            init_schema(&dst_conn).expect("init dst");
+        }
+
+        let seed = "corpus-bundle-codd-test-seed";
+        export_corpus_bundle(&src_db, &src_static, &bundle_dir, Some(seed)).expect("export");
+        let kp = HybridKeypair::from_seed_material(seed).expect("kp");
+        let report = apply_corpus_bundle(&dst_db, &dst_static, &bundle_dir, &[kp.public_key_info()])
+            .expect("apply");
+        assert!(report.tables_merged.iter().any(|t| t == "territory_indicators"));
+
+        let dst_conn = open_connection(&dst_db).expect("reopen dst");
+        let (prov, ref_p, tag_known): (i64, Option<String>, i64) = dst_conn
+            .query_row(
+                "SELECT is_provisional, reference_period, codd_tag
+                 FROM territory_indicators
+                 WHERE territory_id = 'br-pe-rec' AND metric_key = 'siconfi_rgf05_caixa_liquida_brl'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("query merged known");
+        assert_eq!(prov, 1);
+        assert_eq!(ref_p.as_deref(), Some("2025-Q2"));
+        assert_eq!(tag_known, i64::from(capiba_store::territory_repo::CODD_TAG_KNOWN));
+
+        let tag_imark: i64 = dst_conn
+            .query_row(
+                "SELECT codd_tag FROM territory_indicators
+                 WHERE territory_id = 'br-pe-rec' AND metric_key = 'anatel_sombra_digital_flag'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query merged imark");
+        assert_eq!(tag_imark, i64::from(capiba_store::territory_repo::CODD_TAG_INAPPLICABLE));
 
         let _ = fs::remove_dir_all(&root);
     }
