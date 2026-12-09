@@ -1115,7 +1115,7 @@ pub fn get_silent_high_value_audit_queue_scoped(
             .into_iter()
             .filter_map(|mut c| {
                 if c.capital_divergence_alert
-                    || c.total_signals != 0
+                    || c.corroborated_signals != 0
                     || (c.field_audits_count != 0 && !c.s3star_reopened)
                 {
                     return None;
@@ -1124,19 +1124,21 @@ pub fn get_silent_high_value_audit_queue_scoped(
                     c.applied_silence_threshold_cents = Some(explicit);
                     c.threshold_basis = Some(String::from("explicit_min_value_cents"));
                     c.budget_basis = None;
-                    if c.total_value_cents >= explicit {
-                        c.observability_status =
-                            String::from(ObservabilityStatus::UnverifiedHighValueSilence.as_code());
-                        c.observability_label = String::from(
-                            ObservabilityStatus::UnverifiedHighValueSilence.label_pt(),
-                        );
-                    }
                     explicit
                 } else {
                     c.applied_silence_threshold_cents
                         .unwrap_or(HIGH_VALUE_SILENCE_CENTS)
                 };
-                (c.total_value_cents >= effective_threshold).then_some(c)
+                if c.total_value_cents >= effective_threshold {
+                    c.observability_status =
+                        String::from(ObservabilityStatus::UnverifiedHighValueSilence.as_code());
+                    c.observability_label = String::from(
+                        ObservabilityStatus::UnverifiedHighValueSilence.label_pt(),
+                    );
+                    Some(c)
+                } else {
+                    None
+                }
             })
             .collect();
     silent.sort_by(|a, b| {

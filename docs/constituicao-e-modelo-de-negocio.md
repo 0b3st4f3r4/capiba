@@ -11,10 +11,13 @@ O Capiba é estruturado como um **Comuns de Contrapoder Cívico** (*Civic Counte
 As quatro cláusulas abaixo constituem o núcleo imutável da governança do Capiba. Nenhuma reforma estatutária, contrato comercial, convênio ou versão distribuída sob a marca institucional pode revogá-las ou relativizá-las:
 
 1. **Cláusula Pétrea I — Zero Receita, Patrocínio ou Governança B2G e de Entes Auditáveis**
-   - É terminantemente proibido aceitar receitas diretas ou indiretas, contratos de licenciamento, encomendas tecnológicas, patrocínios, emendas impositivas, taxas de uso ou assentos de governança provenientes de:
-     - entes públicos auditáveis pela plataforma (União, Estados, Distrito Federal, Municípios, autarquias, fundações e empresas estatais);
+   - É terminantemente proibido aceitar receitas diretas ou indiretas, contratos de licenciamento, encomendas tecnológicas, patrocínios, emendas impositivas, fundos partidários/eleitorais, taxas de uso ou assentos de governança provenientes de:
+     - **entes públicos estatais auditáveis pela plataforma** (União, Estados, Distrito Federal, Municípios, autarquias, fundações públicas — **inclusive universidades públicas e institutos públicos de pesquisa estatais** —, empresas estatais, órgãos do Ministério Público, Defensorias, Tribunais de Contas e conselhos estatais vinculados à Administração Pública);
      - empresas contratadas, fornecedoras registradas no PNCP/QSA, consórcios ou concessionárias de serviços públicos sujeitas à auditoria cívica do Capiba;
-     - partidos políticos, mandatos parlamentares ou grupos de interesse vinculados a agentes políticos auditáveis.
+     - partidos políticos, fundos partidários/eleitorais (FEFC), mandatos parlamentares ou grupos de interesse vinculados a agentes políticos auditáveis.
+   - **Delimitação estrita entre `B2Counterpower` e entes públicos/universidades públicas**:
+     - Contratos remunerados **B2Counterpower** limitam-se exclusivamente a **entidades privadas sem fins lucrativos da sociedade civil organizada, OSCs, sindicatos, observatórios sociais independentes, veículos independentes, redes comunitárias e universidades/clínicas jurídicas privadas ou comunitárias sem contrato com o poder público auditável** (verificada em banco a inexistência de contrato público/PNCP, vínculo B2G ou fundo partidário, além da quarentena de 36 meses do Mantenedor e do teto `<= 5%` por `cnpj_root_8` e ano fiscal no `audit_ledger`).
+     - **Universidades públicas (autarquias ou fundações públicas estatais), clínicas jurídicas de instituições públicas e conselhos públicos de controle social** fruem integralmente das ferramentas, dados e espelhos sob acesso aberto e gratuito (`Cláusula Pétrea III`) e do direito de auditoria e *fork* pacífico (`Cláusula Pétrea IV`), podendo também compor custódia criptográfica rotativa sem vínculo comercial com a mantenedora, **mas jamais podem celebrar contratos remunerados `B2Counterpower`, pagar taxas ou aportar recursos orçamentários públicos à mantenedora**.
    - O Capiba **não é GovTech** e não vende acesso, moderação, selos reputacionais ou painéis gerenciais ao Estado auditado.
 
 2. **Cláusula Pétrea II — Zero Extração ou Monetização de Dados ou Atenção da População**
@@ -42,7 +45,7 @@ Para sustentar as 4 Cláusulas Pétreas no ordenamento jurídico brasileiro sem 
 
 ### 2.2 Travas Estatutárias Anti-Captura
 
-- **Teto Estatutário Rígido de `<= 5%` por Financiador**: Nenhuma pessoa física, fundação filantrópica, entidade sindical, contratante B2Counterpower ou grupo ligado pode concentrar mais de **5% (cinco por cento) da receita anual total** da mantenedora. Contribuições ou contratos excedentes são recusados ou redirecionados exclusivamente para reserva de patrimônio líquido inalienável sem direito a voto, veto ou assento diretivo.
+- **Teto Estatutário Rígido de `<= 5%` por Financiador (`cnpj_root_8` + Ano Fiscal)**: Nenhuma pessoa física, fundação filantrópica privada, entidade sindical, contratante B2Counterpower ou grupo empresarial ligado (agregado compulsoriamente por raiz de CNPJ de 8 dígitos — `cnpj_root_8` — e ano fiscal diretamente a partir dos lançamentos imutáveis no `audit_ledger`, vedada a autodeclaração) pode concentrar mais de **5% (cinco por cento) da receita anual total** da mantenedora. Contribuições ou contratos excedentes, bem como aportes de entes públicos estatais/B2G, contratadas públicas ou fundos partidários, são recusados de plano na camada de admissão contábil.
 - **Proibição de Porta Giratória (*Revolving Door*)**:
   - É vedada a eleição ou contratação para a diretoria executiva, conselho fiscal ou colegiado técnico de qualquer pessoa que tenha ocupado cargo comissionado de direção/assessoramento superior no Poder Executivo ou atuado como sócia/administradora de contratada/concessionária auditável nos **36 meses anteriores**, bem como é imposta quarentena estatutária equivalente após o desligamento.
   - A violação acarreta destituição automática do mandato institucional e registro público do fato.
@@ -53,15 +56,15 @@ Para sustentar as 4 Cláusulas Pétreas no ordenamento jurídico brasileiro sem 
 
 ## 3. Portfólio de Sustentabilidade B2Counterpower
 
-A sustentabilidade corrente da mantenedora apoia-se em serviços técnicos especializados voltados exclusivamente a **organizações de contrapoder, controle social, pesquisa e litigância de interesse público** (*B2Counterpower*), sem jamais cobrar do cidadão ou vender serviços a entes auditáveis:
+A sustentabilidade corrente da mantenedora apoia-se em serviços técnicos especializados voltados exclusivamente a **organizações privadas da sociedade civil, entidades de contrapoder, controle social não-estatal, pesquisa independente e litigância de interesse público sem contrato governamental** (*B2Counterpower*), sem jamais cobrar do cidadão ou celebrar contratos onerosos com entes públicos estatais, universidades públicas ou entidades contratadas/auditáveis (Cláusula Pétrea I):
 
 1. **Nós Federados Gerenciados, Participação em Quóruns FROST e Espelhos ETL**
-   - Provisionamento, monitoramento e operação de nós federados dedicados, infraestrutura de assinatura com limiar (**FROST `t-of-n`**) e espelhos completos de ingestão oficial (`capiba-etl` com Proveniência dos 6 Eixos A–F) para **sindicatos, observatórios sociais, universidades, veículos independentes e redes comunitárias**.
+   - Provisionamento, monitoramento e operação de nós federados dedicados, infraestrutura de assinatura com limiar (**FROST `t-of-n`**) e espelhos completos de ingestão oficial (`capiba-etl` com Proveniência dos 6 Eixos A–F) contratados por **sindicatos, observatórios sociais independentes, OSCs, fundações privadas sem contrato governamental, veículos independentes e redes comunitárias** (universidades públicas e órgãos estatais operam apenas espelhos/forks próprios em acesso aberto sem contrato remunerado com a mantenedora).
    - Garante soberania de cópia, baixa latência territorial e continuidade arquivística (`L24`) mesmo diante de indisponibilidades ou pressões judiciais/políticas contra um nó isolado.
 
 2. **Pacotes de Auditoria Forense Reproduzíveis Sob Demanda**
    - Montagem, validação determinística e empacotamento criptográfico de dossiês reprodutíveis cruzando **PNCP × QSA (Receita Federal) × Emendas Parlamentares (TransfereGov/MGI) × SICONFI (LOA) × Evidências de Campo / Sistema 3\*** (`field_audits_s3star`).
-   - Destinados a **clínicas jurídicas universitárias, núcleos de litigância estratégica, organizações de direitos humanos e conselhos de controle social**, entregues com hashes SHA-256 das fontes oficiais primárias, trilha completa de `territory_data_provenance` e assinaturas pós-quânticas verificáveis.
+   - Contratados em regime `B2Counterpower` exclusivamente por **organizações de direitos humanos, núcleos privados de litigância estratégica, sindicatos e clínicas jurídicas de entidades privadas/comunitárias sem contrato público**, entregues com hashes SHA-256 das fontes oficiais primárias, trilha completa de `territory_data_provenance` e assinaturas pós-quânticas verificáveis (clínicas jurídicas de universidades públicas e conselhos estatais acessam o mesmo acervo aberto gratuitamente pela Cláusula Pétrea III, sem relação contratual onerosa).
 
 3. **Treinamento em Auditoria de Campo `S3*` e Implantação Territorial**
    - Programas de formação presencial e remota para auditoria comunitária proativa de contratos e equipamentos em **silêncio de alto valor (`Sistema 3*`)**, validação anti-maquiagem de respostas oficiais, uso seguro de canais protocolares (Fala.BR, MP, Defensoria, TCE/TCU) e capacitação técnica para implantação autônoma ou *fork* local (`ForkLocalLineage`).

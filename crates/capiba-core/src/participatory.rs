@@ -312,6 +312,50 @@ struct VoiceGroupAccumulator {
     sample_count: usize,
     comprehension_sum_ppm: i128,
     expression_confusion_count: u32,
+    low_edu_sample_count: usize,
+    low_edu_comprehension_sum_ppm: i128,
+    low_edu_expression_confusion_count: u32,
+    unlinked_sample_count: usize,
+    unlinked_comprehension_sum_ppm: i128,
+    unlinked_expression_confusion_count: u32,
+}
+
+#[derive(Default, Clone, Copy)]
+struct SubgroupTaskAccumulator {
+    count: usize,
+    task1_ok: usize,
+    task2_ok: usize,
+    task3_ok: usize,
+    task4_ok: usize,
+}
+
+impl SubgroupTaskAccumulator {
+    #[inline]
+    fn record(&mut self, r: &ParticipatorySessionRecord) {
+        self.count += 1;
+        if r.task1_completed {
+            self.task1_ok += 1;
+        }
+        if r.task2_completed {
+            self.task2_ok += 1;
+        }
+        if r.task3_completed {
+            self.task3_ok += 1;
+        }
+        if r.task4_completed {
+            self.task4_ok += 1;
+        }
+    }
+
+    #[inline]
+    fn completion_ppms(self) -> [i64; 4] {
+        [
+            ratio_ppm(self.task1_ok, self.count),
+            ratio_ppm(self.task2_ok, self.count),
+            ratio_ppm(self.task3_ok, self.count),
+            ratio_ppm(self.task4_ok, self.count),
+        ]
+    }
 }
 
 #[inline]
@@ -336,13 +380,13 @@ pub fn evaluate_participatory_validation(
     let mut rejected_sessions_count: usize = 0;
 
     let mut macro_region_counts: [usize; 5] = [0; 5];
+    let mut macro_region_tasks: [SubgroupTaskAccumulator; 5] = [SubgroupTaskAccumulator::default(); 5];
     let mut unlinked_residents_count: usize = 0;
     let mut low_education_count: usize = 0;
 
-    let mut task1_ok: usize = 0;
-    let mut task2_ok: usize = 0;
-    let mut task3_ok: usize = 0;
-    let mut task4_ok: usize = 0;
+    let mut global_tasks = SubgroupTaskAccumulator::default();
+    let mut low_edu_tasks = SubgroupTaskAccumulator::default();
+    let mut unlinked_tasks = SubgroupTaskAccumulator::default();
     let mut plain_guide_jargon_leaks: u32 = 0;
 
     let mut coercion_area_violations: usize = 0;
@@ -372,25 +416,18 @@ pub fn evaluate_participatory_validation(
         }
 
         valid_sessions_count += 1;
-        macro_region_counts[record.macro_region.index()] += 1;
+        let region_idx = record.macro_region.index();
+        macro_region_counts[region_idx] += 1;
+        macro_region_tasks[region_idx].record(record);
+        global_tasks.record(record);
 
         if !record.has_associative_or_council_link {
             unlinked_residents_count += 1;
+            unlinked_tasks.record(record);
         }
         if record.low_education {
             low_education_count += 1;
-        }
-        if record.task1_completed {
-            task1_ok += 1;
-        }
-        if record.task2_completed {
-            task2_ok += 1;
-        }
-        if record.task3_completed {
-            task3_ok += 1;
-        }
-        if record.task4_completed {
-            task4_ok += 1;
+            low_edu_tasks.record(record);
         }
         if record.plain_guide_active {
             plain_guide_jargon_leaks =
@@ -401,12 +438,26 @@ pub fn evaluate_participatory_validation(
         let biome_norm = record.biome_key.trim().to_ascii_lowercase();
         if !uf_norm.is_empty() && !biome_norm.is_empty() {
             let entry = voice_groups.entry((uf_norm, biome_norm)).or_default();
+            let comp = i128::from(record.regional_voice_comprehension_ppm.clamp(0, SCALE));
             entry.sample_count += 1;
-            entry.comprehension_sum_ppm +=
-                i128::from(record.regional_voice_comprehension_ppm.clamp(0, SCALE));
+            entry.comprehension_sum_ppm += comp;
             entry.expression_confusion_count = entry
                 .expression_confusion_count
                 .saturating_add(record.expression_confusion_count);
+            if record.low_education {
+                entry.low_edu_sample_count += 1;
+                entry.low_edu_comprehension_sum_ppm += comp;
+                entry.low_edu_expression_confusion_count = entry
+                    .low_edu_expression_confusion_count
+                    .saturating_add(record.expression_confusion_count);
+            }
+            if !record.has_associative_or_council_link {
+                entry.unlinked_sample_count += 1;
+                entry.unlinked_comprehension_sum_ppm += comp;
+                entry.unlinked_expression_confusion_count = entry
+                    .unlinked_expression_confusion_count
+                    .saturating_add(record.expression_confusion_count);
+            }
         }
     }
 
@@ -419,21 +470,53 @@ pub fn evaluate_participatory_validation(
     let all_macro_regions_covered = missing_macro_regions.is_empty();
 
     let unlinked_residents_ppm = ratio_ppm(unlinked_residents_count, valid_sessions_count);
-    let unlinked_quota_met =
-        valid_sessions_count > 0 && unlinked_residents_ppm >= MIN_UNLINKED_RESIDENTS_RATIO_PPM;
+    let unlinked_quota_met = valid_sessions_count > 0
+        && unlinked_residents_ppm >= MIN_UNLINKED_RESIDENTS_RATIO_PPM
+        && unlinked_residents_count >= MIN_LOW_EDUCATION_SAMPLE_SIZE;
     let low_education_quota_met = low_education_count >= MIN_LOW_EDUCATION_SAMPLE_SIZE;
     let sample_valid = valid_sessions_count >= MIN_PARTICIPATORY_SAMPLE_SIZE
         && all_macro_regions_covered
         && unlinked_quota_met
         && low_education_quota_met;
 
-    let task1_completion_ppm = ratio_ppm(task1_ok, valid_sessions_count);
-    let task2_completion_ppm = ratio_ppm(task2_ok, valid_sessions_count);
-    let task3_completion_ppm = ratio_ppm(task3_ok, valid_sessions_count);
-    let task4_completion_ppm = ratio_ppm(task4_ok, valid_sessions_count);
+    let [
+        task1_completion_ppm,
+        task2_completion_ppm,
+        task3_completion_ppm,
+        task4_completion_ppm,
+    ] = global_tasks.completion_ppms();
     let tasks_2_to_4_min_completion_ppm = task2_completion_ppm
         .min(task3_completion_ppm)
         .min(task4_completion_ppm);
+
+    // Anti-Simpson Leontief intragroup gate:
+    // Vulnerable strata (`low_education`, `unlinked_residents`, and any macroregion with `n >= 30`)
+    // MUST meet Task 1 (>= 80%) and Tasks 2..4 (>= 75%) intragroup, never masked by global averages.
+    let mut effective_task_ppms = [
+        task1_completion_ppm,
+        task2_completion_ppm,
+        task3_completion_ppm,
+        task4_completion_ppm,
+    ];
+    let fold_subgroup = |acc: SubgroupTaskAccumulator, eff: &mut [i64; 4]| {
+        let sub = acc.completion_ppms();
+        for idx in 0..4 {
+            eff[idx] = eff[idx].min(sub[idx]);
+        }
+    };
+    if low_edu_tasks.count > 0 {
+        fold_subgroup(low_edu_tasks, &mut effective_task_ppms);
+    }
+    if unlinked_tasks.count > 0 {
+        fold_subgroup(unlinked_tasks, &mut effective_task_ppms);
+    }
+    for region_acc in macro_region_tasks {
+        if region_acc.count >= MIN_LOW_EDUCATION_SAMPLE_SIZE {
+            fold_subgroup(region_acc, &mut effective_task_ppms);
+        }
+    }
+
+    let [eff_t1_ppm, eff_t2_ppm, eff_t3_ppm, eff_t4_ppm] = effective_task_ppms;
 
     let safety_audit_passed = rejected_sessions_count == 0;
 
@@ -458,18 +541,18 @@ pub fn evaluate_participatory_validation(
         });
     }
 
-    if task1_completion_ppm < TASK1_MIN_COMPLETION_PPM {
+    if eff_t1_ppm < TASK1_MIN_COMPLETION_PPM {
         stop_the_line_triggered = true;
         stop_the_line_reasons.push(StopTheLineReason::Task1BelowThreshold {
-            actual_ppm: task1_completion_ppm,
+            actual_ppm: eff_t1_ppm,
             required_ppm: TASK1_MIN_COMPLETION_PPM,
         });
     }
 
     for (task_number, actual_ppm) in [
-        (2_u8, task2_completion_ppm),
-        (3_u8, task3_completion_ppm),
-        (4_u8, task4_completion_ppm),
+        (2_u8, eff_t2_ppm),
+        (3_u8, eff_t3_ppm),
+        (4_u8, eff_t4_ppm),
     ] {
         if actual_ppm < TASKS_2_TO_4_MIN_COMPLETION_PPM {
             stop_the_line_triggered = true;
@@ -491,11 +574,27 @@ pub fn evaluate_participatory_validation(
     let mut localized_voice_fallbacks = Vec::new();
     for ((uf, biome_key), group) in voice_groups {
         let count_i128 = i128::try_from(group.sample_count).unwrap_or(1).max(1);
-        let comprehension_ppm = i64::try_from(group.comprehension_sum_ppm / count_i128)
+        let mut comprehension_ppm = i64::try_from(group.comprehension_sum_ppm / count_i128)
             .unwrap_or(0)
             .clamp(0, SCALE);
+        if group.low_edu_sample_count > 0 {
+            let le_count = i128::try_from(group.low_edu_sample_count).unwrap_or(1).max(1);
+            let le_comp = i64::try_from(group.low_edu_comprehension_sum_ppm / le_count)
+                .unwrap_or(0)
+                .clamp(0, SCALE);
+            comprehension_ppm = comprehension_ppm.min(le_comp);
+        }
+        if group.unlinked_sample_count > 0 {
+            let ul_count = i128::try_from(group.unlinked_sample_count).unwrap_or(1).max(1);
+            let ul_comp = i64::try_from(group.unlinked_comprehension_sum_ppm / ul_count)
+                .unwrap_or(0)
+                .clamp(0, SCALE);
+            comprehension_ppm = comprehension_ppm.min(ul_comp);
+        }
         let low_comprehension = comprehension_ppm < LOCALIZED_VOICE_MIN_COMPREHENSION_PPM;
-        let has_confusion = group.expression_confusion_count > 0;
+        let has_confusion = group.expression_confusion_count > 0
+            || group.low_edu_expression_confusion_count > 0
+            || group.unlinked_expression_confusion_count > 0;
         if low_comprehension || has_confusion {
             let reason_code = match (low_comprehension, has_confusion) {
                 (true, true) => "comprehension_below_750k_and_expression_confusion",
@@ -699,10 +798,12 @@ mod tests {
             } if *actual_ppm < 800_000
         )));
 
-        // Exact Task 1 boundary 48/60 = 800_000 ppm passes
+        // Exact Task 1 boundary 48/60 = 800_000 ppm passes only when balanced intragroup (24/30 per stratum)
         let mut t1_exact = build_passing_national_sample(ParticipatoryWave::Wave2Continuous);
-        for s in t1_exact.iter_mut().take(12) {
-            s.task1_completed = false;
+        for (idx, s) in t1_exact.iter_mut().enumerate() {
+            if idx % 5 == 0 {
+                s.task1_completed = false;
+            }
         }
         let r1_ok = evaluate_participatory_validation(ParticipatoryWave::Wave2Continuous, &t1_exact);
         assert_eq!(r1_ok.task1_completion_ppm, 800_000);
@@ -962,5 +1063,90 @@ mod tests {
             report.localized_voice_fallbacks[0].reason_code,
             "comprehension_below_750k_and_expression_confusion"
         );
+    }
+
+    #[test]
+    fn simpson_paradox_blocks_release_when_vulnerable_subgroup_fails_despite_passing_global_average() {
+        let slots = [
+            (MacroRegionCode::N, "AM", "amazonia"),
+            (MacroRegionCode::NE, "PE", "caatinga"),
+            (MacroRegionCode::CO, "GO", "cerrado"),
+            (MacroRegionCode::SE, "MG", "mata-atlantica"),
+            (MacroRegionCode::S, "RS", "pampa"),
+        ];
+        // Case 1: N = 150 -> 120 high-education (100% Task 1) + 30 low-education (only 50% Task 1).
+        // Global Task 1 = 135/150 = 900_000 ppm (>= 800_000!), yet intragroup low_education = 500_000 ppm!
+        let mut simpson_low_edu = Vec::with_capacity(150);
+        for i in 0..150 {
+            let (region, uf, biome) = slots[i % slots.len()];
+            let mut s = make_session(i, ParticipatoryWave::Wave2Continuous, region, uf, biome);
+            s.has_associative_or_council_link = i >= 75; // 50% unlinked (75/150 >= 30)
+            s.low_education = i < 30; // exact n = 30 low-education stratum
+            if s.low_education && i % 2 == 0 {
+                s.task1_completed = false;
+            }
+            simpson_low_edu.push(s);
+        }
+        let rep1 = evaluate_participatory_validation(
+            ParticipatoryWave::Wave2Continuous,
+            &simpson_low_edu,
+        );
+        assert!(rep1.sample_valid);
+        assert_eq!(rep1.task1_completion_ppm, 900_000);
+        assert!(rep1.stop_the_line_triggered);
+        assert!(rep1.release_blocked);
+        assert!(!rep1.release_approved);
+        assert!(rep1.stop_the_line_reasons.iter().any(|r| matches!(
+            r,
+            StopTheLineReason::Task1BelowThreshold {
+                actual_ppm: 500_000,
+                required_ppm: 800_000,
+            }
+        )));
+
+        // Case 2: Unlinked residents (n = 60 >= 30) fail Task 3 at 50% while linked (n = 120) pass at 100%.
+        // Global Task 3 = 150/180 = 833_333 ppm (>= 750_000!), yet intragroup unlinked = 500_000 ppm!
+        let mut simpson_unlinked = Vec::with_capacity(180);
+        for i in 0..180 {
+            let (region, uf, biome) = slots[i % slots.len()];
+            let mut s = make_session(i, ParticipatoryWave::Wave2Continuous, region, uf, biome);
+            s.has_associative_or_council_link = i < 90; // 90 linked, 90 unlinked (>= 30)
+            s.low_education = i % 3 == 0; // 60 low-education (>= 30), split evenly across linked/unlinked
+            if !s.has_associative_or_council_link && i % 2 == 0 {
+                s.task3_completed = false; // 45/90 = 500_000 ppm unlinked
+            }
+            simpson_unlinked.push(s);
+        }
+        let rep2 = evaluate_participatory_validation(
+            ParticipatoryWave::Wave2Continuous,
+            &simpson_unlinked,
+        );
+        assert!(rep2.sample_valid);
+        assert_eq!(rep2.task3_completion_ppm, 750_000);
+        assert!(rep2.stop_the_line_triggered);
+        assert!(rep2.release_blocked);
+        assert!(rep2.stop_the_line_reasons.iter().any(|r| matches!(
+            r,
+            StopTheLineReason::Tasks2To4BelowThreshold {
+                task_number: 3,
+                actual_ppm: 500_000,
+                required_ppm: 750_000,
+            }
+        )));
+
+        // Case 3: Regional voice Simpson's paradox — overall ("PE", "caatinga") avg >= 750k,
+        // but low_education inside ("PE", "caatinga") has 600_000 ppm -> emits fallback directive!
+        let mut voice_mask = build_passing_national_sample(ParticipatoryWave::Wave2Continuous);
+        for s in &mut voice_mask {
+            if s.uf == "PE" && s.biome_key == "caatinga" {
+                s.regional_voice_comprehension_ppm = if s.low_education { 600_000 } else { 1_000_000 };
+            }
+        }
+        let rep3 =
+            evaluate_participatory_validation(ParticipatoryWave::Wave2Continuous, &voice_mask);
+        assert_eq!(rep3.localized_voice_fallbacks.len(), 1);
+        assert_eq!(rep3.localized_voice_fallbacks[0].uf, "PE");
+        assert_eq!(rep3.localized_voice_fallbacks[0].comprehension_ppm, 600_000);
+        assert!(rep3.localized_voice_fallbacks[0].fallback_to_neutral_plain_language);
     }
 }

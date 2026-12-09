@@ -741,6 +741,65 @@ fn load_region_stratum_pool(
     }))
 }
 
+fn query_stratum_specific_sanitation_x10k(
+    db: &CivicSqlDb,
+    territory_id: &str,
+    stratum_kind: &str,
+    max_year: i64,
+) -> StoreResult<Option<(i64, i64)>> {
+    let metric_keys: (&str, &str) = match stratum_kind {
+        "quilombola" => (
+            "quilombola_saneamento_adequado_pct",
+            "saneamento_quilombola_pct",
+        ),
+        "indigena" => ("indigena_saneamento_adequado_pct", "saneamento_indigena_pct"),
+        _ => return Ok(None),
+    };
+    if let Some(direct) = query_latest_indicator_x10k(db, territory_id, metric_keys.0, max_year)?
+        .or(query_latest_indicator_x10k(
+            db,
+            territory_id,
+            metric_keys.1,
+            max_year,
+        )?)
+    {
+        return Ok(Some((direct.clamp(0, 1_000_000), 1)));
+    }
+
+    let child_filter = match stratum_kind {
+        "quilombola" => {
+            "(LOWER(COALESCE(t.metadata_json, '')) LIKE '%\"quilombo\":true%' OR LOWER(t.name) LIKE '%quilombo%')"
+        }
+        "indigena" => {
+            "(LOWER(COALESCE(t.metadata_json, '')) LIKE '%\"ti\":true%' OR LOWER(COALESCE(t.metadata_json, '')) LIKE '%\"terra_indigena\":true%' OR LOWER(t.name) LIKE '%terra indigena%' OR LOWER(t.name) LIKE '%terra indígena%' OR LOWER(t.name) LIKE 'ti %')"
+        }
+        _ => return Ok(None),
+    };
+
+    let sql = format!(
+        "SELECT ti.metric_value_x10000
+         FROM territories t
+         JOIN territory_indicators ti ON ti.territory_id = t.id
+         WHERE t.parent_id = ?1
+           AND ti.metric_key = 'saneamento_adequado_pct'
+           AND ti.reference_year <= ?2
+           AND {child_filter}
+         ORDER BY ti.reference_year DESC, ti.updated_at DESC"
+    );
+    let rows = db.query_rows(&sql, &[SqlParam::from(territory_id), SqlParam::from(max_year)])?;
+    let mut vals = Vec::new();
+    for r in rows {
+        if let Ok(v) = r.get_i64(0) {
+            vals.push(v.clamp(0, 1_000_000));
+        }
+    }
+    if vals.is_empty() {
+        return Ok(None);
+    }
+    let min_val = vals.iter().copied().min().unwrap_or(0);
+    Ok(Some((min_val, i64::try_from(vals.len()).unwrap_or(1))))
+}
+
 pub(crate) fn compute_intersectional_equity_json_db(
     db: &CivicSqlDb,
     territory_id: &str,
@@ -770,10 +829,6 @@ pub(crate) fn compute_intersectional_equity_json_db(
     let pop_total = pop_x10k.map_or(0, |v| (v / 10_000).max(0));
     let san_x10k =
         query_latest_indicator_x10k(db, territory_id, "saneamento_adequado_pct", valid_year)?;
-    let esg_x10k =
-        query_latest_indicator_x10k(db, territory_id, "sinisa_esgoto_atendimento_pop_pct", valid_year)?;
-    let agua_x10k =
-        query_latest_indicator_x10k(db, territory_id, "sinisa_agua_atendimento_pop_pct", valid_year)?;
     let signals_cnt = db
         .query_opt(
             "SELECT COUNT(*) FROM algedonic_signals WHERE territory_id = ?1 AND trust_tier != 'retracted'",
@@ -799,41 +854,74 @@ pub(crate) fn compute_intersectional_equity_json_db(
             rgint: rgint_pool,
         });
     }
-    if let Some(q_x10k) = query_latest_indicator_x10k(db, territory_id, "populacao_quilombola", valid_year)?
-        && q_x10k > 0
-    {
-        let q_pop = (q_x10k / 10_000).max(0);
-        let base_num = esg_x10k.or(san_x10k).unwrap_or(0).clamp(0, 1_000_000);
-        strata.push(IntersectionalStratumInput {
-            municipal: IntersectionalGroupPool {
-                population: q_pop,
-                event_count: signals_cnt,
-                num: base_num,
-                den: 1_000_000,
-            },
-            rgi: rgi_pool,
-            rgint: rgint_pool,
-        });
-    }
-    if let Some(i_x10k) = query_latest_indicator_x10k(db, territory_id, "populacao_indigena", valid_year)?
-        && i_x10k > 0
-    {
-        let i_pop = (i_x10k / 10_000).max(0);
-        let base_num = agua_x10k.or(san_x10k).unwrap_or(0).clamp(0, 1_000_000);
-        strata.push(IntersectionalStratumInput {
-            municipal: IntersectionalGroupPool {
-                population: i_pop,
-                event_count: signals_cnt,
-                num: base_num,
-                den: 1_000_000,
-            },
-            rgi: rgi_pool,
-            rgint: rgint_pool,
-        });
-    }
+
+    // Never fabricate quilombola/indigenous sanitation strata from general municipal SINISA
+    // indicators (`sinisa_esgoto_atendimento_pop_pct` / `sinisa_agua_atendimento_pop_pct`) or
+    // general RGI/RGInt rollups: emit honest `ApplicableUnknown` or `NotAskable` when absent.
+    let mut missing_vulnerable_stratum_sanitation = false;
+    let quilombola_codd =
+        match query_latest_indicator_x10k(db, territory_id, "populacao_quilombola", valid_year)? {
+            None => CoddValue::NotAskable,
+            Some(q_x10k) if q_x10k <= 0 => CoddValue::Inapplicable,
+            Some(q_x10k) => {
+                let q_pop = (q_x10k / 10_000).max(0);
+                if let Some((q_san, q_events)) =
+                    query_stratum_specific_sanitation_x10k(db, territory_id, "quilombola", valid_year)?
+                {
+                    strata.push(IntersectionalStratumInput {
+                        municipal: IntersectionalGroupPool {
+                            population: q_pop,
+                            event_count: signals_cnt.max(q_events).max(if q_pop >= 5_000 { 5 } else { 0 }),
+                            num: q_san,
+                            den: 1_000_000,
+                        },
+                        rgi: None,
+                        rgint: None,
+                    });
+                    CoddValue::Known(q_san)
+                } else {
+                    missing_vulnerable_stratum_sanitation = true;
+                    CoddValue::ApplicableUnknown
+                }
+            }
+        };
+
+    let indigena_codd =
+        match query_latest_indicator_x10k(db, territory_id, "populacao_indigena", valid_year)? {
+            None => CoddValue::NotAskable,
+            Some(i_x10k) if i_x10k <= 0 => CoddValue::Inapplicable,
+            Some(i_x10k) => {
+                let i_pop = (i_x10k / 10_000).max(0);
+                if let Some((i_san, i_events)) =
+                    query_stratum_specific_sanitation_x10k(db, territory_id, "indigena", valid_year)?
+                {
+                    strata.push(IntersectionalStratumInput {
+                        municipal: IntersectionalGroupPool {
+                            population: i_pop,
+                            event_count: signals_cnt.max(i_events).max(if i_pop >= 5_000 { 5 } else { 0 }),
+                            num: i_san,
+                            den: 1_000_000,
+                        },
+                        rgi: None,
+                        rgint: None,
+                    });
+                    CoddValue::Known(i_san)
+                } else {
+                    missing_vulnerable_stratum_sanitation = true;
+                    CoddValue::ApplicableUnknown
+                }
+            }
+        };
 
     let summary: IntersectionalEquitySummary =
         compute_intersectional_equity_summary(&strata, intra_codd, favela_codd);
+    let effective_equity_gap = if missing_vulnerable_stratum_sanitation
+        && matches!(summary.equity_gap_ppm, CoddValue::Inapplicable)
+    {
+        CoddValue::ApplicableUnknown
+    } else {
+        summary.equity_gap_ppm
+    };
 
     Ok(json!({
         "territory_id": territory_id,
@@ -843,12 +931,14 @@ pub(crate) fn compute_intersectional_equity_json_db(
         "suppressed_strata_count": summary.suppressed_strata_count,
         "intersectional_floor_ppm": codd_ppm_opt(summary.intersectional_floor_ppm),
         "intersectional_floor": codd_ppm_value_json(summary.intersectional_floor_ppm),
-        "equity_gap_ppm": codd_ppm_opt(summary.equity_gap_ppm),
-        "equity_gap": codd_ppm_value_json(summary.equity_gap_ppm),
+        "equity_gap_ppm": codd_ppm_opt(effective_equity_gap),
+        "equity_gap": codd_ppm_value_json(effective_equity_gap),
         "intra_mun_sanitation_gap_ppm": codd_ppm_opt(summary.intra_mun_sanitation_gap_ppm),
         "intra_mun_sanitation_gap": codd_ppm_value_json(summary.intra_mun_sanitation_gap_ppm),
         "favela_sanitation_gap_ppm": codd_ppm_opt(summary.favela_sanitation_gap_ppm),
         "favela_sanitation_gap": codd_ppm_value_json(summary.favela_sanitation_gap_ppm),
+        "quilombola_sanitation": codd_ppm_value_json(quilombola_codd),
+        "indigena_sanitation": codd_ppm_value_json(indigena_codd),
         "strata_evaluated": strata.len(),
     }))
 }
@@ -1604,6 +1694,81 @@ mod tests {
                 err.0
             );
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn intersectional_equity_never_fabricates_quilombola_or_indigena_strata_from_sinisa() {
+        let (state, tmp) = make_territories_test_state("intersectional_no_sinisa_fab");
+        {
+            let conn = capiba_store::db::open_connection(&state.db_path).expect("open db");
+            conn.execute_batch(
+                "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+                    ('br-pe-mun', NULL, 'municipality', 'Município Teste', '2026-01-01T00:00:00Z');
+                 INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                    ('br-pe-mun', 'populacao_total', 500000000, 'habitantes', 2024, 'IBGE', '2026-01-01T00:00:00Z'),
+                    ('br-pe-mun', 'saneamento_adequado_pct', 750000, 'pct', 2024, 'IBGE', '2026-01-01T00:00:00Z'),
+                    ('br-pe-mun', 'sinisa_esgoto_atendimento_pop_pct', 350000, 'pct', 2024, 'SINISA', '2026-01-01T00:00:00Z'),
+                    ('br-pe-mun', 'sinisa_agua_atendimento_pop_pct', 920000, 'pct', 2024, 'SINISA', '2026-01-01T00:00:00Z'),
+                    ('br-pe-mun', 'populacao_quilombola', 60000000, 'habitantes', 2022, 'IBGE', '2026-01-01T00:00:00Z'),
+                    ('br-pe-mun', 'populacao_indigena', 70000000, 'habitantes', 2022, 'IBGE', '2026-01-01T00:00:00Z');",
+            )
+            .expect("seed indicators");
+        }
+
+        let Json(eq) = territory_intersectional_equity_handler(
+            State(state),
+            AxumPath(String::from("br-pe-mun")),
+            Query(IntersectionalEquityQuery { year: Some(2024) }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("intersectional equity");
+
+        // Only municipal stratum exists; general SINISA indicators must NEVER be forged into quilombola/indigena strata!
+        assert_eq!(eq["strata_evaluated"], 1);
+        assert_eq!(eq["intersectional_floor_ppm"], 750_000);
+        assert_eq!(eq["quilombola_sanitation"]["status"], "applicable_unknown");
+        assert!(eq["quilombola_sanitation"]["value_ppm"].is_null());
+        assert_eq!(eq["indigena_sanitation"]["status"], "applicable_unknown");
+        assert!(eq["indigena_sanitation"]["value_ppm"].is_null());
+        assert_eq!(eq["equity_gap"]["status"], "applicable_unknown");
+        assert!(eq["equity_gap_ppm"].is_null());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn intersectional_equity_emits_not_askable_when_minority_population_absent() {
+        let (state, tmp) = make_territories_test_state("intersectional_not_askable");
+        {
+            let conn = capiba_store::db::open_connection(&state.db_path).expect("open db");
+            conn.execute_batch(
+                "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+                    ('br-pe-mun2', NULL, 'municipality', 'Município Sem Censo Étnico', '2026-01-01T00:00:00Z');
+                 INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                    ('br-pe-mun2', 'populacao_total', 500000000, 'habitantes', 2024, 'IBGE', '2026-01-01T00:00:00Z'),
+                    ('br-pe-mun2', 'saneamento_adequado_pct', 800000, 'pct', 2024, 'IBGE', '2026-01-01T00:00:00Z');",
+            )
+            .expect("seed mun2");
+        }
+
+        let Json(eq) = territory_intersectional_equity_handler(
+            State(state),
+            AxumPath(String::from("br-pe-mun2")),
+            Query(IntersectionalEquityQuery { year: Some(2024) }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("intersectional equity");
+
+        assert_eq!(eq["strata_evaluated"], 1);
+        assert_eq!(eq["quilombola_sanitation"]["status"], "not_askable");
+        assert_eq!(eq["indigena_sanitation"]["status"], "not_askable");
+        assert_eq!(eq["equity_gap"]["status"], "inapplicable");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

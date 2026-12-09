@@ -54,15 +54,39 @@ function capitalize(str) {
   return str ? str.charAt(0).toUpperCase() + str.slice(1) : "";
 }
 
-export function getSignalTerm(uf) {
+export function isRegionalVoiceActive(options = {}) {
+  if (options && typeof options === "object" && options.regionalVoice !== undefined) {
+    return Boolean(options.regionalVoice);
+  }
+  if (typeof document !== "undefined") {
+    const attr = document.documentElement?.dataset?.regionalVoice;
+    if (attr === "off") return false;
+    if (attr === "on") return true;
+  }
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      const raw = window.localStorage.getItem("capiba_a11y_prefs");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.regionalVoice === false) return false;
+      }
+    }
+  } catch {
+    // Optional storage
+  }
+  return true;
+}
+
+export function getSignalTerm(uf, options = {}) {
   const activeUf =
     uf !== undefined
       ? uf
       : typeof document !== "undefined"
         ? document.documentElement.dataset.uf
         : "";
+  const regionalEnabled = isRegionalVoiceActive(options);
   const code = String(activeUf || "").trim().toUpperCase();
-  const raw = UF_THEMES[code]?.signalTerm || DEFAULT_SIGNAL_TERM;
+  const raw = regionalEnabled ? UF_THEMES[code]?.signalTerm || DEFAULT_SIGNAL_TERM : DEFAULT_SIGNAL_TERM;
   const isFem = raw.gender === "f";
 
   return {
@@ -71,6 +95,7 @@ export function getSignalTerm(uf) {
     Singular: capitalize(raw.singular),
     Plural: capitalize(raw.plural),
     gender: raw.gender,
+    regionalVoice: regionalEnabled,
     tabLabel: raw.tabLabel || `Enviar ${capitalize(raw.singular)}`,
     tabIcon: raw.tabIcon || "signal",
     tabIconSvg: SIGNAL_TAB_ICONS[raw.tabIcon] || SIGNAL_TAB_ICONS.signal,
@@ -101,15 +126,15 @@ export function getSignalTerm(uf) {
   };
 }
 
-export function formatSignalCount(count, uf) {
+export function formatSignalCount(count, uf, options = {}) {
   const n = Number(count) || 0;
-  const t = getSignalTerm(uf);
+  const t = getSignalTerm(uf, options);
   return `${n} ${n === 1 ? t.singular : t.plural}`;
 }
 
-export function applyUfSignalLabels(uf) {
+export function applyUfSignalLabels(uf, options = {}) {
   if (typeof document === "undefined") return;
-  const t = getSignalTerm(uf);
+  const t = getSignalTerm(uf, options);
   const labels = {
     "tab-send": t.tabLabel,
     "auth-drawer-sub": `Leitura é 100% livre. Para enviar ${t.plural} e confirmar problemas da rua, validamos 1 CPF = 1 pessoa real (salvo apenas como código protegido, nunca exibido publicamente).`,
@@ -309,7 +334,8 @@ export function applyUfTheme(uf) {
   root.dataset.uf = code;
   renderUfFlagSwatches(code);
   if (swatch) {
-    swatch.setAttribute("title", `Bandeira de ${meta.name} (${code}): ${meta.paletteDesc} · ${meta.signalTerm.singular}`);
+    const term = getSignalTerm(code);
+    swatch.setAttribute("title", `Bandeira de ${meta.name} (${code}): ${meta.paletteDesc} · ${term.singular}`);
   }
   try {
     window.localStorage.setItem("capiba_active_uf", code);
@@ -321,6 +347,20 @@ export function applyUfTheme(uf) {
   applyUfSignalLabels(code);
   document.dispatchEvent(new CustomEvent("capiba:uf-changed", { detail: { uf: code } }));
   return code;
+}
+
+if (typeof document !== "undefined") {
+  document.addEventListener("capiba:prefs-changed", (ev) => {
+    const code = document.documentElement?.dataset?.uf || null;
+    const opts = ev?.detail && typeof ev.detail === "object" ? { regionalVoice: ev.detail.regionalVoice } : {};
+    applyUfSignalLabels(code, opts);
+    const swatch = document.getElementById("topbar-uf-swatch");
+    const meta = code ? UF_THEMES[code] : null;
+    if (swatch && meta) {
+      const term = getSignalTerm(code, opts);
+      swatch.setAttribute("title", `Bandeira de ${meta.name} (${code}): ${meta.paletteDesc} · ${term.singular}`);
+    }
+  });
 }
 
 export function restoreSavedUfTheme() {

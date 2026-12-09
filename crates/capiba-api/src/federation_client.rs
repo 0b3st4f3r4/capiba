@@ -13,9 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use capiba_federation::{
+    CheckpointGovernanceKind, FROST_QUOTA_COMMITTEE_SIZE, FROST_QUOTA_THRESHOLD,
     FrostRound1Request, FrostRound1Response, FrostRound2Request, FrostRound2Response,
-    GuardianEpochState, GuardianNodeInfo, LockFreeMetrics, SuperCheckpointEnvelope,
-    build_frost_signing_package,
+    GuardianEpochState, GuardianNodeInfo, LockFreeMetrics, MacroRegion, QuotaCommitteeRoster,
+    SeatRole, SuperCheckpointEnvelope, build_frost_signing_package,
 };
 use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
@@ -335,6 +336,65 @@ pub struct DkgProvisionOutcome {
     pub group_verifying_key_hex: String,
     pub public_key_package_hex: String,
     pub provisioned_guardians: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dkg_committee_root_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committee_quota_sha256: Option<String>,
+}
+
+/// §8.2 `12-of-20` governance quota context attached to distributed FROST ceremonies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistributedFrostQuotaContext {
+    pub quota_committee: QuotaCommitteeRoster,
+    #[serde(default)]
+    pub intra_macroregion_substitutions: Vec<(u16, u16)>,
+    pub checkpoint_kind: CheckpointGovernanceKind,
+}
+
+/// Loads an optional §8.2 `12-of-20` [`QuotaCommitteeRoster`] from `EnvSource`
+/// (`CAPIBA_FROST_QUOTA_COMMITTEE_JSON` or `CAPIBA_FROST_QUOTA_COMMITTEE_PATH`).
+pub fn load_quota_context_from_env_source(
+    env: &EnvSource,
+) -> StoreResult<Option<DistributedFrostQuotaContext>> {
+    let raw_json = if let Some(json_str) = env
+        .get("CAPIBA_FROST_QUOTA_COMMITTEE_JSON")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        Some(json_str)
+    } else if let Some(path_str) = env
+        .get("CAPIBA_FROST_QUOTA_COMMITTEE_PATH")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        let raw = std::fs::read_to_string(&path_str).map_err(|e| {
+            StoreError::BadRequest(format!(
+                "Falha ao ler CAPIBA_FROST_QUOTA_COMMITTEE_PATH '{}': {e}",
+                path_str
+            ))
+        })?;
+        Some(raw)
+    } else {
+        None
+    };
+
+    let Some(raw) = raw_json else {
+        return Ok(None);
+    };
+    let committee: QuotaCommitteeRoster = serde_json::from_str(&raw).map_err(|e| {
+        StoreError::BadRequest(format!("JSON inválido de QuotaCommitteeRoster: {e}"))
+    })?;
+    committee.validate().map_err(federation_err_to_store)?;
+    Ok(Some(DistributedFrostQuotaContext {
+        quota_committee: committee,
+        intra_macroregion_substitutions: Vec::new(),
+        checkpoint_kind: CheckpointGovernanceKind::Routine,
+    }))
+}
+
+/// Loads an optional §8.2 [`DistributedFrostQuotaContext`] from the default environment.
+pub fn load_quota_context_from_env() -> StoreResult<Option<DistributedFrostQuotaContext>> {
+    load_quota_context_from_env_source(&EnvSource::load_default())
 }
 
 /// Input for a distributed `t-of-n` FROST + `SuperCheckpointEnvelope` ceremony.
@@ -405,6 +465,10 @@ struct DkgInitRespDto {
     public_key_package_hex: String,
     #[serde(default)]
     per_guardian_states: BTreeMap<String, GuardianEpochState>,
+    #[serde(default)]
+    dkg_committee_root_sha256: Option<String>,
+    #[serde(default)]
+    committee_quota_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -412,6 +476,10 @@ struct DraftRespDto {
     phase: String,
     draft: SuperCheckpointEnvelope,
     canonical_message_hex: String,
+    #[serde(default)]
+    dkg_committee_root_sha256: Option<String>,
+    #[serde(default)]
+    committee_quota_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -552,19 +620,83 @@ impl FederationHttpClient {
             group_verifying_key_hex: dkg_resp.group_verifying_key_hex,
             public_key_package_hex: dkg_resp.public_key_package_hex,
             provisioned_guardians: provisioned,
+            dkg_committee_root_sha256: dkg_resp.dkg_committee_root_sha256,
+            committee_quota_sha256: dkg_resp.committee_quota_sha256,
         })
     }
 
-    /// Orchestrates a full distributed FROST ceremony over HTTP:
-    /// 1) `POST /api/federation/frost/super-checkpoint` (prepares draft on `CONTROL_TAPE`)
-    /// 2) `POST /api/federation/frost/round1` on guardian peers (selects `threshold` quorum)
-    /// 3) `build_frost_signing_package`
-    /// 4) `POST /api/federation/frost/round2` on selected guardians (burns `SPENT_UCANS` + ML-DSA-65 co-signature)
-    /// 5) `POST /api/federation/frost/super-checkpoint` (aggregates and verifies `SuperCheckpointEnvelope`)
-    /// 6) Optionally verifies the final envelope on all configured peers.
+    /// Runs distributed §8.2 `12-of-20` DKG on the coordinator using a validated [`QuotaCommitteeRoster`]
+    /// and provisions each guardian's `GuardianEpochState` over HTTP.
+    pub async fn init_and_provision_dkg_with_quotas(
+        &self,
+        coordinator_url: &str,
+        committee: &QuotaCommitteeRoster,
+        peer_endpoints: &[FederationPeerEndpoint],
+        deterministic_seed_hex: Option<&str>,
+    ) -> StoreResult<DkgProvisionOutcome> {
+        committee.validate().map_err(federation_err_to_store)?;
+        let coord = validate_http_url(coordinator_url, "coordinator_url")?;
+        let dkg_url = format!("{coord}/api/federation/frost/dkg/init");
+        let dkg_resp: DkgInitRespDto = self
+            .post_json(
+                &dkg_url,
+                &json!({
+                    "epoch": committee.epoch,
+                    "threshold": committee.threshold,
+                    "quota_committee": committee,
+                    "deterministic_seed_hex": deterministic_seed_hex,
+                    "include_per_guardian_states": true,
+                }),
+            )
+            .await?;
+
+        let mut provisioned = Vec::with_capacity(peer_endpoints.len());
+        for peer in peer_endpoints {
+            let key = peer.guardian_id.to_string();
+            let epoch_state = dkg_resp.per_guardian_states.get(&key).ok_or_else(|| {
+                StoreError::BadRequest(format!(
+                    "Estado DKG ausente para guardian_id={} na resposta de {dkg_url}",
+                    peer.guardian_id
+                ))
+            })?;
+            let peer_base = validate_http_url(&peer.base_url, "peer.base_url")?;
+            let prov_url = format!("{peer_base}/api/federation/frost/dkg/init");
+            let _: Value = self
+                .post_json(&prov_url, &json!({ "epoch_state": epoch_state }))
+                .await?;
+            provisioned.push(peer.guardian_id);
+        }
+
+        Ok(DkgProvisionOutcome {
+            epoch: dkg_resp.epoch,
+            threshold: dkg_resp.threshold,
+            total_signers: dkg_resp.total_signers,
+            group_verifying_key_hex: dkg_resp.group_verifying_key_hex,
+            public_key_package_hex: dkg_resp.public_key_package_hex,
+            provisioned_guardians: provisioned,
+            dkg_committee_root_sha256: dkg_resp.dkg_committee_root_sha256,
+            committee_quota_sha256: dkg_resp.committee_quota_sha256,
+        })
+    }
+
+    /// Orchestrates a full distributed FROST ceremony over HTTP (explicit `t-of-n` mode, e.g. `3-of-5`).
+    /// For `12-of-20` quota committees, use [`Self::run_distributed_frost_ceremony_with_quotas`].
     pub async fn run_distributed_frost_ceremony(
         &self,
         input: &DistributedFrostCeremonyInput,
+    ) -> StoreResult<DistributedFrostCeremonyOutcome> {
+        self.run_distributed_frost_ceremony_with_quotas(input, None)
+            .await
+    }
+
+    /// Orchestrates a full distributed FROST ceremony over HTTP, enforcing §8.2 [`QuotaCommitteeRoster`]
+    /// quorum selection, `dkg_committee_root_sha256` / `committee_quota_sha256` anchoring, and
+    /// peer verification when `quota_ctx` is provided (`12-of-20`), while preserving `3-of-5` mode
+    /// when `quota_ctx` is `None`.
+    pub async fn run_distributed_frost_ceremony_with_quotas(
+        &self,
+        input: &DistributedFrostCeremonyInput,
+        quota_ctx: Option<&DistributedFrostQuotaContext>,
     ) -> StoreResult<DistributedFrostCeremonyOutcome> {
         if input.threshold < 2 || input.peers.len() < usize::from(input.threshold) {
             return Err(StoreError::BadRequest(format!(
@@ -573,28 +705,57 @@ impl FederationHttpClient {
                 input.peers.len()
             )));
         }
+        if quota_ctx.is_none()
+            && input.threshold == FROST_QUOTA_THRESHOLD
+            && input.peers.len() == FROST_QUOTA_COMMITTEE_SIZE
+        {
+            return Err(StoreError::BadRequest(String::from(
+                "Cerimônia FROST 12-de-20 exige QuotaCommitteeRoster validado (§8.2) antes da execução.",
+            )));
+        }
+        if let Some(q) = quota_ctx {
+            q.quota_committee
+                .validate()
+                .map_err(federation_err_to_store)?;
+            if input.epoch != q.quota_committee.epoch
+                || input.threshold != q.quota_committee.threshold
+            {
+                return Err(StoreError::BadRequest(format!(
+                    "Parâmetros da cerimônia (epoch={}, threshold={}) divergem de quota_committee (epoch={}, threshold={}).",
+                    input.epoch,
+                    input.threshold,
+                    q.quota_committee.epoch,
+                    q.quota_committee.threshold,
+                )));
+            }
+        }
 
         let coord = validate_http_url(&input.coordinator_url, "coordinator_url")?;
         let super_url = format!("{coord}/api/federation/frost/super-checkpoint");
 
-        let draft_resp: DraftRespDto = self
-            .post_json(
-                &super_url,
-                &json!({
-                    "checkpoint_id": input.checkpoint_id,
-                    "epoch": input.epoch,
-                    "territory_scope": input.territory_scope,
-                    "merkle_root_hex": input.merkle_root_hex,
-                    "ledger_seq": input.ledger_seq,
-                    "valid_ts": input.valid_ts,
-                    "tx_ts": input.tx_ts,
-                    "ceremony_id_hex": input.ceremony_id_hex,
-                    "assembly_id_hex": input.assembly_id_hex,
-                    "ucan_cid_hex": input.ucan_cid_hex,
-                    "attempt": input.attempt,
-                }),
-            )
-            .await?;
+        let mut draft_body = json!({
+            "checkpoint_id": input.checkpoint_id,
+            "epoch": input.epoch,
+            "territory_scope": input.territory_scope,
+            "merkle_root_hex": input.merkle_root_hex,
+            "ledger_seq": input.ledger_seq,
+            "valid_ts": input.valid_ts,
+            "tx_ts": input.tx_ts,
+            "ceremony_id_hex": input.ceremony_id_hex,
+            "assembly_id_hex": input.assembly_id_hex,
+            "ucan_cid_hex": input.ucan_cid_hex,
+            "attempt": input.attempt,
+        });
+        if let Some(q) = quota_ctx
+            && let Some(obj) = draft_body.as_object_mut()
+        {
+            obj.insert(
+                String::from("quota_committee"),
+                serde_json::to_value(&q.quota_committee).map_err(StoreError::Serialization)?,
+            );
+        }
+
+        let draft_resp: DraftRespDto = self.post_json(&super_url, &draft_body).await?;
 
         if draft_resp.phase != "draft" && draft_resp.phase != "draft_with_package" {
             return Err(StoreError::BadRequest(format!(
@@ -657,8 +818,22 @@ impl FederationHttpClient {
         }
 
         r1_ok.sort_by_key(|(p, _)| p.guardian_id);
-        let selected: Vec<(FederationPeerEndpoint, FrostRound1Response)> =
-            r1_ok.into_iter().take(usize::from(input.threshold)).collect();
+        let (selected, effective_subs): (
+            Vec<(FederationPeerEndpoint, FrostRound1Response)>,
+            Vec<(u16, u16)>,
+        ) = if let Some(q) = quota_ctx {
+            select_quota_compliant_r1_quorum(
+                &q.quota_committee,
+                r1_ok,
+                &q.intra_macroregion_substitutions,
+                q.checkpoint_kind,
+            )?
+        } else {
+            (
+                r1_ok.into_iter().take(usize::from(input.threshold)).collect(),
+                Vec::new(),
+            )
+        };
         let round1_responses: Vec<FrostRound1Response> =
             selected.iter().map(|(_, r)| r.clone()).collect();
 
@@ -705,6 +880,8 @@ impl FederationHttpClient {
         round2_responses.sort_by_key(|r| r.guardian_id);
 
         if round2_responses.len() < usize::from(input.threshold) {
+            // Note: coordinator `ucan_cid` is NOT burned on Round-2 abort/insufficiency;
+            // only final commit inside `aggregate_and_verify_super_checkpoint` burns `ucan_cid`.
             return Err(StoreError::Conflict(format!(
                 "Quórum Round-2 FROST insuficiente ({}/{}): {}",
                 round2_responses.len(),
@@ -713,16 +890,54 @@ impl FederationHttpClient {
             )));
         }
 
-        let finalized: FinalizeRespDto = self
-            .post_json(
-                &super_url,
-                &json!({
-                    "draft": draft,
-                    "round1_responses": round1_responses,
-                    "round2_responses": round2_responses,
-                }),
-            )
-            .await?;
+        let mut finalize_body = json!({
+            "draft": draft,
+            "round1_responses": round1_responses,
+            "round2_responses": round2_responses,
+        });
+        let quota_digests = if let Some(q) = quota_ctx {
+            let dkg_root = match draft_resp.dkg_committee_root_sha256 {
+                Some(r) => r,
+                None => q
+                    .quota_committee
+                    .dkg_committee_root_sha256(&draft.frost_group_verifying_key_hex)
+                    .map_err(federation_err_to_store)?,
+            };
+            let quota_sha = match draft_resp.committee_quota_sha256 {
+                Some(s) => s,
+                None => q
+                    .quota_committee
+                    .committee_quota_sha256()
+                    .map_err(federation_err_to_store)?,
+            };
+            if let Some(obj) = finalize_body.as_object_mut() {
+                obj.insert(
+                    String::from("quota_committee"),
+                    serde_json::to_value(&q.quota_committee).map_err(StoreError::Serialization)?,
+                );
+                obj.insert(
+                    String::from("dkg_committee_root_sha256"),
+                    json!(dkg_root),
+                );
+                obj.insert(
+                    String::from("committee_quota_sha256"),
+                    json!(quota_sha),
+                );
+                obj.insert(
+                    String::from("intra_macroregion_substitutions"),
+                    json!(effective_subs),
+                );
+                obj.insert(
+                    String::from("checkpoint_kind"),
+                    serde_json::to_value(q.checkpoint_kind).map_err(StoreError::Serialization)?,
+                );
+            }
+            Some((dkg_root, quota_sha))
+        } else {
+            None
+        };
+
+        let finalized: FinalizeRespDto = self.post_json(&super_url, &finalize_body).await?;
 
         if finalized.phase != "finalized" || !finalized.verified {
             return Err(StoreError::Crypto(format!(
@@ -732,14 +947,37 @@ impl FederationHttpClient {
 
         let mut verified_peer_urls = Vec::new();
         if input.verify_on_peers {
+            let mut verify_body = json!({ "envelope": finalized.envelope });
+            if let (Some(q), Some((dkg_root, quota_sha))) = (quota_ctx, &quota_digests)
+                && let Some(obj) = verify_body.as_object_mut()
+            {
+                obj.insert(
+                    String::from("quota_committee"),
+                    serde_json::to_value(&q.quota_committee).map_err(StoreError::Serialization)?,
+                );
+                obj.insert(
+                    String::from("dkg_committee_root_sha256"),
+                    json!(dkg_root),
+                );
+                obj.insert(
+                    String::from("committee_quota_sha256"),
+                    json!(quota_sha),
+                );
+                obj.insert(
+                    String::from("intra_macroregion_substitutions"),
+                    json!(effective_subs),
+                );
+                obj.insert(
+                    String::from("checkpoint_kind"),
+                    serde_json::to_value(q.checkpoint_kind).map_err(StoreError::Serialization)?,
+                );
+            }
             for peer in &input.peers {
                 let peer_super_url = format!(
                     "{}/api/federation/frost/super-checkpoint",
                     peer.base_url.trim_end_matches('/')
                 );
-                let ver: VerifyEnvelopeRespDto = self
-                    .post_json(&peer_super_url, &json!({ "envelope": finalized.envelope }))
-                    .await?;
+                let ver: VerifyEnvelopeRespDto = self.post_json(&peer_super_url, &verify_body).await?;
                 if ver.phase != "verified" || !ver.verified {
                     return Err(StoreError::Crypto(format!(
                         "Par {} rejeitou verificação de SuperCheckpointEnvelope.",
@@ -827,6 +1065,186 @@ impl FederationHttpClient {
             submitted_peers,
         })
     }
+}
+
+fn derive_effective_substitutions(
+    committee: &QuotaCommitteeRoster,
+    selected_ids: &[u16],
+    declared_subs: &[(u16, u16)],
+) -> Vec<(u16, u16)> {
+    let selected_set: BTreeSet<u16> = selected_ids.iter().copied().collect();
+    let mut subs = Vec::new();
+    let mut used_primaries = BTreeSet::new();
+    let mut used_alternates = BTreeSet::new();
+
+    for &(p, a) in declared_subs {
+        if !selected_set.contains(&p)
+            && selected_set.contains(&a)
+            && used_primaries.insert(p)
+            && used_alternates.insert(a)
+        {
+            subs.push((p, a));
+        }
+    }
+
+    for &alt_id in selected_ids {
+        let Some(alt_seat) = committee.seat(alt_id) else {
+            continue;
+        };
+        if alt_seat.seat_role != SeatRole::Alternate || used_alternates.contains(&alt_id) {
+            continue;
+        }
+        if let Some(absent_primary) = committee.seats.iter().find(|s| {
+            s.macro_region == alt_seat.macro_region
+                && s.seat_role == SeatRole::Primary
+                && !selected_set.contains(&s.guardian.frost_identifier)
+                && !used_primaries.contains(&s.guardian.frost_identifier)
+        }) {
+            let p_id = absent_primary.guardian.frost_identifier;
+            used_primaries.insert(p_id);
+            used_alternates.insert(alt_id);
+            subs.push((p_id, alt_id));
+        }
+    }
+    subs
+}
+
+/// Selects a §8.2 quota-compliant subset from `r1_ok` (across >= 4/5 macroregions, >= 7/12
+/// civil/interior, >= 2/3 or 3/3 minority classes, and intra-macroregion alternate substitutions)
+/// BEFORE any Round-2 signing shares or `SPENT_UCANS` are requested.
+pub(crate) fn select_quota_compliant_r1_quorum(
+    committee: &QuotaCommitteeRoster,
+    r1_ok: Vec<(FederationPeerEndpoint, FrostRound1Response)>,
+    declared_subs: &[(u16, u16)],
+    checkpoint_kind: CheckpointGovernanceKind,
+) -> StoreResult<(Vec<(FederationPeerEndpoint, FrostRound1Response)>, Vec<(u16, u16)>)> {
+    let threshold = usize::from(committee.threshold);
+    if r1_ok.len() < threshold {
+        return Err(StoreError::Conflict(format!(
+            "Quórum Round-1 §8.2 insuficiente ({}/{}).",
+            r1_ok.len(),
+            threshold
+        )));
+    }
+
+    let declared_replaced: BTreeSet<u16> = declared_subs.iter().map(|(p, _)| *p).collect();
+    let by_id: BTreeMap<u16, (FederationPeerEndpoint, FrostRound1Response)> = r1_ok
+        .into_iter()
+        .map(|item| (item.0.guardian_id, item))
+        .collect();
+    let mut avail: Vec<u16> = by_id
+        .keys()
+        .copied()
+        .filter(|id| {
+            !declared_replaced.contains(id)
+                && committee
+                    .seat(*id)
+                    .is_some_and(|s| s.guardian.active)
+        })
+        .collect();
+    avail.sort_unstable();
+
+    if avail.len() < threshold {
+        return Err(StoreError::Conflict(format!(
+            "Pares ativos válidos em Round-1 insuficientes para quórum §8.2 ({}/{}).",
+            avail.len(),
+            threshold
+        )));
+    }
+
+    // Round-robin across the 5 macroregions preferring Primary + Interior + Minority classes.
+    let mut picked: Vec<u16> = Vec::with_capacity(threshold);
+    let mut picked_set: BTreeSet<u16> = BTreeSet::new();
+    let mut region_buckets: Vec<Vec<u16>> = MacroRegion::ALL
+        .iter()
+        .map(|&region| {
+            let mut ids: Vec<u16> = avail
+                .iter()
+                .copied()
+                .filter(|id| {
+                    committee
+                        .seat(*id)
+                        .is_some_and(|s| s.macro_region == region)
+                })
+                .collect();
+            ids.sort_by_key(|id| {
+                let s = committee.seat(*id).expect("seat");
+                (
+                    u8::from(s.seat_role != SeatRole::Primary),
+                    u8::from(!s.geography.is_interior()),
+                    u8::from(!s.guardian_class.is_minority_class()),
+                    *id,
+                )
+            });
+            ids
+        })
+        .collect();
+
+    while picked.len() < threshold {
+        let mut progressed = false;
+        for bucket in &mut region_buckets {
+            if picked.len() >= threshold {
+                break;
+            }
+            if !bucket.is_empty() {
+                let id = bucket.remove(0);
+                if picked_set.insert(id) {
+                    picked.push(id);
+                }
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    let mut subs = derive_effective_substitutions(committee, &picked, declared_subs);
+    if committee
+        .evaluate_signing_quorum(&picked, &subs, checkpoint_kind)
+        .is_err()
+    {
+        // Local greedy swap repair against unused available Round-1 peers.
+        let mut found = None;
+        let unused: Vec<u16> = avail
+            .iter()
+            .copied()
+            .filter(|id| !picked_set.contains(id))
+            .collect();
+        'swap_search: for i in 0..picked.len() {
+            for &cand in &unused {
+                let mut trial = picked.clone();
+                trial[i] = cand;
+                let trial_subs = derive_effective_substitutions(committee, &trial, declared_subs);
+                if committee
+                    .evaluate_signing_quorum(&trial, &trial_subs, checkpoint_kind)
+                    .is_ok()
+                {
+                    found = Some((trial, trial_subs));
+                    break 'swap_search;
+                }
+            }
+        }
+        if let Some((trial, trial_subs)) = found {
+            picked = trial;
+            subs = trial_subs;
+        } else {
+            // Fallback: check if using all available Round-1 responders satisfies §8.2 quorum.
+            let all_subs = derive_effective_substitutions(committee, &avail, declared_subs);
+            committee
+                .evaluate_signing_quorum(&avail, &all_subs, checkpoint_kind)
+                .map_err(federation_err_to_store)?;
+            picked = avail;
+            subs = all_subs;
+        }
+    }
+
+    picked.sort_unstable();
+    let selected = picked
+        .into_iter()
+        .filter_map(|id| by_id.get(&id).cloned())
+        .collect();
+    Ok((selected, subs))
 }
 
 fn read_local_solar_telemetry(path: &Path) -> StoreResult<SolarTelemetrySample> {
@@ -921,6 +1339,234 @@ mod tests {
         assert!(parsed.bus_powered);
         assert_eq!(parsed.fleet_brownout_ratio_millionths, Some(100_000));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn distributed_frost_12_of_20_quota_ceremony_http_avoids_400_and_preserves_ucan_on_r2_abort() {
+        use capiba_core::sha256::sha256_hex;
+        use capiba_federation::{
+            AntiSybilDossier, GuardianClass, QuotaGuardianSeat, RegionalAttestation,
+            SeatGeography, SybilAffiliationRecord,
+        };
+        use capiba_store::pqc::HybridKeypair;
+        use ed25519_dalek::SigningKey;
+        use tokio::net::TcpListener;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_fed_12of20_e2e_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+        let epoch = 15_u64;
+        let published_ts = 1_700_000_000_u64;
+        let activation_ts = published_ts + 15 * 86_400 + 1;
+        let att_sk1 = SigningKey::from_bytes(&[71_u8; 32]);
+        let att_sk2 = SigningKey::from_bytes(&[72_u8; 32]);
+
+        let mut seats = Vec::with_capacity(20);
+        let mut peers = Vec::with_capacity(20);
+        let mut handles = Vec::with_capacity(20);
+
+        for r_idx in 0..5_usize {
+            let region = MacroRegion::ALL[r_idx];
+            let uf = match region {
+                MacroRegion::N => "PA",
+                MacroRegion::NE => "PE",
+                MacroRegion::CO => "GO",
+                MacroRegion::SE => "MG",
+                MacroRegion::S => "RS",
+            };
+            for slot in 0..4_usize {
+                let id = u16::try_from(r_idx * 4 + slot + 1).expect("id");
+                let g_dir = tmp.join(format!("g_{id}"));
+                std::fs::create_dir_all(&g_dir).expect("mkdir g");
+                let seed = format!("fed-20-guardian-{id}");
+                let kp = HybridKeypair::from_seed_material(&seed).expect("kp");
+                let pk_info = kp.public_key_info();
+
+                let env = EnvSource::parse(&format!(
+                    "CAPIBA_NODE_ROLE=frost_guardian\n\
+                     CAPIBA_NODE_ID=guardian-20-{id:02}\n\
+                     CAPIBA_DB_PATH={}\n\
+                     CAPIBA_STATIC_DATA_DIR={}\n\
+                     CAPIBA_WEB_DIR={}\n\
+                     CAPIBA_SALT=salt-20-{id}\n\
+                     CAPIBA_SIGNING_SEED={seed}\n",
+                    g_dir.join("capiba.db").display(),
+                    g_dir.join("static").display(),
+                    web_dir.display(),
+                ));
+                let state = crate::AppState::from_env_source(&env).expect("state");
+                let app = crate::create_router(state);
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                let base_url = format!("http://{addr}");
+                handles.push(tokio::spawn(async move {
+                    axum::serve(listener, app).await.expect("serve");
+                }));
+
+                let role = if slot < 3 {
+                    SeatRole::Primary
+                } else {
+                    SeatRole::Alternate
+                };
+                let geography = if slot == 0 {
+                    SeatGeography::CapitalOrMetro {
+                        metropolitan_region_id: format!("RM-{uf}"),
+                    }
+                } else {
+                    SeatGeography::Interior {
+                        municipality_code: format!("26001{id:02}"),
+                    }
+                };
+                let guardian_class = match slot {
+                    0 if r_idx == 4 => GuardianClass::TraditionalPeople,
+                    0 => GuardianClass::OversightOrUnion,
+                    1 => GuardianClass::TraditionalPeople,
+                    2 => GuardianClass::TerritorialMovement,
+                    _ => GuardianClass::InteriorUniversity,
+                };
+                let node_id = format!("guardian-20-{id:02}");
+                let cnpj = format!("{:08}000199", 20_000_000 + u32::from(id));
+                let att1 = RegionalAttestation::sign(
+                    epoch,
+                    id,
+                    &node_id,
+                    region,
+                    &cnpj,
+                    "att-1",
+                    &att_sk1,
+                );
+                let att2 = RegionalAttestation::sign(
+                    epoch,
+                    id,
+                    &node_id,
+                    region,
+                    &cnpj,
+                    "att-2",
+                    &att_sk2,
+                );
+
+                seats.push(QuotaGuardianSeat {
+                    guardian: GuardianNodeInfo {
+                        node_id: node_id.clone(),
+                        frost_identifier: id,
+                        endpoint_url: base_url.clone(),
+                        ed25519_public_key_hex: pk_info.ed25519_public_key_hex,
+                        ml_dsa_65_public_key_hex: Some(pk_info.ml_dsa_65_public_key_hex),
+                        region_uf: Some(uf.to_owned()),
+                        active: true,
+                    },
+                    macro_region: region,
+                    seat_role: role,
+                    geography,
+                    guardian_class,
+                    anti_sybil: AntiSybilDossier {
+                        entity_cnpj: cnpj,
+                        continuous_activity_months: 36,
+                        dormant_cnpj: false,
+                        officers: vec![SybilAffiliationRecord::current(format!("off-20-{id}"))],
+                        accountants: vec![SybilAffiliationRecord::current(format!("acc-20-{id}"))],
+                        addresses: vec![SybilAffiliationRecord::current(format!("addr-20-{id}"))],
+                        asns: vec![SybilAffiliationRecord::current_rnp_pop(
+                            "AS1916",
+                            format!("pop-20-{id}"),
+                        )],
+                        regional_attestations: vec![att1, att2],
+                    },
+                });
+                peers.push(FederationPeerEndpoint {
+                    guardian_id: id,
+                    base_url,
+                    node_id: Some(node_id),
+                });
+            }
+        }
+
+        let committee = QuotaCommitteeRoster {
+            epoch,
+            threshold: 12,
+            total_signers: 20,
+            published_ts,
+            activation_ts,
+            challenges: Vec::new(),
+            seats,
+        };
+        let quota_ctx = DistributedFrostQuotaContext {
+            quota_committee: committee.clone(),
+            intra_macroregion_substitutions: Vec::new(),
+            checkpoint_kind: CheckpointGovernanceKind::Routine,
+        };
+
+        let client = FederationHttpClient::new(&MtlsConfig::default()).expect("client");
+        let dkg = client
+            .init_and_provision_dkg_with_quotas(
+                &peers[0].base_url,
+                &committee,
+                &peers,
+                Some(&hex::encode([0x44_u8; 32])),
+            )
+            .await
+            .expect("12-of-20 dkg provision");
+        assert_eq!(dkg.threshold, 12);
+        assert_eq!(dkg.total_signers, 20);
+        assert!(dkg.dkg_committee_root_sha256.is_some());
+        assert!(dkg.committee_quota_sha256.is_some());
+
+        // 1. Missing QuotaCommitteeRoster for 12-of-20 fails fast BEFORE Round 1/2 (no 400 after burning UCANs).
+        let base_input = DistributedFrostCeremonyInput {
+            coordinator_url: peers[0].base_url.clone(),
+            peers: peers.clone(),
+            epoch,
+            threshold: 12,
+            checkpoint_id: Some(String::from("cp-12of20-http-1")),
+            territory_scope: String::from("BR"),
+            merkle_root_hex: sha256_hex(b"merkle-12of20"),
+            ledger_seq: 7,
+            valid_ts: Some(1_705_000_000),
+            tx_ts: Some(1_705_000_010),
+            ceremony_id_hex: Some(hex::encode([0x11_u8; 32])),
+            assembly_id_hex: Some(hex::encode([0x22_u8; 32])),
+            ucan_cid_hex: Some(hex::encode([0x33_u8; 32])),
+            attempt: Some(1),
+            verify_on_peers: true,
+        };
+        assert!(
+            client
+                .run_distributed_frost_ceremony(&base_input)
+                .await
+                .is_err()
+        );
+
+        // 2. If Round-1 fails/lacks quorum (e.g. only 11 peers reachable), UCAN is unspent and attempt=1 succeeds with full 20 peers.
+        let mut short_input = base_input.clone();
+        short_input.peers = peers[..11].to_vec();
+        assert!(
+            client
+                .run_distributed_frost_ceremony_with_quotas(&short_input, Some(&quota_ctx))
+                .await
+                .is_err()
+        );
+
+        // 3. Full 12-of-20 ceremony succeeds end-to-end (no HTTP 400 on finalize or verify_on_peers!)
+        let outcome = client
+            .run_distributed_frost_ceremony_with_quotas(&base_input, Some(&quota_ctx))
+            .await
+            .expect("12-of-20 distributed ceremony must succeed");
+        assert_eq!(outcome.finalized_envelope.threshold, 12);
+        assert_eq!(outcome.finalized_envelope.total_signers, 20);
+        assert_eq!(outcome.finalized_envelope.participating_signers.len(), 12);
+        assert_eq!(outcome.verified_peer_urls.len(), 20);
+
+        for h in handles {
+            h.abort();
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

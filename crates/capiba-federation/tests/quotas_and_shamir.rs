@@ -834,3 +834,138 @@ fn shamir_2_of_3_and_3_of_4_recover_auditably_and_enforce_physical_separation() 
     moved_share[1].location.host_device_id = moved_share[0].location.host_device_id.clone();
     assert!(reconstruct_secret_shamir(&moved_share).is_err());
 }
+
+#[test]
+fn offline_validation_requires_explicit_now_ts_and_allows_rnp_asn1916_per_pop() {
+    let (mut committee, _) = build_valid_20_seat_committee(9);
+    let now_ts = committee.activation_ts + 60;
+
+    // 1. Explicit now_ts == 0 or before activation_ts MUST fail offline validation.
+    assert!(matches!(
+        committee.validate_at(0),
+        Err(FederationError::ProtocolInvariant(_))
+    ));
+    assert!(matches!(
+        committee.validate_at(committee.activation_ts - 1),
+        Err(FederationError::ProtocolInvariant(_))
+    ));
+    committee
+        .validate_at(now_ts)
+        .expect("validate_at(now_ts >= activation_ts) passes");
+
+    // 2. Strict offline validation requires signed (issued_ts, expires_ts) windows on all attestations.
+    assert!(matches!(
+        committee.validate_offline_at(now_ts),
+        Err(FederationError::ProtocolInvariant(_))
+    ));
+    let s0 = &committee.seats[0];
+    assert!(matches!(
+        s0.anti_sybil.validate_seat_offline(
+            committee.epoch,
+            s0.guardian.frost_identifier,
+            &s0.guardian.node_id,
+            s0.macro_region,
+            &s0.guardian.ed25519_public_key_hex,
+            now_ts,
+        ),
+        Err(FederationError::ProtocolInvariant(_))
+    ));
+
+    // Re-sign all attestations with an explicit validity window covering `now_ts`.
+    let issued_ts = committee.published_ts;
+    let expires_ts = committee.activation_ts + 86_400;
+    for seat in &mut committee.seats {
+        let frost_id = seat.guardian.frost_identifier;
+        let att1_sk = SigningKey::from_bytes(&[u8::try_from(frost_id + 100).expect("u8"); 32]);
+        let att2_sk = SigningKey::from_bytes(&[u8::try_from(frost_id + 150).expect("u8"); 32]);
+        seat.anti_sybil.regional_attestations = vec![
+            RegionalAttestation::sign_with_window(
+                committee.epoch,
+                frost_id,
+                &seat.guardian.node_id,
+                seat.macro_region,
+                &seat.anti_sybil.entity_cnpj,
+                format!("attester-{}-a-{frost_id}", seat.macro_region.as_str()),
+                issued_ts,
+                expires_ts,
+                &att1_sk,
+            )
+            .expect("sign window 1"),
+            RegionalAttestation::sign_with_window(
+                committee.epoch,
+                frost_id,
+                &seat.guardian.node_id,
+                seat.macro_region,
+                &seat.anti_sybil.entity_cnpj,
+                format!("attester-{}-b-{frost_id}", seat.macro_region.as_str()),
+                issued_ts,
+                expires_ts,
+                &att2_sk,
+            )
+            .expect("sign window 2"),
+        ];
+    }
+
+    committee
+        .validate_offline_at(now_ts)
+        .expect("offline validation with explicit now_ts inside window passes");
+    let s0 = &committee.seats[0];
+    s0.anti_sybil
+        .validate_seat_offline(
+            committee.epoch,
+            s0.guardian.frost_identifier,
+            &s0.guardian.node_id,
+            s0.macro_region,
+            &s0.guardian.ed25519_public_key_hex,
+            now_ts,
+        )
+        .expect("seat offline validation passes inside window");
+    // Expired attestation at now_ts > expires_ts MUST fail.
+    assert!(matches!(
+        committee.validate_offline_at(expires_ts + 1),
+        Err(FederationError::ProtocolInvariant(_))
+    ));
+    // Tampering with expires_ts breaks signature verification.
+    let mut tampered = committee.clone();
+    tampered.seats[0].anti_sybil.regional_attestations[0].expires_ts = Some(expires_ts + 9_999);
+    assert!(tampered.validate_offline_at(now_ts).is_err());
+
+    // 3. RNP (ASN 1916) uniqueness:
+    // Multiple InteriorUniversity seats may use ASN 1916 with distinct (asn, rnp_pop_id) and cnpj_root_8.
+    let mut rnp_ok = committee.clone();
+    rnp_ok.seats[2].anti_sybil.asns =
+        vec![SybilAffiliationRecord::current_rnp_pop("AS1916", "pop-pa-santarem")];
+    rnp_ok.seats[6].anti_sybil.asns =
+        vec![SybilAffiliationRecord::current("AS1916:pop-pe-caruaru")];
+    rnp_ok.seats[10].anti_sybil.asns =
+        vec![SybilAffiliationRecord::current_rnp_pop("1916", "pop-go-jatai")];
+    rnp_ok
+        .validate_offline_at(now_ts)
+        .expect("RNP ASN 1916 with distinct (asn, rnp_pop_id) and cnpj_root_8 must be allowed");
+
+    // Bare AS1916 without rnp_pop_id MUST be rejected.
+    let mut rnp_bare = committee.clone();
+    rnp_bare.seats[2].anti_sybil.asns = vec![SybilAffiliationRecord::current("AS1916")];
+    assert!(matches!(
+        rnp_bare.validate_offline_at(now_ts),
+        Err(FederationError::ProtocolInvariant(_))
+    ));
+
+    // Shared (AS1916, rnp_pop_id) across two seats MUST be rejected.
+    let mut rnp_dup_pop = rnp_ok.clone();
+    rnp_dup_pop.seats[6].anti_sybil.asns =
+        vec![SybilAffiliationRecord::current_rnp_pop("AS1916", "pop-pa-santarem")];
+    assert!(matches!(
+        rnp_dup_pop.validate_offline_at(now_ts),
+        Err(FederationError::ProtocolInvariant(_))
+    ));
+
+    // Non-1916 ASN attempting rnp_pop_id sharding MUST be rejected.
+    let mut non_rnp_pop = committee.clone();
+    non_rnp_pop.seats[2].anti_sybil.asns =
+        vec![SybilAffiliationRecord::current_rnp_pop("AS260099", "pop-fake")];
+    assert!(matches!(
+        non_rnp_pop.validate_offline_at(now_ts),
+        Err(FederationError::ProtocolInvariant(_))
+    ));
+}

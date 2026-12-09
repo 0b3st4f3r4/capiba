@@ -542,6 +542,21 @@ textarea {
   overflow-wrap: anywhere;
 }
 
+.item-row--ed25519 {
+  border-left: 4px solid var(--success);
+  background: color-mix(in srgb, var(--success-bg) 35%, var(--surface));
+}
+
+.item-row--unconfirmed {
+  border-style: dashed;
+  border-left: 4px dashed var(--gold);
+  background: color-mix(in srgb, var(--gold-soft) 35%, var(--surface));
+}
+
+.item-row--community-witness {
+  border-left: 4px solid var(--primary-ui);
+}
+
 .item-row--interactive {
   padding: 0;
 }

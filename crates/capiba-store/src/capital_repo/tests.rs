@@ -421,3 +421,62 @@
         assert_eq!(summary.fungible_pool_edges, 1);
         assert_eq!(summary.opaque_gap_edges, 1);
     }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn phase3_dummy_logged_signal_cannot_expel_high_value_contract_from_s3star_queue() {
+        let conn = setup_capital_test_db();
+        conn.execute_batch(
+            "INSERT INTO public_contracts (
+                id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code,
+                object_summary, initial_value_cents, amendments_value_cents, paid_value_cents,
+                start_date, status, source_name, updated_at
+             ) VALUES (
+                'ct-500k-plus', '77/2026', 'ctr-1', 'pref-olinda', 'br-pe-olinda', 'saude',
+                'Reforma ampla acima de R$ 500k', 60_000_000, 0, 10_000_000,
+                '2026-01-15', 'active', 'SICONFI', '2026-01-15T00:00:00Z'
+             );
+             INSERT INTO contract_facilities (contract_id, facility_id) VALUES ('ct-500k-plus', 'fac-1');
+             INSERT INTO algedonic_signals (
+                id, protocol_code, territory_id, facility_id, policy_domain_code, demand_nature,
+                federative_sphere, primary_authority_unit_id, severity, summary,
+                reporter_pseudonym_hash, trust_tier, created_at, updated_at
+             ) VALUES (
+                'sig-dummy-logged', 'CAP-DUMMY-01', 'br-pe-olinda-b1', 'fac-1', 'saude',
+                'service_or_infrastructure_gap', 'municipal', 'pref-olinda', 2,
+                'Sinal dummy isolado ainda não corroborado.', 'dummy-reporter-1',
+                'logged', '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z'
+             );",
+        )
+        .expect("seed contract + dummy logged signal");
+
+        let queue_with_dummy =
+            get_silent_high_value_audit_queue_scoped(&conn, None, Some("br-pe-olinda"), 10)
+                .expect("queue with dummy logged signal");
+        assert_eq!(
+            queue_with_dummy.len(),
+            1,
+            "1 dummy 'logged' signal MUST NOT expel > R$ 500k contract from S3* queue"
+        );
+        assert_eq!(queue_with_dummy[0].id, "ct-500k-plus");
+        assert_eq!(queue_with_dummy[0].total_signals, 1);
+        assert_eq!(queue_with_dummy[0].corroborated_signals, 0);
+        assert_eq!(
+            queue_with_dummy[0].observability_status,
+            "unverified_high_value_silence"
+        );
+
+        // Once truly corroborated, the contract is no longer silent and leaves S3* queue.
+        conn.execute(
+            "UPDATE algedonic_signals SET trust_tier = 'corroborated' WHERE id = 'sig-dummy-logged'",
+            [],
+        )
+        .expect("promote signal to corroborated");
+        let queue_after_corr =
+            get_silent_high_value_audit_queue_scoped(&conn, None, Some("br-pe-olinda"), 10)
+                .expect("queue after corroboration");
+        assert!(
+            queue_after_corr.is_empty(),
+            "corroborated signal removes contract from silent S3* queue"
+        );
+    }

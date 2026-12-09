@@ -470,6 +470,91 @@ function renderPrecedentsAccordionHtml(detail) {
   `;
 }
 
+export function classifyEventProbativeTier(ev) {
+  const verifiedByAuthority = Boolean(ev?.verified_by_authority);
+  const kind = String(ev?.event_kind || "");
+  const responseKind = String(ev?.response_kind || "");
+  const hasEvidenceHash =
+    typeof ev?.evidence_hash === "string" && ev.evidence_hash.trim().length > 0;
+  const isCommunityWitness =
+    kind === "response_contested_by_community" || kind === "community_resolution_confirmed";
+
+  if (verifiedByAuthority) {
+    return {
+      tier: "ed25519_signed",
+      rowClass: "item-row item-row--ed25519",
+      badgeClass: "badge-success",
+      badgeLabel: "Evidência Assinada (Ed25519)",
+      probativeWeightText: hasEvidenceHash
+        ? "Peso probatório pleno: assinatura Ed25519 verificada da autoridade + hash de evidência."
+        : "Peso probatório pleno: assinatura Ed25519 verificada da autoridade.",
+      hasEvidenceHash,
+      verifiedByAuthority: true
+    };
+  }
+
+  if (responseKind === "protocol_only" || kind === "authority_response") {
+    return {
+      tier: "unconfirmed_protocol",
+      rowClass: "item-row item-row--unconfirmed",
+      badgeClass: "badge-gold",
+      badgeLabel: "Protocolo Não Confirmado (sem Ed25519)",
+      probativeWeightText:
+        "Peso probatório preliminar: protocolo não confirmado sem assinatura Ed25519 (não equivale a prova nem encerra SLA).",
+      hasEvidenceHash,
+      verifiedByAuthority: false
+    };
+  }
+
+  if (isCommunityWitness) {
+    return {
+      tier: "community_witness_ed25519",
+      rowClass: "item-row item-row--community-witness",
+      badgeClass: "badge-primary",
+      badgeLabel: "Testemunho Cidadão Assinado (Ed25519 Efêmero)",
+      probativeWeightText:
+        "Peso probatório comunitário: testemunho em campo com chave efêmera Ed25519 (sem validação da autoridade).",
+      hasEvidenceHash,
+      verifiedByAuthority: false
+    };
+  }
+
+  return {
+    tier: "informational_unverified",
+    rowClass: "item-row item-row--unconfirmed",
+    badgeClass: "badge-muted",
+    badgeLabel: "Registro sem Assinatura Ed25519",
+    probativeWeightText:
+      "Peso probatório informativo: registro de tramitação sem assinatura criptográfica Ed25519 de autoridade.",
+    hasEvidenceHash,
+    verifiedByAuthority: false
+  };
+}
+
+export function renderEventListItemHtml(ev) {
+  const probative = classifyEventProbativeTier(ev);
+  return `
+    <li class="${probative.rowClass}" data-probative-tier="${escapeHtml(probative.tier)}" data-verified-by-authority="${probative.verifiedByAuthority ? "true" : "false"}">
+      <div class="item-head">
+        <div class="chip-list" style="margin:0;">
+          <strong>${escapeHtml(ev.event_kind)}</strong>
+          <span class="badge ${probative.badgeClass}">${escapeHtml(probative.badgeLabel)}</span>
+        </div>
+        <span class="badge badge-muted">Estágio ${escapeHtml(ev.stage)} · ${escapeHtml(formatDateTime(ev.created_at))}</span>
+      </div>
+      <div>${escapeHtml(ev.summary)}</div>
+      <div class="item-meta">
+        ${escapeHtml(probative.probativeWeightText)}
+        ${probative.hasEvidenceHash ? ` · <span class="mono">Evidência SHA-256: ${escapeHtml(shortHash(ev.evidence_hash))}</span>` : ""}
+      </div>
+      <div class="item-meta">
+        Autoridade: ${escapeHtml(ev.authority_name || ev.authority_unit_id)}
+        ${ev.community_org_id ? ` · OSC: ${escapeHtml(ev.community_org_id)}` : ""}
+      </div>
+    </li>
+  `;
+}
+
 export async function loadSignalDetail(signalId, { scrollIntoViewOnMobile = false } = {}) {
   const card = $("#signal-detail-card");
   if (!card || !signalId) return;
@@ -501,23 +586,7 @@ export async function loadSignalDetail(signalId, { scrollIntoViewOnMobile = fals
     const eventsHtml =
       detail.events && detail.events.length > 0
         ? `<ul class="item-list">
-            ${detail.events
-              .map(
-                (ev) => `
-              <li class="item-row">
-                <div class="item-head">
-                  <strong>${escapeHtml(ev.event_kind)}</strong>
-                  <span class="badge badge-muted">Estágio ${escapeHtml(ev.stage)} · ${escapeHtml(formatDateTime(ev.created_at))}</span>
-                </div>
-                <div>${escapeHtml(ev.summary)}</div>
-                <div class="item-meta">
-                  Autoridade: ${escapeHtml(ev.authority_name || ev.authority_unit_id)}
-                  ${ev.community_org_id ? ` · OSC: ${escapeHtml(ev.community_org_id)}` : ""}
-                </div>
-              </li>
-            `
-              )
-              .join("")}
+            ${detail.events.map((ev) => renderEventListItemHtml(ev)).join("")}
           </ul>`
         : `<p class="empty-state">Nenhum evento de resposta, contestação ou resolução registrado ainda.</p>`;
 

@@ -102,26 +102,31 @@ pub struct IntraurbanSanitationSyncReport {
     pub favela_gaps_upserted: usize,
 }
 
-/// Resolve um DSEI oficial a partir de código/nome explícito ou UF.
-pub fn resolve_official_dsei(dsei_hint: Option<&str>, uf_opt: Option<&str>) -> &'static DseiDef {
+/// Resolve os DSEIs oficiais a partir de código/nome explícito ou UF (suportando múltiplos DSEIs por UF).
+pub fn resolve_official_dsei(dsei_hint: Option<&str>, uf_opt: Option<&str>) -> Vec<&'static DseiDef> {
     if let Some(hint) = dsei_hint.map(str::trim).filter(|s| !s.is_empty()) {
         let hint_norm = normalize_pt_ascii(hint);
         let hint_up = hint.to_ascii_uppercase();
+        let hint_low = hint.to_ascii_lowercase();
         if let Some(found) = OFFICIAL_34_DSEIS.iter().find(|d| {
             d.code == hint_up
-                || d.unit_id == hint
+                || d.unit_id == hint_low
                 || normalize_pt_ascii(d.name).contains(&hint_norm)
         }) {
-            return found;
+            return vec![found];
         }
     }
     if let Some(uf) = uf_opt.map(str::trim).filter(|s| s.len() == 2) {
         let uf_up = uf.to_ascii_uppercase();
-        if let Some(found) = OFFICIAL_34_DSEIS.iter().find(|d| d.ufs.contains(&uf_up.as_str())) {
-            return found;
+        let matches: Vec<&'static DseiDef> = OFFICIAL_34_DSEIS
+            .iter()
+            .filter(|d| d.ufs.contains(&uf_up.as_str()))
+            .collect();
+        if !matches.is_empty() {
+            return matches;
         }
     }
-    &OFFICIAL_34_DSEIS[0]
+    Vec::new()
 }
 
 /// Garante o cadastro das âncoras federais e dos 34 DSEIs oficiais em `authority_units`.
@@ -766,26 +771,31 @@ pub fn sync_class_ii_jurisdiction_meshes_db(
             }
         }
         if is_ti_marker(name, meta) {
-            let dsei_hint = meta.get("dsei_code").and_then(Value::as_str);
-            let dsei = resolve_official_dsei(dsei_hint, uf_opt.as_deref());
-            let id_dsei = format!("ajm:dsei:{}", slugify(tid));
-            meshes.insert(
-                id_dsei.clone(),
-                JurisdictionMeshSeedSpec {
-                    id: id_dsei,
-                    authority_unit_id: String::from(dsei.unit_id),
-                    mesh_kind: String::from("dsei_sesai"),
-                    mesh_code: String::from(dsei.code),
-                    mesh_name: String::from(dsei.name),
-                    territory_id: tid.clone(),
-                    policy_domain_code: Some(String::from("saude")),
-                    raci_role: String::from("primary_executor"),
-                    priority_order: 1,
-                    excludes_municipal_prefecture: true,
-                    source_name: String::from("SESAI/MS — DSEI"),
-                    metadata_json: json!({"class":"ii","dsei_code":dsei.code}).to_string(),
-                },
-            );
+            let dsei_hint = meta
+                .get("dsei_code")
+                .and_then(Value::as_str)
+                .or_else(|| meta.get("dsei").and_then(Value::as_str));
+            let dseis = resolve_official_dsei(dsei_hint, uf_opt.as_deref());
+            for dsei in dseis {
+                let id_dsei = format!("ajm:dsei:{}:{}", slugify(tid), slugify(dsei.code));
+                meshes.insert(
+                    id_dsei.clone(),
+                    JurisdictionMeshSeedSpec {
+                        id: id_dsei,
+                        authority_unit_id: String::from(dsei.unit_id),
+                        mesh_kind: String::from("dsei_sesai"),
+                        mesh_code: String::from(dsei.code),
+                        mesh_name: String::from(dsei.name),
+                        territory_id: tid.clone(),
+                        policy_domain_code: Some(String::from("saude")),
+                        raci_role: String::from("primary_executor"),
+                        priority_order: 1,
+                        excludes_municipal_prefecture: true,
+                        source_name: String::from("SESAI/MS — DSEI"),
+                        metadata_json: json!({"class":"ii","dsei_code":dsei.code}).to_string(),
+                    },
+                );
+            }
             let id_funai = format!("ajm:ti:{}", slugify(tid));
             meshes.insert(
                 id_funai.clone(),
@@ -852,7 +862,12 @@ pub fn sync_class_ii_jurisdiction_meshes_db(
         "SELECT ti.territory_id, ti.metric_key, ti.metric_value_x10000, t.name, COALESCE(t.metadata_json, '{}')
          FROM territory_indicators ti
          JOIN territories t ON t.id = ti.territory_id
-         WHERE ti.metric_key IN ('favelas_comunidades_urbanas_count', 'populacao_indigena', 'populacao_quilombola')
+         WHERE ti.metric_key IN (
+               'favelas_comunidades_urbanas_qtd',
+               'favelas_comunidades_urbanas_count',
+               'populacao_indigena',
+               'populacao_quilombola'
+         )
            AND ti.metric_value_x10000 > 0",
         &[],
     )?;
@@ -869,7 +884,7 @@ pub fn sync_class_ii_jurisdiction_meshes_db(
             continue;
         }
         match key.as_str() {
-            "favelas_comunidades_urbanas_count" => {
+            "favelas_comunidades_urbanas_qtd" | "favelas_comunidades_urbanas_count" => {
                 if let Some(uid) = municipal_urb_auth_by_tid
                     .get(&tid)
                     .cloned()
@@ -893,22 +908,28 @@ pub fn sync_class_ii_jurisdiction_meshes_db(
                 }
             }
             "populacao_indigena" => {
-                let dsei = resolve_official_dsei(None, uf_opt.as_deref());
-                let id_dsei = format!("ajm:dsei-mun:{}", slugify(&tid));
-                meshes.entry(id_dsei.clone()).or_insert(JurisdictionMeshSeedSpec {
-                    id: id_dsei,
-                    authority_unit_id: String::from(dsei.unit_id),
-                    mesh_kind: String::from("dsei_sesai"),
-                    mesh_code: String::from(dsei.code),
-                    mesh_name: String::from(dsei.name),
-                    territory_id: tid.clone(),
-                    policy_domain_code: Some(String::from("saude")),
-                    raci_role: String::from("articulator_requester"),
-                    priority_order: 2,
-                    excludes_municipal_prefecture: false,
-                    source_name: String::from("IBGE Censo 2022 SIDRA 9718 / SESAI"),
-                    metadata_json: json!({"class":"ii","dsei_code":dsei.code}).to_string(),
-                });
+                let dsei_hint = meta
+                    .get("dsei_code")
+                    .and_then(Value::as_str)
+                    .or_else(|| meta.get("dsei").and_then(Value::as_str));
+                let dseis = resolve_official_dsei(dsei_hint, uf_opt.as_deref());
+                for dsei in dseis {
+                    let id_dsei = format!("ajm:dsei-mun:{}:{}", slugify(&tid), slugify(dsei.code));
+                    meshes.entry(id_dsei.clone()).or_insert(JurisdictionMeshSeedSpec {
+                        id: id_dsei,
+                        authority_unit_id: String::from(dsei.unit_id),
+                        mesh_kind: String::from("dsei_sesai"),
+                        mesh_code: String::from(dsei.code),
+                        mesh_name: String::from(dsei.name),
+                        territory_id: tid.clone(),
+                        policy_domain_code: Some(String::from("saude")),
+                        raci_role: String::from("articulator_requester"),
+                        priority_order: 2,
+                        excludes_municipal_prefecture: false,
+                        source_name: String::from("IBGE Censo 2022 SIDRA 9718 / SESAI"),
+                        metadata_json: json!({"class":"ii","dsei_code":dsei.code}).to_string(),
+                    });
+                }
                 let id_funai = format!("ajm:ti-mun:{}", slugify(&tid));
                 meshes.entry(id_funai.clone()).or_insert(JurisdictionMeshSeedSpec {
                     id: id_funai,
@@ -953,25 +974,34 @@ pub fn sync_class_ii_jurisdiction_meshes_db(
         let code_slug = slugify(&rec.mesh_code);
         match rec.mesh_kind.as_str() {
             "dsei_sesai" => {
-                let dsei = resolve_official_dsei(rec.dsei_code.as_deref(), uf_opt.as_deref());
-                let id = format!("ajm:ext-dsei:{tid_slug}:{code_slug}");
-                meshes.insert(
-                    id.clone(),
-                    JurisdictionMeshSeedSpec {
-                        id,
-                        authority_unit_id: String::from(dsei.unit_id),
-                        mesh_kind: String::from("dsei_sesai"),
-                        mesh_code: String::from(dsei.code),
-                        mesh_name: rec.mesh_name.clone(),
-                        territory_id: rec.territory_id.clone(),
-                        policy_domain_code: Some(String::from("saude")),
-                        raci_role: String::from("primary_executor"),
-                        priority_order: 1,
-                        excludes_municipal_prefecture: rec.excludes_municipal_prefecture,
-                        source_name: rec.source_name.clone(),
-                        metadata_json: json!({"class":"ii","dsei_code":dsei.code}).to_string(),
-                    },
-                );
+                let dsei_hint = rec
+                    .dsei_code
+                    .as_deref()
+                    .or_else(|| (!rec.mesh_name.trim().is_empty()).then_some(rec.mesh_name.as_str()));
+                let dseis = resolve_official_dsei(dsei_hint, uf_opt.as_deref());
+                for dsei in dseis {
+                    let id = format!(
+                        "ajm:ext-dsei:{tid_slug}:{code_slug}:{}",
+                        slugify(dsei.code)
+                    );
+                    meshes.insert(
+                        id.clone(),
+                        JurisdictionMeshSeedSpec {
+                            id,
+                            authority_unit_id: String::from(dsei.unit_id),
+                            mesh_kind: String::from("dsei_sesai"),
+                            mesh_code: String::from(dsei.code),
+                            mesh_name: rec.mesh_name.clone(),
+                            territory_id: rec.territory_id.clone(),
+                            policy_domain_code: Some(String::from("saude")),
+                            raci_role: String::from("primary_executor"),
+                            priority_order: 1,
+                            excludes_municipal_prefecture: rec.excludes_municipal_prefecture,
+                            source_name: rec.source_name.clone(),
+                            metadata_json: json!({"class":"ii","dsei_code":dsei.code}).to_string(),
+                        },
+                    );
+                }
             }
             "terra_indigena" => {
                 let id = format!("ajm:ext-ti:{tid_slug}:{code_slug}");
@@ -1116,8 +1146,34 @@ mod tests {
         let ids: BTreeSet<&str> = OFFICIAL_34_DSEIS.iter().map(|d| d.unit_id).collect();
         assert_eq!(codes.len(), 34);
         assert_eq!(ids.len(), 34);
-        assert_eq!(resolve_official_dsei(Some("DSEI-YAN"), None).unit_id, "dsei-yanomami");
-        assert_eq!(resolve_official_dsei(None, Some("PE")).unit_id, "dsei-pernambuco");
+
+        let yan = resolve_official_dsei(Some("DSEI-YAN"), None);
+        assert_eq!(yan.len(), 1);
+        assert_eq!(yan[0].unit_id, "dsei-yanomami");
+
+        let pe = resolve_official_dsei(None, Some("PE"));
+        assert_eq!(pe.len(), 1);
+        assert_eq!(pe[0].unit_id, "dsei-pernambuco");
+
+        // Amazonas must preserve all matching DSEIs (7 AM-primary + 3 interstate = 10), never erasing 6 DSEIs!
+        let am = resolve_official_dsei(None, Some("AM"));
+        let am_ids: BTreeSet<&str> = am.iter().map(|d| d.unit_id).collect();
+        assert_eq!(am_ids.len(), 10);
+        for expected in [
+            "dsei-alto-rio-negro",
+            "dsei-alto-rio-solimoes",
+            "dsei-manaus",
+            "dsei-medio-rio-purus",
+            "dsei-medio-rio-solimoes",
+            "dsei-parintins",
+            "dsei-vale-do-javari",
+        ] {
+            assert!(am_ids.contains(expected), "missing AM DSEI {expected}");
+        }
+
+        // Unknown/unmatched UF must return empty instead of falsely falling back to DSEI-ALSE.
+        assert!(resolve_official_dsei(None, Some("DF")).is_empty());
+        assert!(resolve_official_dsei(None, None).is_empty());
     }
 
     #[test]
@@ -1194,5 +1250,55 @@ mod tests {
             .expect("get gaps");
         assert_eq!(gaps.intra_mun_sanitation_gap_ppm, Some(600_000));
         assert_eq!(gaps.favela_sanitation_gap_ppm, Some(600_000));
+    }
+
+    #[test]
+    fn syncs_favelas_qtd_metric_and_all_am_dseis_without_erasing_six_dseis() {
+        let conn = open_connection(Path::new(":memory:")).expect("mem");
+        init_schema(&conn).expect("schema");
+        let now = "2026-12-08T00:00:00Z";
+        conn.execute_batch(&format!(
+            "INSERT OR IGNORE INTO policy_domains (code, popular_label, loa_function_code, pilot_priority) VALUES
+                ('saude', 'Saúde', '10', 1),
+                ('infraestrutura_saneamento_habitacao', 'Infraestrutura', '17', 1);
+             INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at) VALUES
+                ('br', NULL, 'country', 'Brasil', NULL, '{{}}', '{now}'),
+                ('br-am', 'br', 'state', 'Amazonas', '13', '{{\"uf\":\"AM\"}}', '{now}'),
+                ('br-am-manaus', 'br-am', 'municipality', 'Manaus', '1302603', '{{\"uf\":\"AM\"}}', '{now}');
+             INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, active, created_at) VALUES
+                ('pref-manaus', 'Prefeitura de Manaus', 'executive', 'executive_head', 'municipal', 1, 1, '{now}');
+             INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role) VALUES
+                ('pref-manaus', 'br-am-manaus', 'primary');
+             INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                ('br-am-manaus', 'favelas_comunidades_urbanas_qtd', 710000, 'unidades', 2022, 'IBGE SIDRA 9883', '{now}'),
+                ('br-am-manaus', 'populacao_indigena', 710000000, 'habitantes', 2022, 'IBGE SIDRA 9718', '{now}');"
+        ))
+        .expect("seed am");
+
+        let db = CivicSqlDb::from_sqlite_connection(conn);
+        let rep = sync_class_ii_jurisdiction_meshes_db(&db, Some("AM"), 2024, &[])
+            .expect("sync am class ii");
+        assert!(
+            rep.favela_meshes >= 1,
+            "favelas_comunidades_urbanas_qtd must trigger Class (ii) favela mesh, got {}",
+            rep.favela_meshes
+        );
+
+        let dsei_rows = db
+            .query_rows(
+                "SELECT authority_unit_id FROM authority_jurisdiction_meshes
+                 WHERE territory_id = 'br-am-manaus' AND mesh_kind = 'dsei_sesai'",
+                &[],
+            )
+            .expect("query am dsei meshes");
+        let seeded_units: BTreeSet<String> = dsei_rows
+            .into_iter()
+            .filter_map(|r| r.get_string(0).ok())
+            .collect();
+        assert_eq!(
+            seeded_units.len(),
+            10,
+            "all 10 AM DSEIs must be preserved instead of erasing 6+ DSEIs"
+        );
     }
 }

@@ -198,6 +198,13 @@ impl SingleUseNonceStore {
         ledger: &CustodyLedger,
         rng: &mut R,
     ) -> Result<SigningCommitments, FederationError> {
+        if ledger.is_r2_refused(&ceremony.ucan_cid)?
+            || ledger.is_r2_refused(&ceremony.assembly_id)?
+        {
+            return Err(FederationError::ProtocolInvariant(
+                "r2_refuse active: peaceful abstention without burning SPENT_UCANS",
+            ));
+        }
         let pair = (ceremony.assembly_id, ceremony.ucan_cid);
         if let Some(&prev) = self.highest_attempt.get(&pair)
             && ceremony.attempt <= prev
@@ -205,7 +212,7 @@ impl SingleUseNonceStore {
             return Err(FederationError::NonceReplayRejected(ceremony));
         }
         let cid = ceremony.nonce_consumption_id(*key_package.identifier());
-        if ledger.is_ucan_spent(&cid)? {
+        if ledger.is_ucan_spent(&ceremony.ucan_cid)? || ledger.is_ucan_spent(&cid)? {
             return Err(FederationError::NonceReplayRejected(ceremony));
         }
         let (nonces, commitments) = round1::commit(key_package.signing_share(), rng);
@@ -216,9 +223,9 @@ impl SingleUseNonceStore {
         Ok(commitments)
     }
 
-    /// Atomically removes the nonce from RAM, commits its durable consumption token to
-    /// `ledger` (`Durability::Immediate` + 2PC) BEFORE computing the round-two share,
-    /// produces the signature share, and zeroizes the consumed nonce buffer.
+    /// Atomically removes the nonce from RAM, checks `r2_refuse`, produces the round-two
+    /// signature share, commits its durable consumption token to `ledger` (`Durability::Immediate`)
+    /// ONLY if signing succeeds, and zeroizes the consumed nonce buffer.
     pub fn consume_and_sign_round2(
         &mut self,
         ceremony: CeremonyKey,
@@ -226,11 +233,33 @@ impl SingleUseNonceStore {
         key_package: &KeyPackage,
         ledger: &CustodyLedger,
     ) -> Result<SignatureShare, FederationError> {
-        let nonces = self
+        let mut nonces = self
             .nonces
             .remove(&ceremony)
             .ok_or(FederationError::NonceReplayRejected(ceremony))?;
+        if ledger.is_r2_refused(&ceremony.ucan_cid)?
+            || ledger.is_r2_refused(&ceremony.assembly_id)?
+        {
+            nonces.zeroize();
+            return Err(FederationError::ProtocolInvariant(
+                "r2_refuse active: peaceful abstention without burning SPENT_UCANS",
+            ));
+        }
+        if ledger.is_ucan_spent(&ceremony.ucan_cid)? {
+            nonces.zeroize();
+            return Err(FederationError::NonceReplayRejected(ceremony));
+        }
         Self::burn_ucan_and_sign(ceremony, nonces, signing_package, key_package, ledger)
+    }
+
+    /// Aborts a pending local Round-1 nonce in RAM (zeroizing it) without touching `SPENT_UCANS`.
+    pub fn abort_local_round2(&mut self, ceremony: CeremonyKey) -> bool {
+        if let Some(mut nonces) = self.nonces.remove(&ceremony) {
+            nonces.zeroize();
+            true
+        } else {
+            false
+        }
     }
 
     /// Networked Round-1 commitment generator keyed by `(ceremony_id, guardian_id)` alongside
@@ -247,6 +276,14 @@ impl SingleUseNonceStore {
         if ceremony.attempt == 0 {
             return Err(FederationError::ProtocolInvariant(
                 "FROST ceremony attempt must be >= 1",
+            ));
+        }
+        if ledger.is_r2_refused(&ceremony_id)?
+            || ledger.is_r2_refused(&ceremony.ucan_cid)?
+            || ledger.is_r2_refused(&ceremony.assembly_id)?
+        {
+            return Err(FederationError::ProtocolInvariant(
+                "r2_refuse active: peaceful abstention without burning SPENT_UCANS",
             ));
         }
         if self
@@ -275,8 +312,9 @@ impl SingleUseNonceStore {
     }
 
     /// Networked Round-2 signing: atomically consumes `(ceremony_id, guardian_id)` from RAM,
-    /// verifies the bound [`CeremonyKey`], burns its linear UCAN/nonce marker in `SPENT_UCANS`
-    /// (`Durability::Immediate`) BEFORE signing, and zeroizes the nonce buffer.
+    /// verifies `r2_refuse` separation and the bound [`CeremonyKey`], computes the Round-2 share,
+    /// burns its linear nonce marker in `SPENT_UCANS` (`Durability::Immediate`) ONLY if signing
+    /// succeeds (never on abort/failure/refusal), and zeroizes the nonce buffer.
     pub fn consume_and_sign_distributed_round2(
         &mut self,
         ceremony_id: [u8; 32],
@@ -294,11 +332,30 @@ impl SingleUseNonceStore {
             nonces.zeroize();
             return Err(FederationError::NonceReplayRejected(ceremony));
         }
+        if ledger.is_r2_refused(&ceremony_id)?
+            || ledger.is_r2_refused(&ceremony.ucan_cid)?
+            || ledger.is_r2_refused(&ceremony.assembly_id)?
+        {
+            nonces.zeroize();
+            return Err(FederationError::ProtocolInvariant(
+                "r2_refuse active: peaceful abstention without burning SPENT_UCANS",
+            ));
+        }
         if ledger.is_ucan_spent(&ceremony.ucan_cid)? {
             nonces.zeroize();
             return Err(FederationError::NonceReplayRejected(ceremony));
         }
         Self::burn_ucan_and_sign(ceremony, nonces, signing_package, key_package, ledger)
+    }
+
+    /// Aborts a pending distributed Round-1 nonce in RAM (zeroizing it) without touching `SPENT_UCANS`.
+    pub fn abort_distributed_round2(&mut self, ceremony_id: [u8; 32], guardian_id: u16) -> bool {
+        if let Some((_, mut nonces)) = self.distributed_nonces.remove(&(ceremony_id, guardian_id)) {
+            nonces.zeroize();
+            true
+        } else {
+            false
+        }
     }
 
     fn burn_ucan_and_sign(
@@ -309,14 +366,13 @@ impl SingleUseNonceStore {
         ledger: &CustodyLedger,
     ) -> Result<SignatureShare, FederationError> {
         let cid = ceremony.nonce_consumption_id(*key_package.identifier());
-        // Durable commit MUST succeed before emitting any round-two signature share.
-        if let Err(err) = ledger.consume_ucan(&cid) {
-            nonces.zeroize();
-            return Err(err.into());
-        }
         let share_res = round2::sign(signing_package, &nonces, key_package);
         nonces.zeroize();
-        share_res.map_err(|e| FederationError::FrostProtocol(e.to_string()))
+        let share = share_res.map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+        // Durable commit MUST succeed before emitting any round-two signature share,
+        // and NEVER burns SPENT_UCANS when round2::sign fails/aborts.
+        ledger.consume_ucan(&cid)?;
+        Ok(share)
     }
 }
 
@@ -760,5 +816,95 @@ mod tests {
                 .distributed_highest_attempt
                 .contains_key(&(first_evicted, [0x22_u8; 32], 1))
         );
+    }
+
+    #[test]
+    fn round2_failure_and_r2_refuse_never_burn_spent_ucans() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        let dir = std::env::temp_dir().join(format!("capiba_frost_r2_noburn_{unique}"));
+        let ledger = CustodyLedger::open_with_key(&dir, [0x55_u8; 32]).expect("open custody");
+        let mut rng = ChaCha20Rng::from_seed([0x66_u8; 32]);
+        let dkg = run_dkg_3_rounds(2, 3, &mut rng).expect("dkg");
+        let id1 = Identifier::try_from(1_u16).expect("id1");
+        let id2 = Identifier::try_from(2_u16).expect("id2");
+        let id3 = Identifier::try_from(3_u16).expect("id3");
+        let kp1 = dkg.key_packages.get(&id1).expect("kp1");
+        let kp2 = dkg.key_packages.get(&id2).expect("kp2");
+        let kp3 = dkg.key_packages.get(&id3).expect("kp3");
+
+        let ceremony_id = [0xA1_u8; 32];
+        let ceremony = CeremonyKey {
+            assembly_id: [0xB2_u8; 32],
+            ucan_cid: [0xC3_u8; 32],
+            attempt: 1,
+        };
+        let mut store1 = SingleUseNonceStore::new();
+        let mut store2 = SingleUseNonceStore::new();
+        let mut store3 = SingleUseNonceStore::new();
+        let _c1 = store1
+            .commit_distributed_round1(ceremony_id, ceremony, 1, kp1, &ledger, &mut rng)
+            .expect("r1 1");
+        let c2 = store2
+            .commit_distributed_round1(ceremony_id, ceremony, 2, kp2, &ledger, &mut rng)
+            .expect("r1 2");
+        let c3 = store3
+            .commit_distributed_round1(ceremony_id, ceremony, 3, kp3, &ledger, &mut rng)
+            .expect("r1 3");
+
+        // SigningPackage omits id1 -> Round 2 for id1 fails WITHOUT burning SPENT_UCANS.
+        let mut pkg_map = BTreeMap::new();
+        pkg_map.insert(id2, c2);
+        pkg_map.insert(id3, c3);
+        let pkg_without_1 = SigningPackage::new(pkg_map, b"msg");
+        let err = store1
+            .consume_and_sign_distributed_round2(
+                ceremony_id,
+                ceremony,
+                1,
+                &pkg_without_1,
+                kp1,
+                &ledger,
+            )
+            .expect_err("omitted signer must fail round2");
+        assert!(matches!(err, FederationError::FrostProtocol(_)));
+        assert!(
+            !ledger
+                .is_ucan_spent(&ceremony.nonce_consumption_id(id1))
+                .expect("spent check")
+        );
+        assert!(!ledger.is_ucan_spent(&ceremony.ucan_cid).expect("ucan check"));
+
+        // Explicit abort_distributed_round2 clears RAM nonce without burning SPENT_UCANS.
+        assert!(store2.abort_distributed_round2(ceremony_id, 2));
+        assert!(
+            !ledger
+                .is_ucan_spent(&ceremony.nonce_consumption_id(id2))
+                .expect("spent check 2")
+        );
+
+        // r2_refuse blocks Round 2 on id3 cleanly without burning SPENT_UCANS.
+        ledger.refuse_r2_target(&ceremony.ucan_cid).expect("r2 refuse");
+        let err_ref = store3
+            .consume_and_sign_distributed_round2(
+                ceremony_id,
+                ceremony,
+                3,
+                &pkg_without_1,
+                kp3,
+                &ledger,
+            )
+            .expect_err("r2_refuse must block round2");
+        assert!(matches!(err_ref, FederationError::ProtocolInvariant(_)));
+        assert!(
+            !ledger
+                .is_ucan_spent(&ceremony.nonce_consumption_id(id3))
+                .expect("spent check 3")
+        );
+        assert!(!ledger.is_ucan_spent(&ceremony.ucan_cid).expect("ucan unspent"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

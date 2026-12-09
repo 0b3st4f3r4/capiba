@@ -762,16 +762,19 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 1.35rem;
-  height: 1.35rem;
-  margin-left: 0.2rem;
+  flex-shrink: 0;
+  min-width: 44px;
+  min-height: 44px;
+  width: 2.75rem;
+  height: 2.75rem;
+  margin-left: 0.25rem;
   padding: 0;
   border-radius: 999px;
   border: 1px solid var(--primary-ui);
   background: var(--primary-soft);
   color: var(--primary-ink);
   font-family: var(--font-sans);
-  font-size: 0.74rem;
+  font-size: 0.85rem;
   font-weight: 800;
   line-height: 1;
   vertical-align: middle;
@@ -904,13 +907,18 @@
 .journey-glossary-btn {
   margin-left: auto;
   appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--primary-soft);
   color: var(--primary-ink);
   font-size: var(--text-xs);
   font-weight: 700;
-  padding: 0.28rem 0.6rem;
+  padding: 0.45rem 0.75rem;
   cursor: pointer;
 }
 

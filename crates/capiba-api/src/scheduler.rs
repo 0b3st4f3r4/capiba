@@ -31,8 +31,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::federation_err_to_store;
 use crate::federation_client::{
-    DistributedFrostCeremonyInput, DistributedFrostCeremonyOutcome, FederationClientConfig,
-    FederationHttpClient,
+    DistributedFrostCeremonyInput, DistributedFrostCeremonyOutcome, DistributedFrostQuotaContext,
+    FederationClientConfig, FederationHttpClient, load_quota_context_from_env,
 };
 use crate::mtls::{MtlsConfig, build_federation_http_client};
 use crate::state::FederationRuntime;
@@ -373,13 +373,36 @@ async fn read_ledger_head_from_db(db: &CivicSqlDb) -> StoreResult<(String, u64)>
     }
 }
 
-/// Reads the current ledger head via [`CivicOltpStore`] and triggers a distributed FROST ceremony.
+/// Reads the current ledger head via [`CivicOltpStore`] and triggers a distributed FROST ceremony,
+/// automatically attaching `QuotaCommitteeRoster` if configured via environment (`12-of-20`).
 pub async fn run_distributed_frost_ceremony_once_store(
     client: &FederationHttpClient,
     oltp: &dyn CivicOltpStore,
     coordinator_url: &str,
     client_cfg: &FederationClientConfig,
     threshold: u16,
+) -> StoreResult<DistributedFrostCeremonyOutcome> {
+    let quota_ctx = load_quota_context_from_env()?;
+    run_distributed_frost_ceremony_once_store_with_quotas(
+        client,
+        oltp,
+        coordinator_url,
+        client_cfg,
+        threshold,
+        quota_ctx.as_ref(),
+    )
+    .await
+}
+
+/// Reads the current ledger head via [`CivicOltpStore`] and triggers a distributed FROST ceremony
+/// with explicit optional §8.2 `12-of-20` [`DistributedFrostQuotaContext`].
+pub async fn run_distributed_frost_ceremony_once_store_with_quotas(
+    client: &FederationHttpClient,
+    oltp: &dyn CivicOltpStore,
+    coordinator_url: &str,
+    client_cfg: &FederationClientConfig,
+    threshold: u16,
+    quota_ctx: Option<&DistributedFrostQuotaContext>,
 ) -> StoreResult<DistributedFrostCeremonyOutcome> {
     let (merkle_root_hex, ledger_seq) = read_ledger_head_from_store(oltp).await?;
     let assembly_id_hex = hex::encode(capiba_core::sha256::sha256(
@@ -390,23 +413,26 @@ pub async fn run_distributed_frost_ceremony_once_store(
         .as_bytes(),
     ));
     client
-        .run_distributed_frost_ceremony(&DistributedFrostCeremonyInput {
-            coordinator_url: coordinator_url.to_owned(),
-            peers: client_cfg.peers.clone(),
-            epoch: client_cfg.frost_epoch,
-            threshold,
-            checkpoint_id: None,
-            territory_scope: client_cfg.territory_scope.clone(),
-            merkle_root_hex,
-            ledger_seq,
-            valid_ts: None,
-            tx_ts: None,
-            ceremony_id_hex: None,
-            assembly_id_hex: Some(assembly_id_hex),
-            ucan_cid_hex: None,
-            attempt: None,
-            verify_on_peers: true,
-        })
+        .run_distributed_frost_ceremony_with_quotas(
+            &DistributedFrostCeremonyInput {
+                coordinator_url: coordinator_url.to_owned(),
+                peers: client_cfg.peers.clone(),
+                epoch: client_cfg.frost_epoch,
+                threshold,
+                checkpoint_id: None,
+                territory_scope: client_cfg.territory_scope.clone(),
+                merkle_root_hex,
+                ledger_seq,
+                valid_ts: None,
+                tx_ts: None,
+                ceremony_id_hex: None,
+                assembly_id_hex: Some(assembly_id_hex),
+                ucan_cid_hex: None,
+                attempt: None,
+                verify_on_peers: true,
+            },
+            quota_ctx,
+        )
         .await
 }
 
@@ -419,6 +445,28 @@ pub async fn run_distributed_frost_ceremony_once_db(
     client_cfg: &FederationClientConfig,
     threshold: u16,
 ) -> StoreResult<DistributedFrostCeremonyOutcome> {
+    let quota_ctx = load_quota_context_from_env()?;
+    run_distributed_frost_ceremony_once_db_with_quotas(
+        client,
+        db,
+        coordinator_url,
+        client_cfg,
+        threshold,
+        quota_ctx.as_ref(),
+    )
+    .await
+}
+
+/// Reads the current ledger head via [`CivicSqlDb`] and triggers a distributed FROST ceremony
+/// with explicit optional §8.2 `12-of-20` [`DistributedFrostQuotaContext`].
+pub async fn run_distributed_frost_ceremony_once_db_with_quotas(
+    client: &FederationHttpClient,
+    db: &CivicSqlDb,
+    coordinator_url: &str,
+    client_cfg: &FederationClientConfig,
+    threshold: u16,
+    quota_ctx: Option<&DistributedFrostQuotaContext>,
+) -> StoreResult<DistributedFrostCeremonyOutcome> {
     let (merkle_root_hex, ledger_seq) = read_ledger_head_from_db(db).await?;
     let assembly_id_hex = hex::encode(capiba_core::sha256::sha256(
         format!(
@@ -428,23 +476,26 @@ pub async fn run_distributed_frost_ceremony_once_db(
         .as_bytes(),
     ));
     client
-        .run_distributed_frost_ceremony(&DistributedFrostCeremonyInput {
-            coordinator_url: coordinator_url.to_owned(),
-            peers: client_cfg.peers.clone(),
-            epoch: client_cfg.frost_epoch,
-            threshold,
-            checkpoint_id: None,
-            territory_scope: client_cfg.territory_scope.clone(),
-            merkle_root_hex,
-            ledger_seq,
-            valid_ts: None,
-            tx_ts: None,
-            ceremony_id_hex: None,
-            assembly_id_hex: Some(assembly_id_hex),
-            ucan_cid_hex: None,
-            attempt: None,
-            verify_on_peers: true,
-        })
+        .run_distributed_frost_ceremony_with_quotas(
+            &DistributedFrostCeremonyInput {
+                coordinator_url: coordinator_url.to_owned(),
+                peers: client_cfg.peers.clone(),
+                epoch: client_cfg.frost_epoch,
+                threshold,
+                checkpoint_id: None,
+                territory_scope: client_cfg.territory_scope.clone(),
+                merkle_root_hex,
+                ledger_seq,
+                valid_ts: None,
+                tx_ts: None,
+                ceremony_id_hex: None,
+                assembly_id_hex: Some(assembly_id_hex),
+                ucan_cid_hex: None,
+                attempt: None,
+                verify_on_peers: true,
+            },
+            quota_ctx,
+        )
         .await
 }
 
@@ -461,6 +512,29 @@ pub async fn run_distributed_frost_ceremony_once(
     let db = CivicSqlDb::open_sqlite(db_path)?;
     run_distributed_frost_ceremony_once_db(client, &db, coordinator_url, client_cfg, threshold)
         .await
+}
+
+/// Triggers a distributed FROST ceremony over SQLite with explicit optional §8.2
+/// `12-of-20` [`DistributedFrostQuotaContext`].
+#[cfg(feature = "sqlite")]
+pub async fn run_distributed_frost_ceremony_once_with_quotas(
+    client: &FederationHttpClient,
+    db_path: &Path,
+    coordinator_url: &str,
+    client_cfg: &FederationClientConfig,
+    threshold: u16,
+    quota_ctx: Option<&DistributedFrostQuotaContext>,
+) -> StoreResult<DistributedFrostCeremonyOutcome> {
+    let db = CivicSqlDb::open_sqlite(db_path)?;
+    run_distributed_frost_ceremony_once_db_with_quotas(
+        client,
+        &db,
+        coordinator_url,
+        client_cfg,
+        threshold,
+        quota_ctx,
+    )
+    .await
 }
 
 /// Starts internal periodic background jobs + S2 synchronizer (periodic pull +
@@ -1030,7 +1104,22 @@ fn spawn_frost_orchestrator_job_with_store(
     if ctx.client_cfg.ceremony_interval_secs == 0 || ctx.client_cfg.peers.is_empty() {
         return;
     }
-    let threshold = ctx.client_cfg.frost_threshold.unwrap_or(3);
+    let quota_ctx_opt = match load_quota_context_from_env() {
+        Ok(q) => q,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "Orquestrador FROST periódico desabilitado: QuotaCommitteeRoster inválido no ambiente"
+            );
+            return;
+        }
+    };
+    let threshold = ctx.client_cfg.frost_threshold.unwrap_or_else(|| {
+        quota_ctx_opt
+            .as_ref()
+            .map(|q| q.quota_committee.threshold)
+            .unwrap_or(3)
+    });
     if threshold < 2 || ctx.client_cfg.peers.len() < usize::from(threshold) {
         tracing::warn!(
             threshold,
@@ -1063,6 +1152,7 @@ fn spawn_frost_orchestrator_job_with_store(
         epoch = client_cfg.frost_epoch,
         threshold,
         peers = client_cfg.peers.len(),
+        has_quota_committee = quota_ctx_opt.is_some(),
         coordinator = %coord_url,
         backend = oltp.backend_kind().as_str(),
         "Orquestrador HTTP periódico de cerimônias FROST habilitado"
@@ -1094,12 +1184,13 @@ fn spawn_frost_orchestrator_job_with_store(
                 );
                 continue;
             }
-            match run_distributed_frost_ceremony_once_store(
+            match run_distributed_frost_ceremony_once_store_with_quotas(
                 &client,
                 oltp.as_ref(),
                 &coord_url,
                 &client_cfg,
                 threshold,
+                quota_ctx_opt.as_ref(),
             )
             .await
             {

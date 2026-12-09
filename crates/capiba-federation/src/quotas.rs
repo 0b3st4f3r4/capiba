@@ -79,8 +79,11 @@ pub const PUBLIC_CHALLENGE_WINDOW_DAYS: u16 = 15;
 pub const PUBLIC_CHALLENGE_WINDOW_SECS: u64 = 15 * 86_400;
 
 const DOMAIN_REGIONAL_ATTESTATION: &[u8] = b"capiba:dkg-regional-attestation:v1";
+const DOMAIN_REGIONAL_ATTESTATION_WINDOWED: &[u8] = b"capiba:dkg-regional-attestation:v2";
 const DOMAIN_DKG_COMMITTEE_ROOT: &[u8] = b"capiba:dkg-committee-root:v1";
 const DOMAIN_COMMITTEE_QUOTA_HASH: &[u8] = b"capiba:committee-quota:v1";
+/// RNP (Rede Nacional de Ensino e Pesquisa) shared academic ASN permitted across distinct `(asn, rnp_pop_id)` + `cnpj_root_8`.
+pub const RNP_ASN: &str = "as1916";
 
 /// The five Brazilian geopolitical macroregions (`4` seats each in the `N = 20` FROST committee).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -245,6 +248,9 @@ pub struct SybilAffiliationRecord {
     /// Months elapsed since this affiliation was last active (`0` = currently active).
     /// Values `<= 36` participate in cross-seat conflict detection.
     pub months_since_active: u16,
+    /// Optional RNP PoP identifier (`(asn, rnp_pop_id)`) permitted exclusively for RNP (`AS1916`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rnp_pop_id: Option<String>,
 }
 
 impl SybilAffiliationRecord {
@@ -254,6 +260,7 @@ impl SybilAffiliationRecord {
         Self {
             identifier: identifier.into(),
             months_since_active: 0,
+            rnp_pop_id: None,
         }
     }
 
@@ -263,6 +270,31 @@ impl SybilAffiliationRecord {
         Self {
             identifier: identifier.into(),
             months_since_active,
+            rnp_pop_id: None,
+        }
+    }
+
+    /// Creates a currently active RNP (`AS1916`) affiliation bound to a specific `rnp_pop_id`.
+    #[must_use]
+    pub fn current_rnp_pop(asn: impl Into<String>, rnp_pop_id: impl Into<String>) -> Self {
+        Self {
+            identifier: asn.into(),
+            months_since_active: 0,
+            rnp_pop_id: Some(rnp_pop_id.into()),
+        }
+    }
+
+    /// Creates a historical RNP (`AS1916`) affiliation bound to a specific `rnp_pop_id`.
+    #[must_use]
+    pub fn historical_rnp_pop(
+        asn: impl Into<String>,
+        months_since_active: u16,
+        rnp_pop_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            identifier: asn.into(),
+            months_since_active,
+            rnp_pop_id: Some(rnp_pop_id.into()),
         }
     }
 
@@ -279,6 +311,68 @@ impl SybilAffiliationRecord {
             Ok(None)
         }
     }
+
+    fn normalized_asn_in_window(
+        &self,
+    ) -> Result<Option<(String, Option<String>)>, FederationError> {
+        let norm = self.identifier.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return Err(FederationError::InvalidConfiguration(
+                "anti-Sybil ASN identifier cannot be empty",
+            ));
+        }
+        if self.months_since_active > SYBIL_CROSS_CHECK_WINDOW_MONTHS {
+            return Ok(None);
+        }
+
+        let explicit_pop = self
+            .rnp_pop_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let (raw_asn, inline_pop) =
+            if let Some((a, p)) = norm.split_once(':').or_else(|| norm.split_once('/')).or_else(|| norm.split_once('@')) {
+                let pop = p.trim();
+                let pop_opt = (!pop.is_empty()).then(|| pop.to_owned());
+                (a.trim(), pop_opt)
+            } else {
+                (norm.as_str(), None)
+            };
+
+        let digits = raw_asn.strip_prefix("as").unwrap_or(raw_asn).trim();
+        let is_rnp = digits == "1916";
+        if is_rnp {
+            let pop_id = match (explicit_pop, inline_pop) {
+                (Some(e), Some(i)) if e != i => {
+                    return Err(FederationError::ProtocolInvariant(
+                        "conflicting rnp_pop_id between field and ASN string",
+                    ));
+                }
+                (Some(e), _) => e,
+                (None, Some(i)) => i,
+                (None, None) => {
+                    return Err(FederationError::ProtocolInvariant(
+                        "RNP ASN 1916 requires explicit rnp_pop_id to isolate distinct PoPs",
+                    ));
+                }
+            };
+            Ok(Some((String::from(RNP_ASN), Some(pop_id))))
+        } else {
+            if explicit_pop.is_some() || inline_pop.is_some() {
+                return Err(FederationError::ProtocolInvariant(
+                    "rnp_pop_id sharding is permitted only for RNP ASN 1916",
+                ));
+            }
+            let canonical_asn = if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                format!("as{digits}")
+            } else {
+                norm
+            };
+            Ok(Some((canonical_asn, None)))
+        }
+    }
 }
 
 /// Signed regional peer/institutional attestation required twice per seat for DKG admission.
@@ -292,6 +386,12 @@ pub struct RegionalAttestation {
     pub attester_ed25519_public_key_hex: String,
     /// Hex-encoded 64-byte strict Ed25519 signature over [`Self::signing_payload`].
     pub signature_hex: String,
+    /// Optional UNIX timestamp when this regional attestation was issued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_ts: Option<u64>,
+    /// Optional UNIX timestamp when this regional attestation expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ts: Option<u64>,
 }
 
 impl RegionalAttestation {
@@ -319,6 +419,39 @@ impl RegionalAttestation {
         msg.extend_from_slice(entity_cnpj.trim().as_bytes());
         msg.push(b'|');
         msg.extend_from_slice(attester_id.trim().as_bytes());
+        msg
+    }
+
+    /// Domain-separated canonical payload binding explicit validity timestamps `(issued_ts, expires_ts)`.
+    #[must_use]
+    pub fn signing_payload_with_window(
+        dkg_epoch: u64,
+        frost_identifier: u16,
+        node_id: &str,
+        macro_region: MacroRegion,
+        entity_cnpj: &str,
+        attester_id: &str,
+        issued_ts: u64,
+        expires_ts: u64,
+    ) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(DOMAIN_REGIONAL_ATTESTATION_WINDOWED.len() + 160);
+        msg.extend_from_slice(DOMAIN_REGIONAL_ATTESTATION_WINDOWED);
+        msg.push(b'|');
+        msg.extend_from_slice(&dkg_epoch.to_le_bytes());
+        msg.push(b'|');
+        msg.extend_from_slice(&frost_identifier.to_le_bytes());
+        msg.push(b'|');
+        msg.extend_from_slice(node_id.trim().as_bytes());
+        msg.push(b'|');
+        msg.extend_from_slice(macro_region.as_str().as_bytes());
+        msg.push(b'|');
+        msg.extend_from_slice(entity_cnpj.trim().as_bytes());
+        msg.push(b'|');
+        msg.extend_from_slice(attester_id.trim().as_bytes());
+        msg.push(b'|');
+        msg.extend_from_slice(&issued_ts.to_le_bytes());
+        msg.push(b'|');
+        msg.extend_from_slice(&expires_ts.to_le_bytes());
         msg
     }
 
@@ -350,10 +483,56 @@ impl RegionalAttestation {
                 attester_signing_key.verifying_key().to_bytes(),
             ),
             signature_hex: hex::encode(sig.to_bytes()),
+            issued_ts: None,
+            expires_ts: None,
         }
     }
 
-    /// Strictly verifies macroregion match, non-empty metadata, and Ed25519 signature (`verify_strict`).
+    /// Creates and strictly signs a time-bounded [`RegionalAttestation`] bound to `(issued_ts, expires_ts)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_with_window(
+        dkg_epoch: u64,
+        frost_identifier: u16,
+        node_id: &str,
+        macro_region: MacroRegion,
+        entity_cnpj: &str,
+        attester_id: impl Into<String>,
+        issued_ts: u64,
+        expires_ts: u64,
+        attester_signing_key: &SigningKey,
+    ) -> Result<Self, FederationError> {
+        if issued_ts == 0 || expires_ts < issued_ts {
+            return Err(FederationError::ProtocolInvariant(
+                "regional attestation requires issued_ts > 0 and expires_ts >= issued_ts",
+            ));
+        }
+        let attester_id = attester_id.into();
+        let payload = Self::signing_payload_with_window(
+            dkg_epoch,
+            frost_identifier,
+            node_id,
+            macro_region,
+            entity_cnpj,
+            &attester_id,
+            issued_ts,
+            expires_ts,
+        );
+        let sig = attester_signing_key.sign(&payload);
+        Ok(Self {
+            attester_id,
+            attester_macro_region: macro_region,
+            attester_ed25519_public_key_hex: hex::encode(
+                attester_signing_key.verifying_key().to_bytes(),
+            ),
+            signature_hex: hex::encode(sig.to_bytes()),
+            issued_ts: Some(issued_ts),
+            expires_ts: Some(expires_ts),
+        })
+    }
+
+    /// Strictly verifies macroregion match, non-empty metadata, explicit `now_ts` window (when present),
+    /// and Ed25519 signature (`verify_strict`).
+    #[allow(clippy::too_many_arguments)]
     pub fn verify(
         &self,
         dkg_epoch: u64,
@@ -362,7 +541,62 @@ impl RegionalAttestation {
         seat_macro_region: MacroRegion,
         seat_entity_cnpj: &str,
         seat_ed25519_pk_hex: &str,
+        now_ts: u64,
     ) -> Result<([u8; 32], String), FederationError> {
+        self.verify_internal(
+            dkg_epoch,
+            seat_frost_id,
+            seat_node_id,
+            seat_macro_region,
+            seat_entity_cnpj,
+            seat_ed25519_pk_hex,
+            now_ts,
+            false,
+        )
+    }
+
+    /// Strictly verifies this attestation offline against explicit `now_ts`, requiring a signed
+    /// `(issued_ts, expires_ts)` validity window (`issued_ts <= now_ts <= expires_ts`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_offline(
+        &self,
+        dkg_epoch: u64,
+        seat_frost_id: u16,
+        seat_node_id: &str,
+        seat_macro_region: MacroRegion,
+        seat_entity_cnpj: &str,
+        seat_ed25519_pk_hex: &str,
+        now_ts: u64,
+    ) -> Result<([u8; 32], String), FederationError> {
+        self.verify_internal(
+            dkg_epoch,
+            seat_frost_id,
+            seat_node_id,
+            seat_macro_region,
+            seat_entity_cnpj,
+            seat_ed25519_pk_hex,
+            now_ts,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_internal(
+        &self,
+        dkg_epoch: u64,
+        seat_frost_id: u16,
+        seat_node_id: &str,
+        seat_macro_region: MacroRegion,
+        seat_entity_cnpj: &str,
+        seat_ed25519_pk_hex: &str,
+        now_ts: u64,
+        require_window: bool,
+    ) -> Result<([u8; 32], String), FederationError> {
+        if now_ts == 0 {
+            return Err(FederationError::ProtocolInvariant(
+                "explicit non-zero now_ts required for RegionalAttestation verification",
+            ));
+        }
         let attester_id_norm = self.attester_id.trim().to_ascii_lowercase();
         if attester_id_norm.is_empty() {
             return Err(FederationError::ProtocolInvariant(
@@ -387,14 +621,51 @@ impl RegionalAttestation {
         let sig_arr = decode_hex_64_local(&self.signature_hex, "attestation.signature_hex")?;
         let vk = VerifyingKey::from_bytes(&attester_pk)
             .map_err(|_| FederationError::MalformedSignature)?;
-        let payload = Self::signing_payload(
-            dkg_epoch,
-            seat_frost_id,
-            seat_node_id,
-            seat_macro_region,
-            seat_entity_cnpj,
-            &self.attester_id,
-        );
+
+        let payload = match (self.issued_ts, self.expires_ts) {
+            (Some(issued_ts), Some(expires_ts)) => {
+                if issued_ts == 0 || expires_ts < issued_ts {
+                    return Err(FederationError::ProtocolInvariant(
+                        "regional attestation has invalid (issued_ts, expires_ts) window",
+                    ));
+                }
+                if now_ts < issued_ts || now_ts > expires_ts {
+                    return Err(FederationError::ProtocolInvariant(
+                        "regional attestation outside validity window at now_ts",
+                    ));
+                }
+                Self::signing_payload_with_window(
+                    dkg_epoch,
+                    seat_frost_id,
+                    seat_node_id,
+                    seat_macro_region,
+                    seat_entity_cnpj,
+                    &self.attester_id,
+                    issued_ts,
+                    expires_ts,
+                )
+            }
+            (None, None) => {
+                if require_window {
+                    return Err(FederationError::ProtocolInvariant(
+                        "offline RegionalAttestation validation requires explicit (issued_ts, expires_ts) window",
+                    ));
+                }
+                Self::signing_payload(
+                    dkg_epoch,
+                    seat_frost_id,
+                    seat_node_id,
+                    seat_macro_region,
+                    seat_entity_cnpj,
+                    &self.attester_id,
+                )
+            }
+            _ => {
+                return Err(FederationError::ProtocolInvariant(
+                    "partial (issued_ts, expires_ts) window on RegionalAttestation",
+                ));
+            }
+        };
         vk.verify_strict(&payload, &Signature::from_bytes(&sig_arr))
             .map_err(|_| FederationError::MalformedSignature)?;
         Ok((attester_pk, attester_id_norm))
@@ -455,13 +726,38 @@ impl AntiSybilDossier {
         ensure_active_window_entries(&self.officers, "officers")?;
         ensure_active_window_entries(&self.accountants, "accountants")?;
         ensure_active_window_entries(&self.addresses, "addresses")?;
-        ensure_active_window_entries(&self.asns, "asns")?;
+        ensure_active_asn_entries(&self.asns)?;
         if self.regional_attestations.len() < MIN_REGIONAL_ATTESTATIONS {
             return Err(FederationError::ProtocolInvariant(
                 "guardian requires dual regional attestation (>= 2) for DKG",
             ));
         }
         Ok(())
+    }
+
+    /// Validates this seat dossier strictly offline at an explicit UNIX timestamp `now_ts`,
+    /// requiring time-bounded [`RegionalAttestation`]s (`issued_ts <= now_ts <= expires_ts`).
+    pub fn validate_seat_offline(
+        &self,
+        dkg_epoch: u64,
+        seat_frost_id: u16,
+        seat_node_id: &str,
+        seat_macro_region: MacroRegion,
+        seat_ed25519_pk_hex: &str,
+        now_ts: u64,
+    ) -> Result<(), FederationError> {
+        self.validate_seat_self()?;
+        verify_dual_regional_attestations_raw(
+            dkg_epoch,
+            seat_frost_id,
+            seat_node_id,
+            seat_macro_region,
+            &self.entity_cnpj,
+            seat_ed25519_pk_hex,
+            &self.regional_attestations,
+            now_ts,
+            true,
+        )
     }
 }
 
@@ -482,6 +778,21 @@ fn ensure_active_window_entries(
             "addresses" => "anti-Sybil dossier requires >= 1 address within 36-month window",
             _ => "anti-Sybil dossier requires >= 1 ASN within 36-month window",
         }));
+    }
+    Ok(())
+}
+
+fn ensure_active_asn_entries(records: &[SybilAffiliationRecord]) -> Result<(), FederationError> {
+    let mut active_count = 0_usize;
+    for rec in records {
+        if rec.normalized_asn_in_window()?.is_some() {
+            active_count += 1;
+        }
+    }
+    if active_count == 0 {
+        return Err(FederationError::InvalidConfiguration(
+            "anti-Sybil dossier requires >= 1 ASN within 36-month window",
+        ));
     }
     Ok(())
 }
@@ -603,6 +914,36 @@ impl QuotaCommitteeRoster {
     ///   dual regional Ed25519 attestations (`>= 2`) per seat, and `>= 15`-day public challenge window
     ///   with zero `Open` or `Upheld` challenges.
     pub fn validate(&self) -> Result<(), FederationError> {
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.validate_internal(now_ts, false)
+    }
+
+    /// Deterministically validates every §8.2 invariant offline at an explicit UNIX timestamp `now_ts`:
+    /// enforces `now_ts >= activation_ts >= published_ts + 15d`, `ch.filed_ts <= now_ts`,
+    /// `(asn, rnp_pop_id)` RNP AS1916 isolation, and attestation windows when present.
+    pub fn validate_at(&self, now_ts: u64) -> Result<(), FederationError> {
+        self.validate_internal(now_ts, false)
+    }
+
+    /// Strictly validates every §8.2 invariant offline at `now_ts`, additionally requiring every
+    /// [`RegionalAttestation`] to carry a signed `(issued_ts, expires_ts)` window covering `now_ts`.
+    pub fn validate_offline_at(&self, now_ts: u64) -> Result<(), FederationError> {
+        self.validate_internal(now_ts, true)
+    }
+
+    fn validate_internal(
+        &self,
+        now_ts: u64,
+        require_attestation_window: bool,
+    ) -> Result<(), FederationError> {
+        if now_ts == 0 {
+            return Err(FederationError::ProtocolInvariant(
+                "explicit non-zero now_ts required for QuotaCommitteeRoster validation",
+            ));
+        }
         if self.threshold != FROST_QUOTA_THRESHOLD
             || usize::from(self.total_signers) != FROST_QUOTA_COMMITTEE_SIZE
             || self.seats.len() != FROST_QUOTA_COMMITTEE_SIZE
@@ -612,7 +953,7 @@ impl QuotaCommitteeRoster {
             ));
         }
 
-        self.validate_public_challenge_window()?;
+        self.validate_public_challenge_window_at(now_ts)?;
 
         let mut seen_frost_ids = BTreeSet::new();
         let mut seen_node_ids = BTreeSet::new();
@@ -630,7 +971,8 @@ impl QuotaCommitteeRoster {
         let mut officer_owners: BTreeMap<String, u16> = BTreeMap::new();
         let mut accountant_owners: BTreeMap<String, u16> = BTreeMap::new();
         let mut address_owners: BTreeMap<String, u16> = BTreeMap::new();
-        let mut asn_owners: BTreeMap<String, u16> = BTreeMap::new();
+        let mut asn_owners: BTreeMap<(String, Option<String>), (u16, Option<String>)> =
+            BTreeMap::new();
 
         for seat in &self.seats {
             validate_guardian_keys_and_uf(seat)?;
@@ -683,8 +1025,8 @@ impl QuotaCommitteeRoster {
                     "duplicate entity_cnpj detected across committee seats",
                 ));
             }
-            if let Some(root8) = cnpj_root8
-                && !seen_cnpj_roots.insert(root8)
+            if let Some(ref root8) = cnpj_root8
+                && !seen_cnpj_roots.insert(root8.clone())
             {
                 return Err(FederationError::ProtocolInvariant(
                     "shared cnpj_root_8 detected across committee seats (anti-Sybil)",
@@ -709,14 +1051,19 @@ impl QuotaCommitteeRoster {
                 &mut address_owners,
                 "shared address within 36-month anti-Sybil window",
             )?;
-            register_sybil_records(
+            register_asn_sybil_records(
                 &seat.anti_sybil.asns,
                 seat.guardian.frost_identifier,
+                cnpj_root8.as_deref(),
                 &mut asn_owners,
-                "shared ASN within 36-month anti-Sybil window",
             )?;
 
-            verify_seat_dual_regional_attestations(self.epoch, seat)?;
+            verify_seat_dual_regional_attestations(
+                self.epoch,
+                seat,
+                now_ts,
+                require_attestation_window,
+            )?;
         }
 
         // Enforce 4 seats per macroregion: 3 Primary + 1 Alternate.
@@ -770,13 +1117,18 @@ impl QuotaCommitteeRoster {
         Ok(())
     }
 
-    fn validate_public_challenge_window(&self) -> Result<(), FederationError> {
+    fn validate_public_challenge_window_at(&self, now_ts: u64) -> Result<(), FederationError> {
         let min_activation = self
             .published_ts
             .saturating_add(PUBLIC_CHALLENGE_WINDOW_SECS);
         if self.activation_ts < min_activation {
             return Err(FederationError::ProtocolInvariant(
                 "DKG committee requires >= 15-day public challenge window before activation",
+            ));
+        }
+        if now_ts < self.activation_ts {
+            return Err(FederationError::ProtocolInvariant(
+                "DKG committee activation_ts has not elapsed at now_ts",
             ));
         }
         for ch in &self.challenges {
@@ -788,6 +1140,11 @@ impl QuotaCommitteeRoster {
             if ch.filed_ts < self.published_ts || ch.filed_ts > self.activation_ts {
                 return Err(FederationError::ProtocolInvariant(
                     "committee challenge filed_ts outside public challenge window",
+                ));
+            }
+            if ch.filed_ts > now_ts {
+                return Err(FederationError::ProtocolInvariant(
+                    "committee challenge filed_ts cannot be in the future relative to now_ts",
                 ));
             }
             match ch.status {
@@ -1209,20 +1566,92 @@ fn register_sybil_records(
     Ok(())
 }
 
+fn register_asn_sybil_records(
+    records: &[SybilAffiliationRecord],
+    owner_frost_id: u16,
+    cnpj_root_8: Option<&str>,
+    seen_map: &mut BTreeMap<(String, Option<String>), (u16, Option<String>)>,
+) -> Result<(), FederationError> {
+    for rec in records {
+        if let Some((asn, pop_opt)) = rec.normalized_asn_in_window()? {
+            if asn == RNP_ASN && cnpj_root_8.is_none() {
+                return Err(FederationError::ProtocolInvariant(
+                    "RNP ASN 1916 seat requires valid 14-digit CNPJ with distinct cnpj_root_8",
+                ));
+            }
+            let key = (asn.clone(), pop_opt.clone());
+            if let Some((existing_owner, existing_root8)) = seen_map.get(&key) {
+                if *existing_owner != owner_frost_id {
+                    if pop_opt.is_some() {
+                        return Err(FederationError::ProtocolInvariant(
+                            "shared (ASN 1916, rnp_pop_id) within 36-month anti-Sybil window",
+                        ));
+                    }
+                    return Err(FederationError::ProtocolInvariant(
+                        "shared ASN within 36-month anti-Sybil window",
+                    ));
+                }
+                if asn == RNP_ASN
+                    && existing_root8.as_deref() != cnpj_root_8
+                {
+                    return Err(FederationError::ProtocolInvariant(
+                        "inconsistent cnpj_root_8 for RNP ASN 1916 seat",
+                    ));
+                }
+            } else {
+                seen_map.insert(
+                    key,
+                    (owner_frost_id, cnpj_root_8.map(str::to_owned)),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_seat_dual_regional_attestations(
     dkg_epoch: u64,
     seat: &QuotaGuardianSeat,
+    now_ts: u64,
+    require_window: bool,
+) -> Result<(), FederationError> {
+    verify_dual_regional_attestations_raw(
+        dkg_epoch,
+        seat.guardian.frost_identifier,
+        &seat.guardian.node_id,
+        seat.macro_region,
+        &seat.anti_sybil.entity_cnpj,
+        &seat.guardian.ed25519_public_key_hex,
+        &seat.anti_sybil.regional_attestations,
+        now_ts,
+        require_window,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_dual_regional_attestations_raw(
+    dkg_epoch: u64,
+    seat_frost_id: u16,
+    seat_node_id: &str,
+    seat_macro_region: MacroRegion,
+    seat_entity_cnpj: &str,
+    seat_ed25519_pk_hex: &str,
+    attestations: &[RegionalAttestation],
+    now_ts: u64,
+    require_window: bool,
 ) -> Result<(), FederationError> {
     let mut distinct_attester_ids = BTreeSet::new();
     let mut distinct_attester_pks = BTreeSet::new();
-    for att in &seat.anti_sybil.regional_attestations {
-        let (attester_pk, attester_id_norm) = att.verify(
+    for att in attestations {
+        let (attester_pk, attester_id_norm) = att.verify_internal(
             dkg_epoch,
-            seat.guardian.frost_identifier,
-            &seat.guardian.node_id,
-            seat.macro_region,
-            &seat.anti_sybil.entity_cnpj,
-            &seat.guardian.ed25519_public_key_hex,
+            seat_frost_id,
+            seat_node_id,
+            seat_macro_region,
+            seat_entity_cnpj,
+            seat_ed25519_pk_hex,
+            now_ts,
+            require_window,
         )?;
         if !distinct_attester_ids.insert(attester_id_norm) {
             return Err(FederationError::ProtocolInvariant(

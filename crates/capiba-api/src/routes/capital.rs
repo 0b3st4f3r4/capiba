@@ -13,6 +13,7 @@ use capiba_core::capital::{
     ClientelismRiskInput, HIGH_DISCRETIONARY_AMENDMENT_RCL_PPM, HIGH_ELECTORAL_HHI_10000,
     clientelism_risk_alert, evaluate_clientelism_risk, evaluate_stewardship_funder_cap,
 };
+use capiba_core::cpf::normalize_pt_ascii;
 use capiba_core::sha256::{parse_sha256_hex, sha256_hex};
 use capiba_stoch::math::CoddValue;
 use capiba_store::auth_repo::{
@@ -31,7 +32,7 @@ use serde::Deserialize;
 
 use crate::dto::{
     AmendmentsQuery, AuditQueueQuery, EquivocationsQuery, FieldAuditReq, LedgerEventApiOut,
-    LoaQuery, QsaAlertsQuery, StewardshipAccountingReq,
+    LoaQuery, QsaAlertsQuery,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::security::{
@@ -250,88 +251,290 @@ pub struct ClientelismRiskQuery {
     pub fiscal_year: Option<i64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ElectoralOfficeCohort {
+    FederalDeputy = 1,
+    StateDeputy = 2,
+    Senator = 3,
+    OtherFederalParliamentary = 4,
+    MunicipalCouncilor = 5,
+}
+
+impl ElectoralOfficeCohort {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::FederalDeputy => "federal_deputy",
+            Self::StateDeputy => "state_deputy",
+            Self::Senator => "senator",
+            Self::OtherFederalParliamentary => "other_federal_parliamentary",
+            Self::MunicipalCouncilor => "municipal_councilor",
+        }
+    }
+
+    fn is_federal_or_state(self) -> bool {
+        !matches!(self, Self::MunicipalCouncilor)
+    }
+
+    fn classify(role_title: &str, legislative_house_id: &str) -> Option<Self> {
+        let role = normalize_pt_ascii(role_title);
+        let house = legislative_house_id.trim().to_ascii_lowercase();
+        if role.contains("prefeit")
+            || role.contains("governador")
+            || role.contains("presidente")
+        {
+            return None;
+        }
+        if (role.contains("deputad") && role.contains("federal")) || house == "camara-deputados-br"
+        {
+            return Some(Self::FederalDeputy);
+        }
+        if role.contains("deputad") {
+            return Some(Self::StateDeputy);
+        }
+        if role.contains("senador") || house == "senado-br" {
+            return Some(Self::Senator);
+        }
+        if role.contains("vereador") {
+            return Some(Self::MunicipalCouncilor);
+        }
+        if role.contains("parlamentar")
+            || role.contains("emenda")
+            || house == "congresso-br"
+        {
+            return Some(Self::OtherFederalParliamentary);
+        }
+        None
+    }
+}
+
+fn is_pix_or_individual_amendment(purpose: &str, source_name: &str) -> bool {
+    let p = normalize_pt_ascii(purpose);
+    let s = normalize_pt_ascii(source_name);
+    if p.contains("bancada")
+        || p.contains("comissao")
+        || p.contains("relator")
+        || p.contains("rp 9")
+        || p.contains("rp9")
+        || p.contains("rp-9")
+        || p.contains("coletiva")
+    {
+        return false;
+    }
+    p.contains("individual")
+        || p.contains("pix")
+        || p.contains("transferencia especial")
+        || p.contains("transferencias especiais")
+        || p.contains("transferegov")
+        || p.contains("rp 6")
+        || p.contains("rp6")
+        || s.contains("transferencias especiais")
+        || s.contains("emenda pix")
+        || s.contains("transferegov")
+}
+
 async fn compute_clientelism_risk_json(
     state: &AppState,
     territory_id: &str,
     fiscal_year: Option<i64>,
 ) -> StoreResult<serde_json::Value> {
+    let db = state.civic_sql_db()?;
+    let tid_for_yr = territory_id.to_owned();
+    let resolved_fiscal_year = match fiscal_year {
+        Some(fy) => Some(fy),
+        None => tokio::task::spawn_blocking(move || -> StoreResult<Option<i64>> {
+            if let Some(yr) = db
+                .query_opt(
+                    "SELECT reference_year FROM territory_indicators
+                     WHERE territory_id = ?1 AND metric_key = 'capag_rcl_brl'
+                     ORDER BY COALESCE(is_provisional, 0) ASC, reference_year DESC LIMIT 1",
+                    &[SqlParam::from(tid_for_yr.as_str())],
+                )?
+                .and_then(|r| r.get_opt_i64(0).ok().flatten())
+            {
+                return Ok(Some(yr));
+            }
+            if let Some(yr) = db
+                .query_opt(
+                    "SELECT MAX(fiscal_year) FROM parliamentary_amendments WHERE territory_id = ?1",
+                    &[SqlParam::from(tid_for_yr.as_str())],
+                )?
+                .and_then(|r| r.get_opt_i64(0).ok().flatten())
+            {
+                return Ok(Some(yr));
+            }
+            Ok(db
+                .query_opt(
+                    "SELECT MAX(fiscal_year) FROM fiscal_flow_edges WHERE territory_id = ?1",
+                    &[SqlParam::from(tid_for_yr.as_str())],
+                )?
+                .and_then(|r| r.get_opt_i64(0).ok().flatten()))
+        })
+        .await
+        .map_err(|e| StoreError::BadRequest(format!("Erro ao resolver ano fiscal: {e}")))??,
+    };
+
     let summary = state
         .oltp
-        .summarize_fiscal_flow_edges(territory_id, fiscal_year)
+        .summarize_fiscal_flow_edges(territory_id, resolved_fiscal_year)
         .await?;
     let div_contracts = state
         .oltp
         .list_contracts_with_audit_scoped(None, None, None, Some(territory_id), true)
         .await?;
-    let amendments = state
-        .oltp
-        .list_parliamentary_amendments(Some(territory_id), None, fiscal_year, 500)
-        .await?;
-
-    let amendments_cents: i64 = amendments
-        .iter()
-        .map(|a| a.allocated_cents.max(a.paid_cents).max(0))
-        .fold(0_i64, |acc, v| acc.saturating_add(v));
 
     let db = state.civic_sql_db()?;
     let tid_owned = territory_id.to_owned();
-    let (hhi_10000, rcl_cents, emendas_fallback_cents, s3_div_audits) =
-        tokio::task::spawn_blocking(move || -> StoreResult<(i64, i64, i64, i64)> {
-            let latest_elec_yr = db
-                .query_opt(
-                    "SELECT MAX(election_year) FROM mandate_territory_votes WHERE territory_id = ?1",
-                    &[SqlParam::from(tid_owned.as_str())],
+    struct ClientelismDbMetrics {
+        hhi: i64,
+        electoral_cycle_year: Option<i64>,
+        electoral_office_cohort: Option<&'static str>,
+        rcl_cents: i64,
+        rcl_reference_year: Option<i64>,
+        amendments_cents: i64,
+        emendas_fallback_cents: i64,
+        s3_div_audits: i64,
+    }
+    let db_metrics =
+        tokio::task::spawn_blocking(move || -> StoreResult<ClientelismDbMetrics> {
+            let am_rows = if let Some(fy) = resolved_fiscal_year {
+                db.query_rows(
+                    "SELECT allocated_cents, paid_cents, purpose, source_name
+                     FROM parliamentary_amendments
+                     WHERE territory_id = ?1 AND fiscal_year = ?2",
+                    &[SqlParam::from(tid_owned.as_str()), SqlParam::from(fy)],
                 )?
-                .and_then(|r| r.get_opt_i64(0).ok().flatten());
-            let hhi = if let Some(yr) = latest_elec_yr {
-                let rows = db.query_rows(
-                    "SELECT nominal_votes, vote_share_ppm FROM mandate_territory_votes
-                     WHERE territory_id = ?1 AND election_year = ?2",
-                    &[SqlParam::from(tid_owned.as_str()), SqlParam::from(yr)],
-                )?;
-                let mut votes: Vec<i128> = Vec::with_capacity(rows.len());
-                let mut shares: Vec<i128> = Vec::with_capacity(rows.len());
-                for r in rows {
-                    votes.push(i128::from(r.get_i64(0)?.max(0)));
-                    shares.push(i128::from(r.get_i64(1)?.max(0)));
-                }
-                let total_votes: i128 = votes.iter().copied().sum();
-                if total_votes > 0 {
-                    let sum_sq: i128 = votes.iter().map(|&v| v * v).sum();
-                    let hhi_val = (sum_sq * 10_000_i128) / (total_votes * total_votes);
-                    i64::try_from(hhi_val.clamp(0, 10_000)).unwrap_or(10_000)
-                } else {
-                    let sum_share_sq: i128 = shares.iter().map(|&s| s * s).sum();
-                    let hhi_val = sum_share_sq / 100_000_000_i128;
-                    i64::try_from(hhi_val.clamp(0, 10_000)).unwrap_or(0)
-                }
             } else {
-                0
-            };
-
-            let rcl_x10k = db
-                .query_opt(
-                    "SELECT metric_value_x10000 FROM territory_indicators
-                     WHERE territory_id = ?1 AND metric_key = 'capag_rcl_brl'
-                     ORDER BY reference_year DESC LIMIT 1",
+                db.query_rows(
+                    "SELECT allocated_cents, paid_cents, purpose, source_name
+                     FROM parliamentary_amendments
+                     WHERE territory_id = ?1",
                     &[SqlParam::from(tid_owned.as_str())],
                 )?
-                .and_then(|r| r.get_i64(0).ok())
-                .unwrap_or(0);
+            };
+            let mut amendments_cents = 0_i64;
+            for r in am_rows {
+                let alloc = r.get_i64(0)?;
+                let paid = r.get_i64(1)?;
+                let purpose = r.get_string(2)?;
+                let source_name = r.get_string(3)?;
+                if is_pix_or_individual_amendment(&purpose, &source_name) {
+                    amendments_cents =
+                        amendments_cents.saturating_add(alloc.max(paid).max(0));
+                }
+            }
+
+            // Homogeneous electoral cycle + single legislative office cohort (never mix 2024 municipal
+            // with 2022 federal/state or mix distinct offices in one HHI).
+            let vote_rows = if let Some(fy) = resolved_fiscal_year {
+                db.query_rows(
+                    "SELECT v.election_year, COALESCE(m.role_title, ''), COALESCE(m.legislative_house_id, ''),
+                            v.nominal_votes, v.vote_share_ppm
+                     FROM mandate_territory_votes v
+                     JOIN mandates m ON m.id = v.mandate_id
+                     WHERE v.territory_id = ?1 AND v.election_year <= ?2",
+                    &[SqlParam::from(tid_owned.as_str()), SqlParam::from(fy)],
+                )?
+            } else {
+                db.query_rows(
+                    "SELECT v.election_year, COALESCE(m.role_title, ''), COALESCE(m.legislative_house_id, ''),
+                            v.nominal_votes, v.vote_share_ppm
+                     FROM mandate_territory_votes v
+                     JOIN mandates m ON m.id = v.mandate_id
+                     WHERE v.territory_id = ?1",
+                    &[SqlParam::from(tid_owned.as_str())],
+                )?
+            };
+            let mut grouped_votes: BTreeMap<(i64, ElectoralOfficeCohort), Vec<(i128, i128)>> =
+                BTreeMap::new();
+            for r in vote_rows {
+                let elec_yr = r.get_i64(0)?;
+                let role_title = r.get_string(1)?;
+                let house_id = r.get_string(2)?;
+                let Some(cohort) = ElectoralOfficeCohort::classify(&role_title, &house_id) else {
+                    continue;
+                };
+                let nom = i128::from(r.get_i64(3)?.max(0));
+                let share = i128::from(r.get_i64(4)?.max(0));
+                grouped_votes
+                    .entry((elec_yr, cohort))
+                    .or_default()
+                    .push((nom, share));
+            }
+            let selected_key = grouped_votes
+                .keys()
+                .filter(|(_, c)| c.is_federal_or_state())
+                .max_by(|(y1, c1), (y2, c2)| y1.cmp(y2).then_with(|| c2.cmp(c1)))
+                .copied()
+                .or_else(|| {
+                    grouped_votes
+                        .keys()
+                        .max_by(|(y1, c1), (y2, c2)| y1.cmp(y2).then_with(|| c2.cmp(c1)))
+                        .copied()
+                });
+            let (hhi, electoral_cycle_year, electoral_office_cohort) =
+                if let Some(key) = selected_key {
+                    let entries = &grouped_votes[&key];
+                    let total_votes: i128 = entries.iter().map(|(v, _)| *v).sum();
+                    let hhi_val = if total_votes > 0 {
+                        let sum_sq: i128 = entries.iter().map(|(v, _)| v * v).sum();
+                        let val = (sum_sq * 10_000_i128) / (total_votes * total_votes);
+                        i64::try_from(val.clamp(0, 10_000)).unwrap_or(10_000)
+                    } else {
+                        let sum_share_sq: i128 = entries.iter().map(|(_, s)| s * s).sum();
+                        let val = sum_share_sq / 100_000_000_i128;
+                        i64::try_from(val.clamp(0, 10_000)).unwrap_or(0)
+                    };
+                    (hhi_val, Some(key.0), Some(key.1.as_str()))
+                } else {
+                    (0, None, None)
+                };
+
+            let rcl_row = if let Some(fy) = resolved_fiscal_year {
+                db.query_opt(
+                    "SELECT metric_value_x10000, reference_year FROM territory_indicators
+                     WHERE territory_id = ?1 AND metric_key = 'capag_rcl_brl'
+                       AND reference_year <= ?2
+                     ORDER BY (reference_year = ?2) DESC, COALESCE(is_provisional, 0) ASC, reference_year DESC
+                     LIMIT 1",
+                    &[SqlParam::from(tid_owned.as_str()), SqlParam::from(fy)],
+                )?
+            } else {
+                db.query_opt(
+                    "SELECT metric_value_x10000, reference_year FROM territory_indicators
+                     WHERE territory_id = ?1 AND metric_key = 'capag_rcl_brl'
+                     ORDER BY COALESCE(is_provisional, 0) ASC, reference_year DESC LIMIT 1",
+                    &[SqlParam::from(tid_owned.as_str())],
+                )?
+            };
+            let (rcl_x10k, rcl_reference_year) = match rcl_row {
+                Some(r) => (r.get_i64(0).unwrap_or(0), r.get_opt_i64(1).ok().flatten()),
+                None => (0, None),
+            };
             let rcl_cents = (i128::from(rcl_x10k.max(0)) / 100_i128)
                 .try_into()
                 .unwrap_or(i64::MAX);
 
-            let em_x10k = db
-                .query_opt(
-                    "SELECT metric_value_x10000 FROM territory_indicators
-                     WHERE territory_id = ?1 AND metric_key = 'emendas_cgu_pago_brl'
-                     ORDER BY reference_year DESC LIMIT 1",
-                    &[SqlParam::from(tid_owned.as_str())],
+            // Fallback strictly uses Transferências Especiais / Emenda Pix indicators for the same year,
+            // NEVER total CGU amendments (`emendas_cgu_pago_brl`).
+            let em_target_year = resolved_fiscal_year.or(rcl_reference_year);
+            let em_x10k = if let Some(yr) = em_target_year {
+                db.query_opt(
+                    "SELECT MAX(metric_value_x10000) FROM territory_indicators
+                     WHERE territory_id = ?1
+                       AND metric_key IN (
+                           'emendas_cgu_transf_especial_empenhado_brl',
+                           'emendas_cgu_transf_especial_pago_brl',
+                           'emendas_pix_brl'
+                       )
+                       AND reference_year = ?2",
+                    &[SqlParam::from(tid_owned.as_str()), SqlParam::from(yr)],
                 )?
-                .and_then(|r| r.get_i64(0).ok())
-                .unwrap_or(0);
-            let em_cents = (i128::from(em_x10k.max(0)) / 100_i128)
+                .and_then(|r| r.get_opt_i64(0).ok().flatten())
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            let emendas_fallback_cents = (i128::from(em_x10k.max(0)) / 100_i128)
                 .try_into()
                 .unwrap_or(i64::MAX);
 
@@ -345,23 +548,32 @@ async fn compute_clientelism_risk_json(
                 .and_then(|r| r.get_i64(0).ok())
                 .unwrap_or(0);
 
-            Ok((hhi, rcl_cents, em_cents, s3_cnt))
+            Ok(ClientelismDbMetrics {
+                hhi,
+                electoral_cycle_year,
+                electoral_office_cohort,
+                rcl_cents,
+                rcl_reference_year,
+                amendments_cents,
+                emendas_fallback_cents,
+                s3_div_audits: s3_cnt,
+            })
         })
         .await
         .map_err(|e| StoreError::BadRequest(format!("Erro ao calcular risco de clientelismo: {e}")))??;
 
-    let emendas_cents = if amendments_cents > 0 {
-        amendments_cents
+    let emendas_cents = if db_metrics.amendments_cents > 0 {
+        db_metrics.amendments_cents
     } else {
-        emendas_fallback_cents
+        db_metrics.emendas_fallback_cents
     };
     let has_opaque_gap = summary.opaque_gap_edges > 0;
-    let has_s3star_divergence = s3_div_audits > 0 || !div_contracts.is_empty();
+    let has_s3star_divergence = db_metrics.s3_div_audits > 0 || !div_contracts.is_empty();
 
     let input = ClientelismRiskInput {
-        electoral_hhi_10000: hhi_10000,
+        electoral_hhi_10000: db_metrics.hhi,
         emendas_pix_plus_individuais_cents: emendas_cents,
-        rcl_cents,
+        rcl_cents: db_metrics.rcl_cents,
         has_opaque_gap,
         has_s3star_divergence,
     };
@@ -376,7 +588,11 @@ async fn compute_clientelism_risk_json(
 
     Ok(serde_json::json!({
         "territory_id": territory_id,
-        "fiscal_year": fiscal_year,
+        "fiscal_year": resolved_fiscal_year,
+        "rcl_reference_year": db_metrics.rcl_reference_year,
+        "electoral_cycle_year": db_metrics.electoral_cycle_year,
+        "electoral_office_cohort": db_metrics.electoral_office_cohort,
+        "amendments_scope": "emendas_pix_plus_individuais",
         "clientelism_risk_alert": alert_flag,
         "high_electoral_hhi": assessment.high_electoral_hhi,
         "high_discretionary_rcl_ratio": assessment.high_discretionary_rcl_ratio,
@@ -384,9 +600,9 @@ async fn compute_clientelism_risk_json(
         "discretionary_rcl_ratio_ppm": ratio_ppm,
         "discretionary_rcl_ratio_status": ratio_status,
         "inputs": {
-            "electoral_hhi_10000": hhi_10000,
+            "electoral_hhi_10000": db_metrics.hhi,
             "emendas_pix_plus_individuais_cents": emendas_cents,
-            "rcl_cents": rcl_cents,
+            "rcl_cents": db_metrics.rcl_cents,
             "has_opaque_gap": has_opaque_gap,
             "has_s3star_divergence": has_s3star_divergence,
             "opaque_gap_edges_count": summary.opaque_gap_edges,
@@ -790,12 +1006,186 @@ pub async fn capital_forensic_pack_handler(
     })))
 }
 
+const MAINTAINER_QUARANTINE_MIN_MONTHS: u16 = 36;
+
+#[derive(Deserialize)]
+pub struct StewardshipAccountingBody {
+    pub funder_hash_hex: String,
+    pub funder_label: String,
+    pub fiscal_year: i64,
+    pub contribution_cents: i64,
+    #[serde(default)]
+    pub cumulative_funder_cents: Option<i64>,
+    #[serde(default)]
+    pub annual_budget_cents: Option<i64>,
+    pub purpose: String,
+    #[serde(default)]
+    pub receipt_sha256: Option<String>,
+    #[serde(default)]
+    pub nonce: Option<String>,
+    #[serde(default)]
+    pub signature_hex: Option<String>,
+    #[serde(default)]
+    pub cnpj_root_8: Option<String>,
+    #[serde(default)]
+    pub funder_cnpj: Option<String>,
+    #[serde(default)]
+    pub funder_kind: Option<String>,
+    #[serde(default)]
+    pub is_b2g: Option<bool>,
+    #[serde(default)]
+    pub is_public_entity: Option<bool>,
+    #[serde(default)]
+    pub has_public_contract: Option<bool>,
+    #[serde(default)]
+    pub is_public_contractor: Option<bool>,
+    #[serde(default)]
+    pub is_party_fund: Option<bool>,
+    #[serde(default)]
+    pub is_political_party: Option<bool>,
+    #[serde(default)]
+    pub maintainer_quarantine_months: Option<u16>,
+    #[serde(default)]
+    pub months_since_public_or_contractor_role: Option<u16>,
+    #[serde(default)]
+    pub maintainer_in_quarantine: Option<bool>,
+}
+
+fn parse_stewardship_cnpj_root_8(
+    cnpj_root_8: Option<&str>,
+    funder_cnpj: Option<&str>,
+) -> StoreResult<Option<String>> {
+    let raw = cnpj_root_8
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| funder_cnpj.map(str::trim).filter(|s| !s.is_empty()));
+    let Some(raw_val) = raw else {
+        return Ok(None);
+    };
+    let digits: String = raw_val.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() == 8 || digits.len() == 14 {
+        Ok(Some(digits[..8].to_owned()))
+    } else {
+        Err(StoreError::BadRequest(String::from(
+            "cnpj_root_8 inválido (esperado 8 dígitos ou CNPJ de 14 dígitos).",
+        )))
+    }
+}
+
+fn validate_stewardship_prohibited_sources(
+    body: &StewardshipAccountingBody,
+    funder_label: &str,
+) -> StoreResult<String> {
+    if body.is_b2g == Some(true)
+        || body.is_public_entity == Some(true)
+        || body.has_public_contract == Some(true)
+        || body.is_public_contractor == Some(true)
+        || body.is_party_fund == Some(true)
+        || body.is_political_party == Some(true)
+    {
+        return Err(StoreError::BadRequest(String::from(
+            "Cláusula Pétrea I violada: receita B2G, ente público estatal, contratada pública ou fundo partidário/eleitoral é terminantemente vedada.",
+        )));
+    }
+    if body.maintainer_in_quarantine == Some(true) {
+        return Err(StoreError::BadRequest(String::from(
+            "Cláusula Pétrea I violada: Mantenedor em quarentena estatutária de 36 meses.",
+        )));
+    }
+    if let Some(months) = body
+        .maintainer_quarantine_months
+        .or(body.months_since_public_or_contractor_role)
+        && months < MAINTAINER_QUARANTINE_MIN_MONTHS
+    {
+        return Err(StoreError::BadRequest(format!(
+            "Cláusula Pétrea I violada: quarentena estatutária exige >= {MAINTAINER_QUARANTINE_MIN_MONTHS} meses após vínculo executivo ou contratada pública (informado: {months})."
+        )));
+    }
+
+    let kind_norm = body
+        .funder_kind
+        .as_deref()
+        .map(normalize_pt_ascii)
+        .map(|s| s.replace([' ', '-'], "_"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| String::from("civil_society"));
+    const FORBIDDEN_KINDS: &[&str] = &[
+        "b2g",
+        "govtech",
+        "public_entity",
+        "ente_publico",
+        "governo",
+        "prefeitura",
+        "estado",
+        "uniao",
+        "autarquia",
+        "fundacao_publica",
+        "estatal",
+        "empresa_estatal",
+        "universidade_publica",
+        "public_university",
+        "public_contractor",
+        "contratada_publica",
+        "fornecedor_pncp",
+        "concessionaria",
+        "concessionaire",
+        "consorcio_publico",
+        "party_fund",
+        "fundo_partidario",
+        "fundo_eleitoral",
+        "fefc",
+        "political_party",
+        "partido_politico",
+        "mandato_parlamentar",
+        "emenda_parlamentar",
+        "emenda_impositiva",
+    ];
+    if FORBIDDEN_KINDS.contains(&kind_norm.as_str()) {
+        return Err(StoreError::BadRequest(format!(
+            "Cláusula Pétrea I violada: funder_kind '{kind_norm}' é proibido (B2G, ente público, contratada pública ou fundo partidário)."
+        )));
+    }
+
+    let label_norm = normalize_pt_ascii(funder_label);
+    const FORBIDDEN_LABEL_MARKERS: &[&str] = &[
+        "fundo partidario",
+        "fundo eleitoral",
+        "fundo especial de financiamento de campanha",
+        "fefc",
+        "partido politico",
+        "diretorio nacional",
+        "diretorio estadual",
+        "diretorio municipal",
+        "prefeitura municipal",
+        "governo federal",
+        "governo estadual",
+        "governo do estado",
+        "secretaria municipal",
+        "secretaria estadual",
+        "universidade federal",
+        "universidade estadual",
+        "instituto federal",
+        "empresa estatal",
+    ];
+    if FORBIDDEN_LABEL_MARKERS
+        .iter()
+        .any(|m| label_norm.contains(m))
+    {
+        return Err(StoreError::BadRequest(String::from(
+            "Cláusula Pétrea I violada: entidade financiadora identificada como ente público estatal ou fundo partidário/eleitoral.",
+        )));
+    }
+
+    Ok(kind_norm)
+}
+
 /// `POST /api/stewardship/accounting`: records an immutable zero-PII stewardship accounting entry
-/// enforcing Cláusula Pétrea I (`<= 5%` cumulative annual cap per funder).
+/// enforcing Cláusula Pétrea I (`<= 5%` cumulative annual cap computed from `audit_ledger` grouped
+/// by `cnpj_root_8` + `fiscal_year`, hard lock against B2G/public contracts/party funds, and 36-month quarantine).
 pub async fn record_stewardship_accounting_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<StewardshipAccountingReq>,
+    Json(body): Json<StewardshipAccountingBody>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let funder_hash_hex = parse_sha256_hex(&body.funder_hash_hex).ok_or_else(|| {
         StoreError::BadRequest(String::from(
@@ -822,15 +1212,35 @@ pub async fn record_stewardship_accounting_handler(
         ))
         .into());
     }
-    if body.contribution_cents <= 0
-        || body.cumulative_funder_cents < body.contribution_cents
-        || body.annual_budget_cents <= 0
-    {
+    if body.contribution_cents <= 0 {
         return Err(StoreError::BadRequest(String::from(
-            "Valores inválidos para contribuição, acumulado do financiador ou orçamento anual.",
+            "contribution_cents deve ser > 0.",
         ))
         .into());
     }
+    if let Some(decl_budget) = body.annual_budget_cents
+        && decl_budget <= 0
+    {
+        return Err(StoreError::BadRequest(String::from(
+            "annual_budget_cents deve ser > 0 quando informado.",
+        ))
+        .into());
+    }
+    if let Some(decl_cum) = body.cumulative_funder_cents
+        && decl_cum < 0
+    {
+        return Err(StoreError::BadRequest(String::from(
+            "cumulative_funder_cents não pode ser negativo.",
+        ))
+        .into());
+    }
+
+    let cnpj_root_8_opt = parse_stewardship_cnpj_root_8(
+        body.cnpj_root_8.as_deref(),
+        body.funder_cnpj.as_deref(),
+    )?;
+    let funder_kind_norm = validate_stewardship_prohibited_sources(&body, funder_label)?;
+
     let receipt_sha256 = body
         .receipt_sha256
         .as_deref()
@@ -850,8 +1260,8 @@ pub async fn record_stewardship_accounting_handler(
         funder_hash_hex,
         body.fiscal_year,
         body.contribution_cents,
-        body.cumulative_funder_cents,
-        body.annual_budget_cents,
+        body.cumulative_funder_cents.unwrap_or(0),
+        body.annual_budget_cents.unwrap_or(0),
     );
     if state.identity_store.is_some() {
         authorize_operator_or_citizen_async(
@@ -883,9 +1293,138 @@ pub async fn record_stewardship_accounting_handler(
         .into());
     }
 
+    let db = state.civic_sql_db()?;
+    let root8_clone = cnpj_root_8_opt.clone();
+    let funder_hash_clone = funder_hash_hex.clone();
+    let fiscal_year = body.fiscal_year;
+    let decl_budget_opt = body.annual_budget_cents;
+
+    let (prior_funder_cents, ledger_annual_budget_opt) = tokio::task::spawn_blocking(
+        move || -> StoreResult<(i64, Option<i64>)> {
+            if let Some(ref root8) = root8_clone {
+                let contractor_hits = db
+                    .query_opt(
+                        "SELECT COUNT(*) FROM contractors c
+                         LEFT JOIN public_contracts pc ON pc.contractor_id = c.id
+                         WHERE c.cnpj_root_8 = ?1
+                            OR SUBSTR(REPLACE(REPLACE(REPLACE(c.cnpj, '.', ''), '/', ''), '-', ''), 1, 8) = ?1",
+                        &[SqlParam::from(root8.as_str())],
+                    )?
+                    .and_then(|r| r.get_i64(0).ok())
+                    .unwrap_or(0);
+                if contractor_hits > 0 {
+                    return Err(StoreError::BadRequest(format!(
+                        "Cláusula Pétrea I violada: cnpj_root_8 '{root8}' pertence a contratada/fornecedora pública registrada no PNCP/QSA."
+                    )));
+                }
+            }
+
+            let quarantine_rows = db.query_rows(
+                "SELECT payload_json FROM audit_ledger
+                 WHERE event_type = 'stewardship_quarantine_block'
+                 ORDER BY seq ASC",
+                &[],
+            )?;
+            for qr in quarantine_rows {
+                let raw = qr.get_string(0)?;
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                let same_funder = val.get("funder_hash_hex").and_then(serde_json::Value::as_str)
+                    == Some(funder_hash_clone.as_str())
+                    || (root8_clone.is_some()
+                        && val.get("cnpj_root_8").and_then(serde_json::Value::as_str)
+                            == root8_clone.as_deref());
+                if same_funder {
+                    let months_elapsed = val
+                        .get("months_since_end")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    if months_elapsed < u64::from(MAINTAINER_QUARANTINE_MIN_MONTHS) {
+                        return Err(StoreError::BadRequest(String::from(
+                            "Cláusula Pétrea I violada: financiador/mantenedor sob bloqueio de quarentena de 36 meses no audit_ledger.",
+                        )));
+                    }
+                }
+            }
+
+            let ledger_rows = db.query_rows(
+                "SELECT payload_json FROM audit_ledger
+                 WHERE event_type IN ('stewardship_accounting_entry', 'stewardship_budget_approved')
+                 ORDER BY seq ASC",
+                &[],
+            )?;
+            let mut prior_cents = 0_i64;
+            let mut ledger_budget: Option<i64> = None;
+            for r in ledger_rows {
+                let raw = r.get_string(0)?;
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                if val.get("fiscal_year").and_then(serde_json::Value::as_i64) != Some(fiscal_year) {
+                    continue;
+                }
+                if let Some(b) = val
+                    .get("annual_budget_cents")
+                    .and_then(serde_json::Value::as_i64)
+                    .filter(|&v| v > 0)
+                {
+                    ledger_budget = Some(match ledger_budget {
+                        Some(prev) => prev.min(b),
+                        None => b,
+                    });
+                }
+                let contrib = val
+                    .get("contribution_cents")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                if contrib <= 0 {
+                    continue;
+                }
+                let entry_hash = val.get("funder_hash_hex").and_then(serde_json::Value::as_str);
+                let entry_root8 = val.get("cnpj_root_8").and_then(serde_json::Value::as_str);
+                let matches_group = match root8_clone.as_deref() {
+                    Some(r8) => entry_root8 == Some(r8) || entry_hash == Some(funder_hash_clone.as_str()),
+                    None => entry_hash == Some(funder_hash_clone.as_str()),
+                };
+                if matches_group {
+                    prior_cents = prior_cents.saturating_add(contrib);
+                }
+            }
+            Ok((prior_cents, ledger_budget))
+        },
+    )
+    .await
+    .map_err(|e| StoreError::BadRequest(format!("Erro ao consultar audit_ledger: {e}")))??;
+
+    let effective_annual_budget_cents = match (ledger_annual_budget_opt, decl_budget_opt) {
+        (Some(ledger_budget), Some(decl_budget)) => {
+            if decl_budget > ledger_budget {
+                return Err(StoreError::BadRequest(format!(
+                    "Orçamento anual autodeclarado ({decl_budget}) diverge acima do orçamento ancorado no audit_ledger ({ledger_budget}) para o exercício {}.",
+                    body.fiscal_year
+                ))
+                .into());
+            }
+            ledger_budget
+        }
+        (Some(ledger_budget), None) => ledger_budget,
+        (None, Some(decl_budget)) => decl_budget,
+        (None, None) => {
+            return Err(StoreError::BadRequest(String::from(
+                "annual_budget_cents obrigatório quando ainda não há orçamento ancorado no audit_ledger para o exercício.",
+            ))
+            .into());
+        }
+    };
+
+    let computed_cumulative_funder_cents = prior_funder_cents
+        .checked_add(body.contribution_cents)
+        .ok_or_else(|| StoreError::BadRequest(String::from("Estouro numérico em acumulado do financiador.")))?;
+
     let check = evaluate_stewardship_funder_cap(
-        body.cumulative_funder_cents,
-        body.annual_budget_cents,
+        computed_cumulative_funder_cents,
+        effective_annual_budget_cents,
     )
     .ok_or_else(|| {
         StoreError::BadRequest(String::from(
@@ -894,7 +1433,7 @@ pub async fn record_stewardship_accounting_handler(
     })?;
     if check.exceeds_cap {
         return Err(StoreError::BadRequest(format!(
-            "Cláusula Pétrea I violada: participação do financiador atingiria {} ppm ({:.2}%), acima do teto máximo de {} ppm (5.00%).",
+            "Cláusula Pétrea I violada: acumulado real no audit_ledger ({computed_cumulative_funder_cents} / {effective_annual_budget_cents}) atingiria {} ppm ({:.2}%), acima do teto máximo de {} ppm (5.00%).",
             check.funder_share_ppm,
             f64::from(check.funder_share_ppm as i32) / 10_000.0,
             check.max_allowed_ppm,
@@ -902,17 +1441,24 @@ pub async fn record_stewardship_accounting_handler(
         .into());
     }
 
-    let entity_id = format!("stewardship:{}:{}", body.fiscal_year, &funder_hash_hex[..16]);
+    let entity_id = if let Some(ref root8) = cnpj_root_8_opt {
+        format!("stewardship:{}:cnpj8:{}", body.fiscal_year, root8)
+    } else {
+        format!("stewardship:{}:{}", body.fiscal_year, &funder_hash_hex[..16])
+    };
     let payload = serde_json::json!({
         "funder_hash_hex": funder_hash_hex,
         "funder_label": funder_label,
+        "cnpj_root_8": cnpj_root_8_opt,
+        "funder_kind": funder_kind_norm,
         "fiscal_year": body.fiscal_year,
         "contribution_cents": body.contribution_cents,
-        "cumulative_funder_cents": body.cumulative_funder_cents,
-        "annual_budget_cents": body.annual_budget_cents,
+        "cumulative_funder_cents": computed_cumulative_funder_cents,
+        "annual_budget_cents": effective_annual_budget_cents,
         "funder_share_ppm": check.funder_share_ppm,
         "max_allowed_ppm": check.max_allowed_ppm,
         "clausula_petrea_compliant": true,
+        "quarantine_36m_verified": true,
         "purpose": purpose,
         "receipt_sha256": receipt_sha256,
     });
@@ -928,7 +1474,272 @@ pub async fn record_stewardship_accounting_handler(
             "clausula_petrea_compliant": true,
             "funder_share_ppm": check.funder_share_ppm,
             "max_allowed_ppm": check.max_allowed_ppm,
+            "computed_cumulative_funder_cents": computed_cumulative_funder_cents,
+            "effective_annual_budget_cents": effective_annual_budget_cents,
+            "cnpj_root_8": cnpj_root_8_opt,
             "ledger_entry": LedgerEventApiOut::from(entry),
         })),
     ))
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request};
+    use capiba_store::db::open_connection;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn stewardship_accounting_aggregates_audit_ledger_by_cnpj_root8_and_enforces_b2g_and_quarantine() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_capital_steward_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let db_path = tmp.join("cap.db");
+        let static_dir = tmp.join("static");
+        let web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+        let state = AppState::new(
+            db_path.clone(),
+            static_dir,
+            web_dir,
+            String::from("cap-steward-salt"),
+            "cap-steward-seed",
+        )
+        .expect("state");
+
+        {
+            let conn = open_connection(&db_path).expect("open db");
+            conn.execute_batch(
+                "INSERT OR IGNORE INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br-pe-rec', NULL, 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z');
+                 INSERT OR IGNORE INTO contractors (id, cnpj, cnpj_root_8, legal_name, source_name, created_at)
+                 VALUES ('ctr-pub-1', '12.345.678/0001-90', '12345678', 'Fornecedora PNCP SA', 'PNCP', '2026-01-01T00:00:00Z');",
+            )
+            .expect("seed contractor");
+        }
+        let app = crate::create_router(state);
+        let reg_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/register")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "cpf": "11144477735",
+                    "password": "SenhaForte!2026",
+                    "display_name": "Auditora Civil",
+                    "housing_status": "fixed_residence",
+                    "cep": "51220-000",
+                    "address_street": "Rua Teste, 10",
+                    "address_neighborhood": "Recife",
+                    "territory_id": "br-pe-rec"
+                })
+                .to_string(),
+            ))
+            .expect("reg req");
+        let reg_resp = app.clone().oneshot(reg_req).await.expect("reg");
+        assert_eq!(reg_resp.status(), StatusCode::CREATED);
+        let reg_bytes = to_bytes(reg_resp.into_body(), 1024 * 1024)
+            .await
+            .expect("reg bytes");
+        let reg_val: serde_json::Value = serde_json::from_slice(&reg_bytes).expect("reg json");
+        let token = reg_val["access_token"]
+            .as_str()
+            .expect("access_token")
+            .to_owned();
+
+        let post_steward = |payload: serde_json::Value| {
+            let app = app.clone();
+            let token = token.clone();
+            async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/stewardship/accounting")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::from(payload.to_string()))
+                    .expect("req");
+                let resp = app.oneshot(req).await.expect("oneshot");
+                let status = resp.status();
+                let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.expect("bytes");
+                let val: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+                (status, val)
+            }
+        };
+
+        // 1. Filial 0001 contributes 30M of 1B (3%)
+        let (st1, res1) = post_steward(serde_json::json!({
+            "funder_hash_hex": sha256_hex(b"osc-matriz-0001"),
+            "funder_label": "Observatorio Social Independente",
+            "cnpj_root_8": "99887766",
+            "funder_kind": "osc",
+            "fiscal_year": 2026,
+            "contribution_cents": 30_000_000,
+            "cumulative_funder_cents": 30_000_000,
+            "annual_budget_cents": 1_000_000_000,
+            "maintainer_quarantine_months": 48,
+            "purpose": "Contrato B2Counterpower espelho ETL"
+        }))
+        .await;
+        assert_eq!(st1, StatusCode::CREATED, "first contribution failed: {res1}");
+        assert_eq!(res1["computed_cumulative_funder_cents"], 30_000_000);
+
+        // 2. Filial 0002 (different funder_hash_hex, SAME cnpj_root_8) lies about cumulative=25M
+        //    and inflates annual_budget_cents=2B -> MUST be caught & rejected via audit_ledger!
+        let (st2_inflate, _) = post_steward(serde_json::json!({
+            "funder_hash_hex": sha256_hex(b"osc-filial-0002"),
+            "funder_label": "Observatorio Social Filial",
+            "cnpj_root_8": "99887766",
+            "fiscal_year": 2026,
+            "contribution_cents": 25_000_000,
+            "cumulative_funder_cents": 25_000_000,
+            "annual_budget_cents": 2_000_000_000,
+            "purpose": "Tentativa de inflar orcamento anual"
+        }))
+        .await;
+        assert_eq!(st2_inflate, StatusCode::BAD_REQUEST);
+
+        // 3. Filial 0002 with matching 1B budget, lying cumulative=25M -> real sum is 30M+25M=55M > 50M -> 400!
+        let (st2_over, _) = post_steward(serde_json::json!({
+            "funder_hash_hex": sha256_hex(b"osc-filial-0002"),
+            "funder_label": "Observatorio Social Filial",
+            "cnpj_root_8": "99887766",
+            "fiscal_year": 2026,
+            "contribution_cents": 25_000_000,
+            "cumulative_funder_cents": 25_000_000,
+            "annual_budget_cents": 1_000_000_000,
+            "purpose": "Tentativa de subdeclarar acumulado entre filiais do mesmo cnpj_root_8"
+        }))
+        .await;
+        assert_eq!(st2_over, StatusCode::BAD_REQUEST);
+
+        // 4. Hard lock against public contractor cnpj_root_8 in PNCP/QSA (`12345678`)
+        let (st_pub_ctr, _) = post_steward(serde_json::json!({
+            "funder_hash_hex": sha256_hex(b"fornecedora-pncp"),
+            "funder_label": "Instituto Privado Associado",
+            "cnpj_root_8": "12345678",
+            "fiscal_year": 2026,
+            "contribution_cents": 1_000_000,
+            "annual_budget_cents": 1_000_000_000,
+            "purpose": "Patrocinio"
+        }))
+        .await;
+        assert_eq!(st_pub_ctr, StatusCode::BAD_REQUEST);
+
+        // 5. Hard lock against B2G / party fund / public university / < 36m quarantine
+        for bad_payload in [
+            serde_json::json!({
+                "funder_hash_hex": sha256_hex(b"b2g-univ"),
+                "funder_label": "Universidade Federal de Teste",
+                "funder_kind": "public_university",
+                "fiscal_year": 2026,
+                "contribution_cents": 1_000_000,
+                "annual_budget_cents": 1_000_000_000,
+                "purpose": "Contrato B2G"
+            }),
+            serde_json::json!({
+                "funder_hash_hex": sha256_hex(b"fundo-partidario"),
+                "funder_label": "Diretorio Nacional Partido X",
+                "funder_kind": "fundo_partidario",
+                "fiscal_year": 2026,
+                "contribution_cents": 1_000_000,
+                "annual_budget_cents": 1_000_000_000,
+                "purpose": "Repasse partidario"
+            }),
+            serde_json::json!({
+                "funder_hash_hex": sha256_hex(b"osc-quar"),
+                "funder_label": "Instituto Civil B",
+                "fiscal_year": 2026,
+                "contribution_cents": 1_000_000,
+                "annual_budget_cents": 1_000_000_000,
+                "maintainer_quarantine_months": 35,
+                "purpose": "Aporte com quarentena incompleta"
+            }),
+        ] {
+            let (st_bad, _) = post_steward(bad_payload).await;
+            assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn clientelism_risk_isolates_electoral_cycle_and_pix_individual_amendments() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_capital_cli_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let db_path = tmp.join("cli.db");
+        let static_dir = tmp.join("static");
+        let web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+        let state = AppState::new(
+            db_path.clone(),
+            static_dir,
+            web_dir,
+            String::from("cap-cli-salt"),
+            "cap-cli-seed",
+        )
+        .expect("state");
+
+        {
+            let conn = open_connection(&db_path).expect("open db");
+            conn.execute_batch(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br-pe-mun', NULL, 'municipality', 'Mun Teste', '2699999', '2026-01-01T00:00:00Z');
+                 INSERT INTO policy_domains (code, popular_label, loa_function_code, pilot_priority)
+                 VALUES ('saude', 'Saúde', '10', 1) ON CONFLICT DO NOTHING;
+                 INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at) VALUES
+                    ('au-mun', 'Camara', 'legislative', 'legislative_house', 'municipal', '2026-01-01T00:00:00Z'),
+                    ('camara-deputados-br', 'Camara dos Deputados', 'legislative', 'legislative_house', 'federal', '2026-01-01T00:00:00Z');
+                 -- 2022 Federal Deputies: competitive (4 equal candidates -> HHI = 2500? Wait: 5 equal -> HHI = 2000 < 2500!)
+                 -- 2024 Municipal Mayor: concentrated (1 candidate 100% -> HHI = 10000 >= 2500!)
+                 INSERT INTO mandates (id, authority_unit_id, legislative_house_id, holder_name, role_title, term_start, status, election_year, term_status, created_at) VALUES
+                    ('m-fed-1', 'au-mun', 'camara-deputados-br', 'Dep 1', 'Deputado(a) Federal', '2023-02-01', 'active', 2022, 'in_office', '2026-01-01T00:00:00Z'),
+                    ('m-fed-2', 'au-mun', 'camara-deputados-br', 'Dep 2', 'Deputado(a) Federal', '2023-02-01', 'active', 2022, 'in_office', '2026-01-01T00:00:00Z'),
+                    ('m-fed-3', 'au-mun', 'camara-deputados-br', 'Dep 3', 'Deputado(a) Federal', '2023-02-01', 'active', 2022, 'in_office', '2026-01-01T00:00:00Z'),
+                    ('m-fed-4', 'au-mun', 'camara-deputados-br', 'Dep 4', 'Deputado(a) Federal', '2023-02-01', 'active', 2022, 'in_office', '2026-01-01T00:00:00Z'),
+                    ('m-fed-5', 'au-mun', 'camara-deputados-br', 'Dep 5', 'Deputado(a) Federal', '2023-02-01', 'active', 2022, 'in_office', '2026-01-01T00:00:00Z'),
+                    ('m-pref-24', 'au-mun', NULL, 'Prefeito Unico', 'Prefeito(a)', '2025-01-01', 'active', 2024, 'in_office', '2026-01-01T00:00:00Z');
+                 INSERT INTO mandate_territory_votes (mandate_id, territory_id, election_year, nominal_votes, vote_share_ppm, source_name) VALUES
+                    ('m-fed-1', 'br-pe-mun', 2022, 10000, 200000, 'TSE'),
+                    ('m-fed-2', 'br-pe-mun', 2022, 10000, 200000, 'TSE'),
+                    ('m-fed-3', 'br-pe-mun', 2022, 10000, 200000, 'TSE'),
+                    ('m-fed-4', 'br-pe-mun', 2022, 10000, 200000, 'TSE'),
+                    ('m-fed-5', 'br-pe-mun', 2022, 10000, 200000, 'TSE'),
+                    ('m-pref-24', 'br-pe-mun', 2024, 90000, 1000000, 'TSE');
+                 INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                    ('br-pe-mun', 'capag_rcl_brl', 10_000_000_000, 'BRL', 2025, 'STN', '2026-01-01T00:00:00Z'),
+                    ('br-pe-mun', 'emendas_cgu_pago_brl', 9_000_000_000, 'BRL', 2025, 'CGU', '2026-01-01T00:00:00Z');
+                 INSERT INTO parliamentary_amendments (id, mandate_id, territory_id, policy_domain_code, fiscal_year, allocated_cents, paid_cents, purpose, source_name, updated_at) VALUES
+                    ('am-bancada', 'm-fed-1', 'br-pe-mun', 'saude', 2025, 20_000_000, 20_000_000, 'Emenda de Bancada Estadual', 'CGU', '2026-01-01T00:00:00Z'),
+                    ('am-pix', 'm-fed-1', 'br-pe-mun', 'saude', 2025, 2_000_000, 2_000_000, 'Emenda Individual - Transferencias Especiais', 'TransfereGov', '2026-01-01T00:00:00Z');
+                 INSERT INTO fiscal_flow_edges (id, source_node_type, source_node_id, target_node_type, target_node_id, edge_kind, weight_cents, fiscal_year, territory_id, source_name, created_at) VALUES
+                    ('fe-op', 'mandate', 'm-fed-1', 'territory', 'br-pe-mun', 'OpaqueGap', 2_000_000, 2025, 'br-pe-mun', 'TransfereGov', '2026-01-01T00:00:00Z');",
+            )
+            .expect("seed clientelism fixture");
+        }
+
+        let out = compute_clientelism_risk_json(&state, "br-pe-mun", Some(2025))
+            .await
+            .expect("compute clientelism risk");
+        // Must select 2022 federal_deputy (HHI = 2000 < 2500), NOT 2024 Prefeito (10000)!
+        assert_eq!(out["electoral_cycle_year"], 2022);
+        assert_eq!(out["electoral_office_cohort"], "federal_deputy");
+        assert_eq!(out["inputs"]["electoral_hhi_10000"], 2000);
+        // Must count ONLY Emenda Pix + Individual (2_000_000 = 2% of 100M RCL), NOT Emenda de Bancada (20M) or total emendas_cgu_pago_brl (90M)!
+        assert_eq!(out["inputs"]["emendas_pix_plus_individuais_cents"], 2_000_000);
+        assert_eq!(out["discretionary_rcl_ratio_ppm"], 20_000);
+        assert_eq!(out["high_discretionary_rcl_ratio"], false);
+        assert_eq!(out["clientelism_risk_alert"], false);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

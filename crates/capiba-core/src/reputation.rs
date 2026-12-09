@@ -46,6 +46,8 @@ pub const CULTURAL_SPORTS_TARGET_PER_100K_X100: i64 = 1_000;
 pub const ESF_TEAMS_TARGET_PER_10K_X100: i64 = 250;
 /// Normative target for SUS hospital beds per 1k pop. (2.50 beds/1k -> 250).
 pub const SUS_BEDS_TARGET_PER_1K_X100: i64 = 250;
+/// Population threshold below which hospital inpatient care is normally regionalized via `sus_cir`.
+pub const SMALL_MUNICIPALITY_POP_THRESHOLD: i64 = 20_000;
 /// Normative target for CNES ambulatory weekly hours per 10k pop. (200.00 h/10k -> 20_000).
 pub const CNES_AMBULATORY_HOURS_TARGET_PER_10K_X100: i64 = 20_000;
 /// Normative target for basic education enrollment rate vs. youth ages 0–17 (85.00% -> 8_500).
@@ -696,6 +698,21 @@ fn min_present<I: IntoIterator<Item = Option<i64>>>(items: I) -> Option<i64> {
     best
 }
 
+/// Regionalized SUS CIR (`sus_cir`) hospital context for small municipalities (`< 20_000` hab).
+///
+/// Small municipalities under `20_000` inhabitants routinely deliver inpatient care via a
+/// pactuated microregional SUS CIR (`Comissão Intergestores Regional`) referral network rather
+/// than maintaining local hospital beds (`cnes_leitos_sus = 0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SusCirHospitalContext {
+    /// Total municipal population in integer residents.
+    pub population_total: Option<i64>,
+    /// `true` when the municipality is linked to a pactuated `sus_cir` hospital network.
+    pub sus_cir_pactuated: bool,
+    /// Regionalized `sus_cir` hospital beds per 1k population in hundredths (`2.50 -> 250`).
+    pub cir_sus_beds_per_1k_x100: Option<i64>,
+}
+
 /// Computes the 2nd Transparent Index (Official Outcomes & Transparency) in 100% integer arithmetic
 /// via a Leontief fold across 3 non-compensable axes (`vital`, `epistemic`, `governance`).
 ///
@@ -709,6 +726,16 @@ fn min_present<I: IntoIterator<Item = Option<i64>>>(items: I) -> Option<i64> {
 /// 5. Non-collapsible co-diagnosis: `opacity_alert == true` NEVER overwrites `"critical_outcomes"`
 ///    when `final_score_ppm < MODERATE_OUTCOMES_THRESHOLD_PPM` or `critical_vital_alert == true`.
 pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialOutcomeScore {
+    compute_official_outcome_index_with_cir(input, &SusCirHospitalContext::default())
+}
+
+/// Computes the 2nd Transparent Index respecting the regionalized `sus_cir` hospital network
+/// for municipalities `< 20_000` inhabitants (avoiding false critical vital alerts when
+/// hospital care is pactuated via microregion/CIR).
+pub fn compute_official_outcome_index_with_cir(
+    input: &OfficialOutcomeInput,
+    cir_ctx: &SusCirHospitalContext,
+) -> OfficialOutcomeScore {
     let mut count: u32 = 0;
 
     let ideb_early_norm = input.ideb_anos_iniciais_x10.map(|v| {
@@ -757,7 +784,24 @@ pub fn compute_official_outcome_index(input: &OfficialOutcomeInput) -> OfficialO
         })
     };
     let esf_norm = norm_cap(input.esf_teams_per_10k_x100, ESF_TEAMS_TARGET_PER_10K_X100);
-    let beds_norm = norm_cap(input.sus_beds_per_1k_x100, SUS_BEDS_TARGET_PER_1K_X100);
+    let small_mun_cir_regionalized = cir_ctx.sus_cir_pactuated
+        && cir_ctx
+            .population_total
+            .is_some_and(|pop| pop > 0 && pop < SMALL_MUNICIPALITY_POP_THRESHOLD);
+    let effective_sus_beds_x100 = if small_mun_cir_regionalized {
+        match (input.sus_beds_per_1k_x100, cir_ctx.cir_sus_beds_per_1k_x100) {
+            (Some(local), Some(cir)) => Some(local.max(cir)),
+            (None, Some(cir)) => Some(cir),
+            // Local inpatient bed count == 0 in a <20k municipality with pactuated sus_cir
+            // is structurally inapplicable locally rather than a vital collapse.
+            (Some(0), None) => None,
+            (Some(local), None) => Some(local),
+            (None, None) => None,
+        }
+    } else {
+        input.sus_beds_per_1k_x100
+    };
+    let beds_norm = norm_cap(effective_sus_beds_x100, SUS_BEDS_TARGET_PER_1K_X100);
     let amb_norm = norm_cap(
         input.cnes_ambulatory_hours_per_10k_x100,
         CNES_AMBULATORY_HOURS_TARGET_PER_10K_X100,
@@ -1777,5 +1821,83 @@ mod tests {
         ]);
         assert_eq!(frag.fragmented_vital_loa_sum_ppm, 60_000);
         assert!(frag.fragmented_vital_loa_alert);
+    }
+
+    #[test]
+    fn small_municipality_lt_20k_respects_regionalized_sus_cir_hospital_network() {
+        let base_small_input = OfficialOutcomeInput {
+            infant_mortality_x100: Some(800),               // 800_000
+            sanitation_pct_x10: Some(850),                  // 850_000
+            esf_teams_per_10k_x100: Some(250),              // 1_000_000
+            sus_beds_per_1k_x100: Some(0),                  // 0 local hospital beds
+            cnes_ambulatory_hours_per_10k_x100: Some(20_000), // 1_000_000
+            ideb_anos_iniciais_x10: Some(80),               // 800_000
+            loa_execution_ppm: Some(850_000),               // 850_000
+            ..OfficialOutcomeInput::default()
+        };
+
+        // 1. Without sus_cir pactuation (or >= 20k hab), 0 local beds produces vital collapse = 0.
+        let unpactuated = compute_official_outcome_index_with_cir(
+            &base_small_input,
+            &SusCirHospitalContext {
+                population_total: Some(12_000),
+                sus_cir_pactuated: false,
+                cir_sus_beds_per_1k_x100: None,
+            },
+        );
+        assert_eq!(unpactuated.s_vital_ppm, Some(0));
+        assert!(unpactuated.critical_vital_alert);
+        assert_eq!(unpactuated.verdict_code, "critical_outcomes");
+
+        let large_mun = compute_official_outcome_index_with_cir(
+            &base_small_input,
+            &SusCirHospitalContext {
+                population_total: Some(25_000),
+                sus_cir_pactuated: true,
+                cir_sus_beds_per_1k_x100: Some(250),
+            },
+        );
+        assert_eq!(large_mun.s_vital_ppm, Some(0));
+        assert!(large_mun.critical_vital_alert);
+
+        // 2. < 20k with pactuated sus_cir + regional beds uses CIR hospital capacity without punishing local 0.
+        let cir_covered = compute_official_outcome_index_with_cir(
+            &base_small_input,
+            &SusCirHospitalContext {
+                population_total: Some(12_000),
+                sus_cir_pactuated: true,
+                cir_sus_beds_per_1k_x100: Some(250), // 2.50 beds/1k in CIR microregion
+            },
+        );
+        assert_eq!(cir_covered.s_vital_ppm, Some(800_000));
+        assert!(!cir_covered.critical_vital_alert);
+        assert_eq!(cir_covered.verdict_code, "strong_outcomes");
+
+        // 3. < 20k with pactuated sus_cir but CIR beds not separately ingested yet keeps local 0 inapplicable
+        //    and relies on primary care (ESF + ambulatory) instead of punishing to 0.
+        let cir_inapplicable_local = compute_official_outcome_index_with_cir(
+            &base_small_input,
+            &SusCirHospitalContext {
+                population_total: Some(12_000),
+                sus_cir_pactuated: true,
+                cir_sus_beds_per_1k_x100: None,
+            },
+        );
+        assert_eq!(cir_inapplicable_local.s_vital_ppm, Some(800_000));
+        assert!(!cir_inapplicable_local.critical_vital_alert);
+        assert_eq!(cir_inapplicable_local.verdict_code, "strong_outcomes");
+
+        // 4. If the CIR regional hospital network itself has severe bed deficit (e.g. 0.50/1k -> 200_000 ppm),
+        //    the real regional deficit is surfaced honestly.
+        let cir_deficit = compute_official_outcome_index_with_cir(
+            &base_small_input,
+            &SusCirHospitalContext {
+                population_total: Some(12_000),
+                sus_cir_pactuated: true,
+                cir_sus_beds_per_1k_x100: Some(50),
+            },
+        );
+        assert_eq!(cir_deficit.s_vital_ppm, Some(200_000));
+        assert!(cir_deficit.critical_vital_alert);
     }
 }
