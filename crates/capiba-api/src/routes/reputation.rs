@@ -8,9 +8,9 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::HeaderMap;
 use capiba_core::capital::{
-    REGULATOR_PARALLEL_GATE_MIN_S3_DIVERGENCES, REGULATOR_PARALLEL_GATE_SLA_DAYS,
-    RegulatoryInertiaInput, compute_regulatory_inertia_metrics,
+    RegulatoryInertiaInput, compute_regulatory_inertia_metrics_with_params,
 };
+use capiba_core::policy_params::CapitalPolicyParams;
 use capiba_core::participatory::{
     FieldProtocolSafetyAudit, MacroRegionCode, ParticipatoryEvaluationReport,
     ParticipatorySessionRecord, ParticipatoryWave, StopTheLineReason,
@@ -159,6 +159,8 @@ fn compute_regulatory_inertia_json_db(
     db: &CivicSqlDb,
     authority_id: Option<&str>,
     territory_id: Option<&str>,
+    capital_params: &CapitalPolicyParams,
+    policy_epoch: u64,
 ) -> StoreResult<Value> {
     let mut regulator_ids: BTreeSet<String> = BTreeSet::new();
     let mut covered_territories: BTreeSet<String> = BTreeSet::new();
@@ -337,17 +339,20 @@ fn compute_regulatory_inertia_json_db(
         }
     }
 
-    let metrics = compute_regulatory_inertia_metrics(RegulatoryInertiaInput {
-        total_responses,
-        protelatory_responses,
-        total_s3_audits,
-        regulator_s3_divergences,
-        tariff_hike_under_stress_flag,
-        fines_imposed_cents,
-        fines_collected_cents,
-        max_response_sla_days,
-    });
-    let parallel_gate = metrics.should_trigger_parallel_gate();
+    let metrics = compute_regulatory_inertia_metrics_with_params(
+        RegulatoryInertiaInput {
+            total_responses,
+            protelatory_responses,
+            total_s3_audits,
+            regulator_s3_divergences,
+            tariff_hike_under_stress_flag,
+            fines_imposed_cents,
+            fines_collected_cents,
+            max_response_sla_days,
+        },
+        capital_params,
+    );
+    let parallel_gate = metrics.parallel_gate_triggered;
     let (prot_status, prot_ppm) = codd_status_and_ppm(metrics.protelatory_response_ppm);
     let (div_status, div_ppm) = codd_status_and_ppm(metrics.regulator_s3_divergence_ppm);
     let (fine_status, fine_ppm) = codd_status_and_ppm(metrics.fine_collection_ppm);
@@ -372,10 +377,11 @@ fn compute_regulatory_inertia_json_db(
         "fine_collection_status": fine_status,
         "max_response_sla_days": metrics.max_response_sla_days,
         "parallel_gate_triggered": parallel_gate,
+        "policy_epoch": policy_epoch,
         "parallel_gate_s1_to_s2_s3": {
             "triggered": parallel_gate,
-            "min_s3_divergences_threshold": REGULATOR_PARALLEL_GATE_MIN_S3_DIVERGENCES,
-            "sla_days_threshold": REGULATOR_PARALLEL_GATE_SLA_DAYS,
+            "min_s3_divergences_threshold": capital_params.regulator_parallel_gate_min_s3_divergences,
+            "sla_days_threshold": capital_params.regulator_parallel_gate_sla_days,
             "bypass_targets": ["PROCON", "DPE/DPU", "MP", "TCE/TCU", "CADE"],
         },
     }))
@@ -407,8 +413,16 @@ pub async fn regulatory_inertia_handler(
         .into());
     }
     let db = state.civic_sql_db()?;
+    let capital_params = state.policy_params.params.capital;
+    let policy_epoch = state.policy_params.params.policy_epoch;
     let out = tokio::task::spawn_blocking(move || {
-        compute_regulatory_inertia_json_db(&db, auth_opt.as_deref(), terr_opt.as_deref())
+        compute_regulatory_inertia_json_db(
+            &db,
+            auth_opt.as_deref(),
+            terr_opt.as_deref(),
+            &capital_params,
+            policy_epoch,
+        )
     })
     .await
     .map_err(|e| StoreError::BadRequest(format!("Erro interno de tarefa: {e}")))??;
@@ -528,11 +542,25 @@ pub async fn reputation_profile_handler(
         let db = state.civic_sql_db()?;
         let et = entity_type.clone();
         let eid = entity_id.clone();
+        let capital_params = state.policy_params.params.capital;
+        let policy_epoch = state.policy_params.params.policy_epoch;
         tokio::task::spawn_blocking(move || -> StoreResult<(Option<Value>, Option<Value>)> {
             let inertia = if et == "authority" {
-                Some(compute_regulatory_inertia_json_db(&db, Some(&eid), None)?)
+                Some(compute_regulatory_inertia_json_db(
+                    &db,
+                    Some(&eid),
+                    None,
+                    &capital_params,
+                    policy_epoch,
+                )?)
             } else {
-                Some(compute_regulatory_inertia_json_db(&db, None, Some(&eid))?)
+                Some(compute_regulatory_inertia_json_db(
+                    &db,
+                    None,
+                    Some(&eid),
+                    &capital_params,
+                    policy_epoch,
+                )?)
             };
             let equity = if et == "territory" {
                 Some(compute_intersectional_equity_json_db(&db, &eid, None)?)

@@ -1,0 +1,89 @@
+# ==============================================================================
+# Capiba — Parâmetros Analíticos e Limiares de Domínio Versionados
+# ==============================================================================
+# Este arquivo centraliza os limiares numéricos e metas normativas usadas por
+# `capiba-core` e `capiba-lakehouse`, alinhados ao conceito de `policy_param_epoch` (§8.2).
+#
+# Regras de governança e validação (fail-closed):
+#   - Invariantes constitucionais permanecem imutáveis em código e NÃO podem ser
+#     afrouxadas por configuração:
+#       * Cláusula Pétrea I: STEWARDSHIP_MAX_SINGLE_FUNDER_PPM = 50_000 (5,0%)
+#       * Pisos LGPD / k-anonimato: intersectional_min_population >= 5_000,
+#         intersectional_min_events >= 5, default_min_quorum >= 3
+#       * Quórum federado FROST 12-de-20 e janelas constitucionais em capiba-federation
+#   - `schema_version` deve ser 1 e `policy_epoch` deve ser >= 1.
+#   - Chaves desconhecidas ou limiares invertidos causam falha imediata no startup.
+# ==============================================================================
+
+schema_version = 1
+policy_epoch = 1
+
+[reputation]
+interior_threshold_ppm = 750_000
+boundary_threshold_ppm = 450_000
+shadow_spread_threshold_ppm = 300_000
+rapid_drop_threshold_ppm = 150_000
+default_min_quorum = 3
+opacity_penalty_per_omission_ppm = 120_000
+max_opacity_penalty_ppm = 600_000
+strong_outcomes_threshold_ppm = 750_000
+moderate_outcomes_threshold_ppm = 500_000
+infant_mortality_critical_x100 = 4_000
+pne_ideb_early_years_target_x10 = 60
+pne_ideb_late_years_target_x10 = 55
+cnes_target_per_100k_x100 = 2_500
+schools_target_per_10k_youth_x100 = 2_000
+cultural_sports_target_per_100k_x100 = 1_000
+esf_teams_target_per_10k_x100 = 250
+sus_beds_target_per_1k_x100 = 250
+small_municipality_pop_threshold = 20_000
+cnes_ambulatory_hours_target_per_10k_x100 = 20_000
+enrolled_target_per_100_youth_x100 = 8_500
+structural_loa_floor_per_capita_cents_base = 50_000
+adaptive_hw_numerator_ppm = 5_000_000
+adaptive_hw_min_ppm = 5_000
+adaptive_hw_max_ppm = 150_000
+
+[regional]
+base_collapse_territory_ppm = 20_000
+base_collapse_entity_ppm = 10_000
+pop_exposure_enter_ppm = 100_000
+pop_exposure_exit_ppm = 50_000
+hub_dependency_enter_ppm = 250_000
+coverage_known_floor_ppm = 800_000
+coverage_tail_floor_ppm = 900_000
+boundary_floor_ppm = 450_000
+interior_floor_ppm = 750_000
+simpson_threshold_ppm = 500_000
+provisional_manifest_margin_ppm = 50_000
+intersectional_min_population = 5_000
+intersectional_min_events = 5
+rcl_tier_3k_cents = 300_000
+rcl_tier_5k_cents = 500_000
+rcl_tier_8k_cents = 800_000
+
+[capital]
+high_paid_ratio_ppm = 600_000
+high_amendment_ratio_ppm = 150_000
+high_value_silence_cents = 50_000_000
+min_high_value_silence_cents = 5_000_000
+min_contracts_for_concentration = 5
+default_s3star_spot_check_rate_ppm = 50_000
+high_electoral_hhi_10000 = 2_500
+high_discretionary_amendment_rcl_ppm = 50_000
+hub_capture_alert_ppm = 500_000
+regulator_parallel_gate_min_s3_divergences = 2
+regulator_parallel_gate_sla_days = 60
+
+[lakehouse_diagnostics]
+spot_check_rate_ppm = 50_000
+bunching_min_quorum = 20
+bunching_alert_share_ppm = 700_000
+national_municipality_universe = 5_571
+moulton_default_icc_ppm = 100_000
+ebh_alpha_ppm = 50_000
+
+[lakehouse_graph_risk]
+high_paid_ratio_ppm = 600_000
+high_amendment_ratio_ppm = 150_000
+min_corroborated_signals = 2

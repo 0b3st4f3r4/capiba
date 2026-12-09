@@ -87,6 +87,7 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
         .route("/readyz", get(health::readyz_handler))
         .route("/metrics", get(federation::federation_metrics_handler))
         .route("/api/health", get(health::health_handler))
+        .route("/api/policy/params", get(health::policy_params_handler))
         .route("/api/crypto/public-key", get(health::crypto_public_key_handler))
         // Buscador Web (DuckDuckGo) & Assistente IA (DeepSeek)
         .route("/api/search/web", get(search::web_search_handler))

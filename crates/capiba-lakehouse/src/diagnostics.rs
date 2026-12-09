@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use capiba_core::capital::{DEFAULT_S3STAR_SPOT_CHECK_RATE_PPM, is_s3star_random_spot_check};
+use capiba_core::policy_params::{LakehouseDiagnosticsPolicyParams, PolicyParams};
 use capiba_core::sha256::sha256_hex;
 use capiba_stoch::core::SCALE;
 use capiba_stoch::math::{Interval, integer_root, moulton_cluster_deff, widen_before_seal};
@@ -220,6 +221,10 @@ pub struct GoldDiagnosticsReport {
     pub cross_unit_domain_watches: Vec<CrossUnitDomainWatch>,
     #[serde(default)]
     pub unattributed_authority_unit_contracts_n: usize,
+    #[serde(default)]
+    pub policy_epoch: u64,
+    #[serde(default)]
+    pub policy_params_sha256: String,
 }
 
 /// Exact zero-event 95% confidence upper bound: `round((1 - 0.05^(1/n)) * 1_000_000)` for `n = 1..=30`,
@@ -475,11 +480,12 @@ fn compute_moulton_widened_interval(
     share_ppm: i64,
     band_n: usize,
     cluster_sizes: &[u64],
+    moulton_default_icc_ppm: i64,
 ) -> (i64, i64, i64) {
     let deff_ppm = if cluster_sizes.is_empty() {
         SCALE
     } else {
-        moulton_cluster_deff(cluster_sizes, MOULTON_DEFAULT_ICC_PPM).unwrap_or(SCALE)
+        moulton_cluster_deff(cluster_sizes, moulton_default_icc_ppm).unwrap_or(SCALE)
     };
     let n = i128::try_from(band_n.max(1)).unwrap_or(1);
     let p = i128::from(share_ppm.clamp(0, SCALE));
@@ -532,6 +538,15 @@ fn compute_deff_adjusted_bunching_e_value_ppm(
 /// exact `e-BH` FDR control across the `5,571`-municipality national testing family.
 #[must_use]
 pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> ThresholdBunchingReport {
+    compute_threshold_bunching_with_params(contracts, &LakehouseDiagnosticsPolicyParams::default())
+}
+
+/// Versioned-policy variant of [`compute_threshold_bunching`].
+#[must_use]
+pub fn compute_threshold_bunching_with_params(
+    contracts: &[ContractDiagnosticInput],
+    params: &LakehouseDiagnosticsPolicyParams,
+) -> ThresholdBunchingReport {
     let mut just_below_n = 0_usize;
     let mut just_above_n = 0_usize;
     let mut distinct_territories: BTreeSet<&str> = BTreeSet::new();
@@ -580,8 +595,9 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
         }
     }
 
+    let min_quorum = params.bunching_min_quorum.max(5);
     let evaluated_band_n = just_below_n + just_above_n;
-    let just_below_share_ppm = if evaluated_band_n >= BUNCHING_MIN_QUORUM {
+    let just_below_share_ppm = if evaluated_band_n >= min_quorum {
         Some(div_round_nonneg(
             i128::try_from(just_below_n).unwrap_or(0) * i128::from(SCALE),
             i128::try_from(evaluated_band_n).unwrap_or(1),
@@ -593,15 +609,20 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
     let global_deff_ppm = if global_clusters.is_empty() {
         SCALE
     } else {
-        moulton_cluster_deff(&global_clusters, MOULTON_DEFAULT_ICC_PPM).unwrap_or(SCALE)
+        moulton_cluster_deff(&global_clusters, params.moulton_default_icc_ppm).unwrap_or(SCALE)
     };
     let (widened_lo_ppm, widened_hi_ppm) = if let Some(share) = just_below_share_ppm {
-        let (_, lo, hi) = compute_moulton_widened_interval(share, evaluated_band_n, &global_clusters);
+        let (_, lo, hi) = compute_moulton_widened_interval(
+            share,
+            evaluated_band_n,
+            &global_clusters,
+            params.moulton_default_icc_ppm,
+        );
         (Some(lo), Some(hi))
     } else {
         (None, None)
     };
-    let bunching_alert = just_below_share_ppm.is_some_and(|s| s >= BUNCHING_ALERT_SHARE_PPM);
+    let bunching_alert = just_below_share_ppm.is_some_and(|s| s >= params.bunching_alert_share_ppm);
     let distinct_territories_n = distinct_territories.len();
     let distinct_contractors_n = distinct_contractors.len();
     let single_entity_concentration_warning = bunching_alert && distinct_contractors_n <= 1;
@@ -610,7 +631,7 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
         .into_iter()
         .filter_map(|(territory_id, (below, above))| {
             let band_n = below + above;
-            if band_n < BUNCHING_MIN_QUORUM {
+            if band_n < min_quorum {
                 return None;
             }
             let share_ppm = div_round_nonneg(
@@ -621,8 +642,12 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
                 .get(territory_id)
                 .map(|m| m.values().copied().collect())
                 .unwrap_or_default();
-            let (deff_ppm, t_lo, t_hi) =
-                compute_moulton_widened_interval(share_ppm, band_n, &cluster_sizes);
+            let (deff_ppm, t_lo, t_hi) = compute_moulton_widened_interval(
+                share_ppm,
+                band_n,
+                &cluster_sizes,
+                params.moulton_default_icc_ppm,
+            );
             let e_value_ppm = compute_deff_adjusted_bunching_e_value_ppm(below, above, deff_ppm);
             Some(TerritorialBunchingEntry {
                 territory_id: String::from(territory_id),
@@ -630,7 +655,7 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
                 just_below_n: below,
                 just_above_n: above,
                 just_below_share_ppm: share_ppm,
-                bunching_alert: share_ppm >= BUNCHING_ALERT_SHARE_PPM,
+                bunching_alert: share_ppm >= params.bunching_alert_share_ppm,
                 moulton_deff_ppm: deff_ppm,
                 widened_lo_ppm: t_lo,
                 widened_hi_ppm: t_hi,
@@ -640,16 +665,17 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
         })
         .collect();
 
-    // e-BH step-up FDR control across M = NATIONAL_MUNICIPALITY_UNIVERSE (5,571 municipalities):
+    // e-BH step-up FDR control across M = national_municipality_universe:
     // Sort quorum territories by e_value_ppm descending and find largest k such that
-    // e_{(k)} >= M / (alpha * k)  <=>  e_{(k)}_ppm * EBH_ALPHA_PPM * k >= M * SCALE * SCALE.
+    // e_{(k)} >= M / (alpha * k)  <=>  e_{(k)}_ppm * ebh_alpha_ppm * k >= M * SCALE * SCALE.
     let mut ranked: Vec<(usize, i64)> = territorial_bunching
         .iter()
         .enumerate()
         .map(|(i, e)| (i, e.e_value_ppm))
         .collect();
     ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
-    let rhs = i128::try_from(NATIONAL_MUNICIPALITY_UNIVERSE)
+    let universe = params.national_municipality_universe.max(1);
+    let rhs = i128::try_from(universe)
         .unwrap_or(5_571)
         .saturating_mul(i128::from(SCALE))
         .saturating_mul(i128::from(SCALE));
@@ -657,7 +683,7 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
     for (pos, &(_, e_ppm)) in ranked.iter().enumerate() {
         let rank = i128::try_from(pos + 1).unwrap_or(1);
         let lhs = i128::from(e_ppm)
-            .saturating_mul(i128::from(EBH_ALPHA_PPM))
+            .saturating_mul(i128::from(params.ebh_alpha_ppm))
             .saturating_mul(rank);
         if lhs >= rhs {
             k_max = pos + 1;
@@ -684,7 +710,7 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
         just_above_n,
         just_below_share_ppm,
         bunching_alert,
-        min_quorum: BUNCHING_MIN_QUORUM,
+        min_quorum,
         distinct_territories_n,
         distinct_contractors_n,
         single_entity_concentration_warning,
@@ -695,8 +721,8 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
         moulton_deff_ppm: global_deff_ppm,
         widened_lo_ppm,
         widened_hi_ppm,
-        ebh_universe_n: NATIONAL_MUNICIPALITY_UNIVERSE,
-        ebh_alpha_ppm: EBH_ALPHA_PPM,
+        ebh_universe_n: universe,
+        ebh_alpha_ppm: params.ebh_alpha_ppm,
         ebh_rejected_n,
     }
 }
@@ -859,6 +885,26 @@ pub fn build_gold_diagnostics_report_with_excluded(
     calibration_samples: &[BinaryCalibrationSample],
     lookahead_excluded_n: usize,
 ) -> GoldDiagnosticsReport {
+    let mut policy = PolicyParams::default();
+    policy.lakehouse_diagnostics.spot_check_rate_ppm = spot_check_rate_ppm.clamp(0, SCALE);
+    build_gold_diagnostics_report_with_params(
+        contracts,
+        epoch_key,
+        calibration_samples,
+        lookahead_excluded_n,
+        &policy,
+    )
+}
+
+#[must_use]
+pub fn build_gold_diagnostics_report_with_params(
+    contracts: &[ContractDiagnosticInput],
+    epoch_key: &str,
+    calibration_samples: &[BinaryCalibrationSample],
+    lookahead_excluded_n: usize,
+    policy: &PolicyParams,
+) -> GoldDiagnosticsReport {
+    let spot_check_rate_ppm = policy.lakehouse_diagnostics.spot_check_rate_ppm.clamp(0, SCALE);
     let unattributed_authority_unit_contracts_n = contracts
         .iter()
         .filter(|c| c.authority_unit_id.trim().is_empty())
@@ -866,13 +912,18 @@ pub fn build_gold_diagnostics_report_with_excluded(
     GoldDiagnosticsReport {
         generated_at: utc_now_iso(),
         epoch_key: String::from(epoch_key),
-        spot_check_rate_ppm: spot_check_rate_ppm.clamp(0, SCALE),
+        spot_check_rate_ppm,
         spot_checks: select_below_threshold_spot_checks(contracts, epoch_key, spot_check_rate_ppm),
         splitting_clusters: detect_contract_splitting(contracts),
-        threshold_bunching: compute_threshold_bunching(contracts),
+        threshold_bunching: compute_threshold_bunching_with_params(
+            contracts,
+            &policy.lakehouse_diagnostics,
+        ),
         s3star_brier: compute_murphy_brier_with_excluded(calibration_samples, lookahead_excluded_n),
         cross_unit_domain_watches: detect_cross_unit_domain_watches(contracts),
         unattributed_authority_unit_contracts_n,
+        policy_epoch: policy.policy_epoch,
+        policy_params_sha256: policy.canonical_hash_hex(),
     }
 }
 
@@ -1502,5 +1553,58 @@ mod tests {
         let w1 = r1.widened_hi_ppm.unwrap() - r1.widened_lo_ppm.unwrap();
         let w2 = r2.widened_hi_ppm.unwrap() - r2.widened_lo_ppm.unwrap();
         assert!(w2 > w1, "expected concentrated Moulton DEFF width {w2} > {w1}");
+    }
+
+    #[test]
+    fn build_gold_diagnostics_report_with_params_respects_policy_overrides_and_records_hash() {
+        let contracts: Vec<ContractDiagnosticInput> = (0..12)
+            .map(|i| ContractDiagnosticInput {
+                contract_id: format!("pol-{i}"),
+                territory_id: String::from("br-pe-recife"),
+                uf: String::from("PE"),
+                contractor_cnpj: format!("9988776600{:04}", i + 1),
+                authority_unit_id: String::from("sec-saude"),
+                policy_domain_code: String::from("saude"),
+                fiscal_year: 2026,
+                total_value_cents: if i < 9 { 45_000_000 } else { 52_000_000 },
+                silence_threshold_cents: 50_000_000,
+            })
+            .collect();
+
+        let mut custom = PolicyParams {
+            policy_epoch: 3,
+            lakehouse_diagnostics: LakehouseDiagnosticsPolicyParams {
+                bunching_min_quorum: 10,
+                bunching_alert_share_ppm: 750_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let rep = build_gold_diagnostics_report_with_params(
+            &contracts,
+            "2026-12",
+            &[],
+            0,
+            &custom,
+        );
+        assert_eq!(rep.policy_epoch, 3);
+        assert_eq!(rep.policy_params_sha256, custom.canonical_hash_hex());
+        assert_eq!(rep.threshold_bunching.min_quorum, 10);
+        // 9/12 == 750_000 ppm >= 750_000 threshold
+        assert_eq!(rep.threshold_bunching.just_below_share_ppm, Some(750_000));
+        assert!(rep.threshold_bunching.bunching_alert);
+
+        // Stricter threshold (800_000) clears the alert
+        custom.lakehouse_diagnostics.bunching_alert_share_ppm = 800_000;
+        let rep2 = build_gold_diagnostics_report_with_params(
+            &contracts,
+            "2026-12",
+            &[],
+            0,
+            &custom,
+        );
+        assert!(!rep2.threshold_bunching.bunching_alert);
+        assert_ne!(rep2.policy_params_sha256, rep.policy_params_sha256);
     }
 }

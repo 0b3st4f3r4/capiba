@@ -10,6 +10,7 @@ use capiba_core::harness::{
     Bounds, ControlTape, FdeState, Filter1Claim, GuardSite, HARNESS_SCALE, Instrument,
     LocalConsistency, Regime, Score, SealedState, Thresholds, step,
 };
+use capiba_core::policy_params::CapitalPolicyParams;
 use capiba_lakehouse::diagnostics::GoldDiagnosticsReport;
 use capiba_lakehouse::vector::{EvidenceProvenanceClass, VectorCollection};
 use capiba_store::capital_repo::EquivocationCertificateOut;
@@ -301,6 +302,26 @@ pub async fn build_territory_evidence_bundle(
     city_name: Option<&str>,
     uf: Option<&str>,
 ) -> StoreResult<EvidenceBundle> {
+    build_territory_evidence_bundle_with_params(
+        store,
+        territory_id,
+        municipality_id,
+        city_name,
+        uf,
+        &CapitalPolicyParams::default(),
+    )
+    .await
+}
+
+/// Versioned-policy variant of [`build_territory_evidence_bundle`].
+pub async fn build_territory_evidence_bundle_with_params(
+    store: &dyn CivicOltpStore,
+    territory_id: Option<&str>,
+    municipality_id: Option<&str>,
+    city_name: Option<&str>,
+    uf: Option<&str>,
+    capital_params: &CapitalPolicyParams,
+) -> StoreResult<EvidenceBundle> {
     let resolved_id = store
         .resolve_territory_by_name(territory_id, municipality_id, city_name, uf)
         .await?;
@@ -549,7 +570,7 @@ pub async fn build_territory_evidence_bundle(
                 let merged = if c.capital_divergence_alert {
                     if pncp_paid_unknown
                         && c.field_audit_irregularities == 0
-                        && c.amendment_ratio_ppm < capiba_core::capital::HIGH_AMENDMENT_RATIO_PPM
+                        && c.amendment_ratio_ppm < capital_params.high_amendment_ratio_ppm
                     {
                         Filter1Claim::new(FdeState::False, LocalConsistency::Consistent, None)
                     } else {

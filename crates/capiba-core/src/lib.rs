@@ -34,6 +34,7 @@ pub mod cpf;
 pub mod geo;
 pub mod ledger;
 pub mod participatory;
+pub mod policy_params;
 pub mod privacy;
 pub mod regional;
 pub mod reputation;
@@ -65,6 +66,11 @@ pub use participatory::{
     ParticipatoryEvaluationReport, ParticipatorySessionRecord, ParticipatoryWave,
     StopTheLineReason, TASK1_MIN_COMPLETION_PPM, TASKS_2_TO_4_MIN_COMPLETION_PPM,
     evaluate_participatory_validation,
+};
+pub use policy_params::{
+    CapitalPolicyParams, DEFAULT_POLICY_EPOCH, LakehouseDiagnosticsPolicyParams,
+    LakehouseGraphRiskPolicyParams, POLICY_PARAMS_SCHEMA_VERSION, PolicyParamError, PolicyParams,
+    RegionalPolicyParams, ReputationPolicyParams,
 };
 pub use regional::{
     DidComparisonLevel, DidLevelResult, DidStratumKey, DidUnitObservation,

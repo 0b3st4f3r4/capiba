@@ -11,6 +11,8 @@ use capiba_stoch::math::epistemic::effective_sample;
 use capiba_stoch::math::paraconsistent::FdeState;
 use capiba_stoch::math::{CoddValue, ScaleKind, UNIT, integer_root, kish_design_effect};
 
+use crate::policy_params::RegionalPolicyParams;
+
 pub const SCALE: i64 = 1_000_000;
 pub const BASE_COLLAPSE_TERRITORY_PPM: i64 = 20_000;
 pub const BASE_COLLAPSE_ENTITY_PPM: i64 = 10_000;
@@ -1864,6 +1866,14 @@ impl RegionalScopeKind {
             _ => BASE_COLLAPSE_TERRITORY_PPM,
         }
     }
+
+    #[must_use]
+    pub const fn default_p0_ppm_with_params(self, params: &RegionalPolicyParams) -> i64 {
+        match self {
+            Self::ConcessionOrEntity => params.base_collapse_entity_ppm,
+            _ => params.base_collapse_territory_ppm,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2040,6 +2050,20 @@ pub fn compute_territorial_aggregate_envelope(
     children: &[ChildMetricObservation],
     prev_coverage_ppm: Option<i64>,
 ) -> TerritorialAggregateEnvelope {
+    compute_territorial_aggregate_envelope_with_params(
+        children,
+        prev_coverage_ppm,
+        &RegionalPolicyParams::default(),
+    )
+}
+
+/// Versioned-policy variant of [`compute_territorial_aggregate_envelope`].
+#[must_use]
+pub fn compute_territorial_aggregate_envelope_with_params(
+    children: &[ChildMetricObservation],
+    prev_coverage_ppm: Option<i64>,
+    params: &RegionalPolicyParams,
+) -> TerritorialAggregateEnvelope {
     let n_total = i64::try_from(children.len()).unwrap_or(i64::MAX);
     let mut n_known: i64 = 0;
     let mut n_applicable_unknown: i64 = 0;
@@ -2165,7 +2189,7 @@ pub fn compute_territorial_aggregate_envelope(
 
     let simpson_reversal_alert = match (ratio_ppm, p50_ppm) {
         (CoddValue::Known(w), CoddValue::Known(med)) => {
-            (w < SIMPSON_THRESHOLD_PPM) != (med < SIMPSON_THRESHOLD_PPM)
+            (w < params.simpson_threshold_ppm) != (med < params.simpson_threshold_ppm)
         }
         _ => false,
     };
@@ -2173,8 +2197,9 @@ pub fn compute_territorial_aggregate_envelope(
     // Trigger coverage regression alert on BOTH step thresholds: 90% (MNAR tail gate) and 80% (Codd Known floor).
     let coverage_regression_alert = eligible_universe > 0
         && prev_coverage_ppm.is_some_and(|prev| {
-            (prev >= COVERAGE_TAIL_FLOOR_PPM && coverage_ppm < COVERAGE_TAIL_FLOOR_PPM)
-                || (prev >= COVERAGE_KNOWN_FLOOR_PPM && coverage_ppm < COVERAGE_KNOWN_FLOOR_PPM)
+            (prev >= params.coverage_tail_floor_ppm && coverage_ppm < params.coverage_tail_floor_ppm)
+                || (prev >= params.coverage_known_floor_ppm
+                    && coverage_ppm < params.coverage_known_floor_ppm)
         });
 
     let (intra_regional_leontief_floor_ppm, binding_child_index) = match leontief_floor {
@@ -2230,11 +2255,27 @@ pub fn evaluate_adaptive_algedonic(
     envelope: &TerritorialAggregateEnvelope,
     input: &AdaptiveAlgedonicInput,
 ) -> AdaptiveAlgedonicDecision {
+    evaluate_adaptive_algedonic_with_params(
+        children,
+        envelope,
+        input,
+        &RegionalPolicyParams::default(),
+    )
+}
+
+/// Versioned-policy variant of [`evaluate_adaptive_algedonic`].
+#[must_use]
+pub fn evaluate_adaptive_algedonic_with_params(
+    children: &[ChildMetricObservation],
+    envelope: &TerritorialAggregateEnvelope,
+    input: &AdaptiveAlgedonicInput,
+    params: &RegionalPolicyParams,
+) -> AdaptiveAlgedonicDecision {
     let n_elig = envelope.eligible_universe;
     let p0 = if input.p0_ppm > 0 {
         input.p0_ppm
     } else {
-        input.scope.default_p0_ppm()
+        input.scope.default_p0_ppm_with_params(params)
     };
 
     let k_enter = compute_k_enter(n_elig, p0);
@@ -2257,13 +2298,13 @@ pub fn evaluate_adaptive_algedonic(
         }
         // Blackout rule: eligible children (including ApplicableUnknown) always propagate
         // vital collapse and hub contagion so omitting official data cannot silence an alarm.
-        if obs.vital_collapsed {
-            k_vit += 1;
-            pop_vit += w;
-            if obs.external_hub_dependency_ppm >= HUB_DEPENDENCY_ENTER_PPM {
-                hub_contagion = true;
+            if obs.vital_collapsed {
+                k_vit += 1;
+                pop_vit += w;
+                if obs.external_hub_dependency_ppm >= params.hub_dependency_enter_ppm {
+                    hub_contagion = true;
+                }
             }
-        }
     }
 
     let s_pop_ppm_lower = if pop_elig > 0 {
@@ -2307,13 +2348,13 @@ pub fn evaluate_adaptive_algedonic(
         } else {
             0
         };
-        k_vit_interior >= k_enter_int || s_pop_int >= POP_EXPOSURE_ENTER_PPM
+        k_vit_interior >= k_enter_int || s_pop_int >= params.pop_exposure_enter_ppm
     } else {
         false
     };
 
     let unit_trigger = n_elig > 0 && k_vit >= k_enter;
-    let pop_trigger = s_pop_ppm_lower >= POP_EXPOSURE_ENTER_PPM;
+    let pop_trigger = s_pop_ppm_lower >= params.pop_exposure_enter_ppm;
     let corp_trigger =
         matches!(input.scope, RegionalScopeKind::ConcessionOrEntity) && k_vit >= 1 && input.corporate_contagion_verified;
 
@@ -2331,7 +2372,7 @@ pub fn evaluate_adaptive_algedonic(
     };
 
     let all_below_exit = k_vit <= k_exit
-        && s_pop_ppm_lower <= POP_EXPOSURE_EXIT_PPM
+        && s_pop_ppm_lower <= params.pop_exposure_exit_ppm
         && !hub_contagion
         && !algedonic_interior
         && !input.algedonic_rgi_cluster
@@ -2359,14 +2400,14 @@ pub fn evaluate_adaptive_algedonic(
     // to `ReversibleFractionalProbe` without dropping to `Quarantine`.
     let codd_status = if n_elig == 0 {
         CoddStatusTag::NotAskable
-    } else if envelope.coverage_ppm >= COVERAGE_KNOWN_FLOOR_PPM {
+    } else if envelope.coverage_ppm >= params.coverage_known_floor_ppm {
         CoddStatusTag::Known
     } else {
         CoddStatusTag::ApplicableUnknown
     };
 
     let manski_lower_bound_breached =
-        (n_elig > 0 && k_vit >= k_enter) || s_pop_ppm_lower >= POP_EXPOSURE_ENTER_PPM;
+        (n_elig > 0 && k_vit >= k_enter) || s_pop_ppm_lower >= params.pop_exposure_enter_ppm;
 
     let effective_overdetermined = input.overdetermined_units.max(observed_overdetermined);
     let overdetermined = effective_overdetermined >= k_enter.max(1);
@@ -2385,10 +2426,10 @@ pub fn evaluate_adaptive_algedonic(
     } else {
         let floor_low = matches!(
             envelope.intra_regional_leontief_floor_ppm,
-            CoddValue::Known(v) if v < BOUNDARY_FLOOR_PPM
+            CoddValue::Known(v) if v < params.boundary_floor_ppm
         );
-        let p10_low = matches!(envelope.p10_ppm, CoddValue::Known(v) if v < BOUNDARY_FLOOR_PPM);
-        let p10_mid = matches!(envelope.p10_ppm, CoddValue::Known(v) if v < INTERIOR_FLOOR_PPM);
+        let p10_low = matches!(envelope.p10_ppm, CoddValue::Known(v) if v < params.boundary_floor_ppm);
+        let p10_mid = matches!(envelope.p10_ppm, CoddValue::Known(v) if v < params.interior_floor_ppm);
         if floor_low || p10_low {
             RegimeTag::InwardAction
         } else if p10_mid || envelope.simpson_reversal_alert || envelope.tail_mnar_saturated {
@@ -2460,6 +2501,27 @@ impl IntersectionalGroupPool {
             && self.den > 0
             && self.num >= 0
     }
+
+    #[must_use]
+    pub const fn meets_privacy_and_stability_gate_with_params(
+        self,
+        params: &RegionalPolicyParams,
+    ) -> bool {
+        let min_pop = if params.intersectional_min_population >= INTERSECTIONAL_MIN_POPULATION {
+            params.intersectional_min_population
+        } else {
+            INTERSECTIONAL_MIN_POPULATION
+        };
+        let min_ev = if params.intersectional_min_events >= INTERSECTIONAL_MIN_EVENTS {
+            params.intersectional_min_events
+        } else {
+            INTERSECTIONAL_MIN_EVENTS
+        };
+        self.population >= min_pop
+            && self.event_count >= min_ev
+            && self.den > 0
+            && self.num >= 0
+    }
 }
 
 /// Stratum input with municipal observation and optional RGI / RGInt escalation pools.
@@ -2505,6 +2567,30 @@ pub const fn resolve_intersectional_pool(
     (None, IntersectionalScaleLevel::SuppressedInsufficientPool)
 }
 
+/// Versioned-policy variant of [`resolve_intersectional_pool`].
+#[must_use]
+pub const fn resolve_intersectional_pool_with_params(
+    municipal: IntersectionalGroupPool,
+    rgi: Option<IntersectionalGroupPool>,
+    rgint: Option<IntersectionalGroupPool>,
+    params: &RegionalPolicyParams,
+) -> (Option<IntersectionalGroupPool>, IntersectionalScaleLevel) {
+    if municipal.meets_privacy_and_stability_gate_with_params(params) {
+        return (Some(municipal), IntersectionalScaleLevel::Municipality);
+    }
+    if let Some(rgi_pool) = rgi
+        && rgi_pool.meets_privacy_and_stability_gate_with_params(params)
+    {
+        return (Some(rgi_pool), IntersectionalScaleLevel::ImmediateRegion);
+    }
+    if let Some(rgint_pool) = rgint
+        && rgint_pool.meets_privacy_and_stability_gate_with_params(params)
+    {
+        return (Some(rgint_pool), IntersectionalScaleLevel::IntermediateRegion);
+    }
+    (None, IntersectionalScaleLevel::SuppressedInsufficientPool)
+}
+
 /// Computes non-negative sanitation gap (`higher - lower`) in `ppm` preserving Codd 4-state semantics.
 #[must_use]
 pub const fn compute_sanitation_gap_ppm(higher_ppm: CoddValue, lower_ppm: CoddValue) -> CoddValue {
@@ -2531,6 +2617,22 @@ pub fn compute_intersectional_equity_summary(
     intra_mun_sanitation_gap_ppm: CoddValue,
     favela_sanitation_gap_ppm: CoddValue,
 ) -> IntersectionalEquitySummary {
+    compute_intersectional_equity_summary_with_params(
+        strata,
+        intra_mun_sanitation_gap_ppm,
+        favela_sanitation_gap_ppm,
+        &RegionalPolicyParams::default(),
+    )
+}
+
+/// Versioned-policy variant of [`compute_intersectional_equity_summary`].
+#[must_use]
+pub fn compute_intersectional_equity_summary_with_params(
+    strata: &[IntersectionalStratumInput],
+    intra_mun_sanitation_gap_ppm: CoddValue,
+    favela_sanitation_gap_ppm: CoddValue,
+    params: &RegionalPolicyParams,
+) -> IntersectionalEquitySummary {
     let mut min_ratio: Option<i64> = None;
     let mut max_ratio: Option<i64> = None;
     let mut resolved_count: usize = 0;
@@ -2539,8 +2641,12 @@ pub fn compute_intersectional_equity_summary(
     let mut highest_scale = IntersectionalScaleLevel::Municipality;
 
     for stratum in strata {
-        let (pool_opt, scale) =
-            resolve_intersectional_pool(stratum.municipal, stratum.rgi, stratum.rgint);
+        let (pool_opt, scale) = resolve_intersectional_pool_with_params(
+            stratum.municipal,
+            stratum.rgi,
+            stratum.rgint,
+            params,
+        );
         if scale > highest_scale {
             highest_scale = scale;
         }
@@ -2658,6 +2764,25 @@ impl RclPerCapitaTier {
         } else if rcl_per_capita_cents < RCL_TIER_5K_CENTS {
             Some(Self::From3kTo5kBrl)
         } else if rcl_per_capita_cents < RCL_TIER_8K_CENTS {
+            Some(Self::From5kTo8kBrl)
+        } else {
+            Some(Self::Over8kBrl)
+        }
+    }
+
+    #[must_use]
+    pub const fn classify_with_params(
+        rcl_per_capita_cents: i64,
+        params: &RegionalPolicyParams,
+    ) -> Option<Self> {
+        if rcl_per_capita_cents < 0 {
+            return None;
+        }
+        if rcl_per_capita_cents < params.rcl_tier_3k_cents {
+            Some(Self::Under3kBrl)
+        } else if rcl_per_capita_cents < params.rcl_tier_5k_cents {
+            Some(Self::From3kTo5kBrl)
+        } else if rcl_per_capita_cents < params.rcl_tier_8k_cents {
             Some(Self::From5kTo8kBrl)
         } else {
             Some(Self::Over8kBrl)

@@ -197,6 +197,8 @@ async fn run_server(
         profile_updates_window_days = state.profile_update_policy.window_days,
         llm_provider = state.search.llm_provider.as_str(),
         ai_configured = state.search.is_server_ai_configured(),
+        policy_epoch = state.policy_params.params.policy_epoch,
+        policy_params_sha256 = %state.policy_params.sha256_hex,
         "Capiba API (Rust + Axum + PQC + Hardening) iniciado"
     );
 

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use capiba_core::capital::{
     ContractAuditInput, ObservabilityStatus, PaidDisbursementState,
-    effective_high_value_silence_cents, evaluate_contract_audit_with_disbursement,
+    effective_high_value_silence_cents_with_params, evaluate_contract_audit_with_params,
 };
 use capiba_core::privacy::sanitize_signal_text;
 use capiba_core::regional::is_pre_emancipation_for_ibge;
@@ -29,8 +29,8 @@ use capiba_core::reputation::{
 use capiba_core::sha256::sha256_hex;
 use capiba_lakehouse::CapibaLakehouse;
 use capiba_lakehouse::diagnostics::{
-    BinaryCalibrationSample, ContractDiagnosticInput, DEFAULT_SPOT_CHECK_RATE_PPM,
-    build_gold_diagnostics_report_with_excluded, save_gold_diagnostics_report,
+    BinaryCalibrationSample, ContractDiagnosticInput,
+    build_gold_diagnostics_report_with_params, save_gold_diagnostics_report,
 };
 use capiba_lakehouse::geo::GeoTerritoryFeature;
 use capiba_lakehouse::graph::{
@@ -3536,11 +3536,17 @@ pub async fn sync_lakehouse_from_db_with_embedder(
     }
 
     // 2h. Gold Diagnostics zero-float: spot-checks S3*, fracionamento, bunching e Brier Murphy (`DEC-036(a)`, `DEC-037(c)`)
+    let loaded_policy = capiba_store::policy_config::load_default_policy_params()?;
     let diag_report = {
         let territory_threshold = |tid: &str| -> i64 {
             let loa_auth = latest_loa_auth_by_tid.get(tid).map(|(_, a)| *a);
             let pop_n = latest_pop_by_tid.get(tid).map(|(_, p)| *p);
-            effective_high_value_silence_cents(loa_auth, pop_n).0
+            effective_high_value_silence_cents_with_params(
+                loa_auth,
+                pop_n,
+                &loaded_policy.params.capital,
+            )
+            .0
         };
         let diag_contracts: Vec<ContractDiagnosticInput> = contract_rows
             .iter()
@@ -3678,7 +3684,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                     PaidDisbursementState::Measured
                 };
             // Previsão binária ex-ante determinística (`SCALE` vs `0`) sem pesos sintéticos (`DEC-037(c)`, `CAP-48-3`).
-            let ex_ante = evaluate_contract_audit_with_disbursement(
+            let ex_ante = evaluate_contract_audit_with_params(
                 ContractAuditInput {
                     initial_value_cents: initial_cents,
                     amendments_value_cents: amendments_cents,
@@ -3691,6 +3697,8 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 },
                 thr,
                 disb_state,
+                false,
+                &loaded_policy.params.capital,
             );
             let cmeta_val: Value = serde_json::from_str(&cmeta).unwrap_or(Value::Null);
             let ex_ante_alert = matches!(ex_ante.observability_status, ObservabilityStatus::DivergenceAlert)
@@ -3703,7 +3711,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                     &contract_id,
                     &tid,
                     &spot_key_curr,
-                    DEFAULT_SPOT_CHECK_RATE_PPM,
+                    loaded_policy.params.lakehouse_diagnostics.spot_check_rate_ppm,
                 );
             cal_samples.push(BinaryCalibrationSample {
                 forecast_ppm: if ex_ante_alert {
@@ -3720,12 +3728,12 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         }
         let report_ym = now.get(..7).unwrap_or("2026-01");
         let epoch_key = anchor_ym_epoch(report_ym);
-        let mut rep = build_gold_diagnostics_report_with_excluded(
+        let mut rep = build_gold_diagnostics_report_with_params(
             &diag_contracts,
             &epoch_key,
-            DEFAULT_SPOT_CHECK_RATE_PPM,
             &cal_samples,
             lookahead_excluded_n,
+            &loaded_policy.params,
         );
         if let Some(ref mut brier) = rep.s3star_brier {
             brier.spot_check_reconstructed_ex_post = true;

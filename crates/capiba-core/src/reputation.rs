@@ -10,6 +10,8 @@ use alloc::vec::Vec;
 use capiba_stoch::math::epistemic::{compose_design_effects, effective_sample};
 use capiba_stoch::math::{CoddValue, UNIT, integer_root_i64};
 
+use crate::policy_params::ReputationPolicyParams;
+
 pub const SCALE: i64 = 1_000_000;
 pub const INTERIOR_THRESHOLD_PPM: i64 = 750_000;
 pub const BOUNDARY_THRESHOLD_PPM: i64 = 450_000;
@@ -65,6 +67,19 @@ pub const ADAPTIVE_HW_MAX_PPM: i64 = 150_000;
 /// in strictly float-free integer arithmetic (`EVO-B14`).
 #[must_use]
 pub fn adaptive_uncertainty_half_width_ppm(n_obs: i64, design_effects: &[i64]) -> i64 {
+    adaptive_uncertainty_half_width_ppm_with_params(
+        n_obs,
+        design_effects,
+        &ReputationPolicyParams::default(),
+    )
+}
+
+#[must_use]
+pub fn adaptive_uncertainty_half_width_ppm_with_params(
+    n_obs: i64,
+    design_effects: &[i64],
+    params: &ReputationPolicyParams,
+) -> i64 {
     let deff = if design_effects.is_empty() {
         UNIT
     } else {
@@ -72,7 +87,9 @@ pub fn adaptive_uncertainty_half_width_ppm(n_obs: i64, design_effects: &[i64]) -
     };
     let n_eff = effective_sample(n_obs.max(1), deff).unwrap_or(1).max(1);
     let sqrt_n = integer_root_i64(n_eff).unwrap_or(1).max(1);
-    (ADAPTIVE_HW_NUMERATOR_PPM / sqrt_n).clamp(ADAPTIVE_HW_MIN_PPM, ADAPTIVE_HW_MAX_PPM)
+    let min_hw = params.adaptive_hw_min_ppm.max(1);
+    let max_hw = params.adaptive_hw_max_ppm.max(min_hw);
+    (params.adaptive_hw_numerator_ppm / sqrt_n).clamp(min_hw, max_hw)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,16 +205,21 @@ impl ReputationMetrics {
     }
 }
 
-fn classify_axis(ppm: Option<i64>, eligible: i64, min_quorum: i64) -> ReputationVerdict {
+fn classify_axis(
+    ppm: Option<i64>,
+    eligible: i64,
+    min_quorum: i64,
+    params: &ReputationPolicyParams,
+) -> ReputationVerdict {
     let Some(val) = ppm else {
         return ReputationVerdict::InsufficientData;
     };
     if eligible < min_quorum {
         return ReputationVerdict::InsufficientData;
     }
-    if val >= INTERIOR_THRESHOLD_PPM {
+    if val >= params.interior_threshold_ppm {
         ReputationVerdict::Interior
-    } else if val >= BOUNDARY_THRESHOLD_PPM {
+    } else if val >= params.boundary_threshold_ppm {
         ReputationVerdict::Boundary
     } else {
         ReputationVerdict::Collapse
@@ -210,6 +232,13 @@ pub const fn ppm_to_tenths_pct(ppm: i64) -> i64 {
 }
 
 pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetrics {
+    compute_anti_shadow_reputation_with_params(input, &ReputationPolicyParams::default())
+}
+
+pub fn compute_anti_shadow_reputation_with_params(
+    input: ReputationInput,
+    params: &ReputationPolicyParams,
+) -> ReputationMetrics {
     let rapid_drop = [
         input.deltas.resolution_confirmed_ppm,
         input.deltas.sla_compliance_ppm,
@@ -217,7 +246,7 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
     ]
     .into_iter()
     .flatten()
-    .any(|d| d <= -RAPID_DROP_THRESHOLD_PPM);
+    .any(|d| d <= -params.rapid_drop_threshold_ppm);
 
     if input.eligible_signals <= 0 {
         return ReputationMetrics {
@@ -295,18 +324,18 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
     let spread_ppm = max_ppm - floor_ppm;
     let mut degraded_non_binding = Vec::new();
     for &(ax, val) in &present_axes {
-        if ax != binding_axis && val < INTERIOR_THRESHOLD_PPM {
+        if ax != binding_axis && val < params.interior_threshold_ppm {
             degraded_non_binding.push(ax);
         }
     }
 
     let shadow_masking_risk = eligible >= input.min_quorum
         && (!degraded_non_binding.is_empty()
-            || (spread_ppm >= SHADOW_SPREAD_THRESHOLD_PPM && rapid_drop));
+            || (spread_ppm >= params.shadow_spread_threshold_ppm && rapid_drop));
 
-    let raw_verdict = classify_axis(Some(floor_ppm), eligible, input.min_quorum);
-    let uncensored_collapse = sla_ppm < BOUNDARY_THRESHOLD_PPM
-        || int_ppm.is_some_and(|v| v < BOUNDARY_THRESHOLD_PPM);
+    let raw_verdict = classify_axis(Some(floor_ppm), eligible, input.min_quorum, params);
+    let uncensored_collapse = sla_ppm < params.boundary_threshold_ppm
+        || int_ppm.is_some_and(|v| v < params.boundary_threshold_ppm);
     // Normative Decision 2-A + Peterson Right-Censoring (`44:189-190`, `DEC-075`):
     // - without an official response (`int_ppm == None`), never emit `Interior`;
     // - if no uncensored axis collapsed (`sla_ppm >= 50%` and `int_ppm` uncollapsed),
@@ -314,8 +343,8 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
     let peterson_straddle_boundary = raw_verdict == ReputationVerdict::Collapse
         && !uncensored_collapse
         && open_within_sla_signals > 0
-        && res_ppm < BOUNDARY_THRESHOLD_PPM
-        && res_upper_ppm >= BOUNDARY_THRESHOLD_PPM;
+        && res_ppm < params.boundary_threshold_ppm
+        && res_upper_ppm >= params.boundary_threshold_ppm;
     let verdict = if (int_ppm.is_none() && raw_verdict == ReputationVerdict::Interior)
         || peterson_straddle_boundary
     {
@@ -342,15 +371,15 @@ pub fn compute_anti_shadow_reputation(input: ReputationInput) -> ReputationMetri
         verdict,
         min_quorum: input.min_quorum,
         resolution_verdict: {
-            let raw_res = classify_axis(Some(res_ppm), eligible, input.min_quorum);
+            let raw_res = classify_axis(Some(res_ppm), eligible, input.min_quorum, params);
             if peterson_straddle_boundary && raw_res == ReputationVerdict::Collapse {
                 ReputationVerdict::Boundary
             } else {
                 raw_res
             }
         },
-        sla_verdict: classify_axis(Some(sla_ppm), eligible, input.min_quorum),
-        integrity_verdict: classify_axis(int_ppm, input.responses_total, input.min_quorum),
+        sla_verdict: classify_axis(Some(sla_ppm), eligible, input.min_quorum, params),
+        integrity_verdict: classify_axis(int_ppm, input.responses_total, input.min_quorum, params),
         spread_ppm: Some(spread_ppm),
         degraded_non_binding_axes: degraded_non_binding,
         shadow_masking_risk,
@@ -736,6 +765,19 @@ pub fn compute_official_outcome_index_with_cir(
     input: &OfficialOutcomeInput,
     cir_ctx: &SusCirHospitalContext,
 ) -> OfficialOutcomeScore {
+    compute_official_outcome_index_with_cir_and_params(
+        input,
+        cir_ctx,
+        &ReputationPolicyParams::default(),
+    )
+}
+
+/// Versioned-policy variant of [`compute_official_outcome_index_with_cir`].
+pub fn compute_official_outcome_index_with_cir_and_params(
+    input: &OfficialOutcomeInput,
+    cir_ctx: &SusCirHospitalContext,
+    params: &ReputationPolicyParams,
+) -> OfficialOutcomeScore {
     let mut count: u32 = 0;
 
     let ideb_early_norm = input.ideb_anos_iniciais_x10.map(|v| {
@@ -759,10 +801,9 @@ pub fn compute_official_outcome_index_with_cir(
     };
     let mort_norm = effective_mort_x100.map(|v| {
         count = count.saturating_add(1);
-        let clamped = v.clamp(0, INFANT_MORTALITY_CRITICAL_X100);
-        (INFANT_MORTALITY_CRITICAL_X100 - clamped)
-            .saturating_mul(SCALE)
-            / INFANT_MORTALITY_CRITICAL_X100
+        let crit = params.infant_mortality_critical_x100.max(1);
+        let clamped = v.clamp(0, crit);
+        (crit - clamped).saturating_mul(SCALE) / crit
     });
     let sanitation_norm = input.sanitation_pct_x10.map(|v| {
         count = count.saturating_add(1);
@@ -779,15 +820,16 @@ pub fn compute_official_outcome_index_with_cir(
     let mut norm_cap = |val_opt: Option<i64>, target: i64| -> Option<i64> {
         val_opt.map(|v| {
             count = count.saturating_add(1);
-            let num = i128::from(v.clamp(0, target)).saturating_mul(i128::from(SCALE));
-            i64::try_from(num / i128::from(target)).unwrap_or(SCALE)
+            let safe_target = target.max(1);
+            let num = i128::from(v.clamp(0, safe_target)).saturating_mul(i128::from(SCALE));
+            i64::try_from(num / i128::from(safe_target)).unwrap_or(SCALE)
         })
     };
-    let esf_norm = norm_cap(input.esf_teams_per_10k_x100, ESF_TEAMS_TARGET_PER_10K_X100);
+    let esf_norm = norm_cap(input.esf_teams_per_10k_x100, params.esf_teams_target_per_10k_x100);
     let small_mun_cir_regionalized = cir_ctx.sus_cir_pactuated
         && cir_ctx
             .population_total
-            .is_some_and(|pop| pop > 0 && pop < SMALL_MUNICIPALITY_POP_THRESHOLD);
+            .is_some_and(|pop| pop > 0 && pop < params.small_municipality_pop_threshold);
     let effective_sus_beds_x100 = if small_mun_cir_regionalized {
         match (input.sus_beds_per_1k_x100, cir_ctx.cir_sus_beds_per_1k_x100) {
             (Some(local), Some(cir)) => Some(local.max(cir)),
@@ -801,14 +843,14 @@ pub fn compute_official_outcome_index_with_cir(
     } else {
         input.sus_beds_per_1k_x100
     };
-    let beds_norm = norm_cap(effective_sus_beds_x100, SUS_BEDS_TARGET_PER_1K_X100);
+    let beds_norm = norm_cap(effective_sus_beds_x100, params.sus_beds_target_per_1k_x100);
     let amb_norm = norm_cap(
         input.cnes_ambulatory_hours_per_10k_x100,
-        CNES_AMBULATORY_HOURS_TARGET_PER_10K_X100,
+        params.cnes_ambulatory_hours_target_per_10k_x100,
     );
     let health_capacity_norm = min_present([esf_norm, beds_norm, amb_norm]);
     let cnes_norm = if health_capacity_norm.is_none() {
-        norm_cap(input.cnes_per_100k_x100, CNES_TARGET_PER_100K_X100)
+        norm_cap(input.cnes_per_100k_x100, params.cnes_target_per_100k_x100)
     } else {
         None
     };
@@ -816,12 +858,12 @@ pub fn compute_official_outcome_index_with_cir(
 
     let enrolled_norm = norm_cap(
         input.enrolled_per_100_youth_x100,
-        ENROLLED_TARGET_PER_100_YOUTH_X100,
+        params.enrolled_target_per_100_youth_x100,
     );
     let schools_norm = if enrolled_norm.is_none() {
         norm_cap(
             input.schools_per_10k_youth_x100,
-            SCHOOLS_TARGET_PER_10K_YOUTH_X100,
+            params.schools_target_per_10k_youth_x100,
         )
     } else {
         None
@@ -837,8 +879,8 @@ pub fn compute_official_outcome_index_with_cir(
     let _cultural_diag = input.cultural_sports_per_100k_x100;
 
     let opacity_penalty_ppm = i64::from(input.entity_omissions_verified)
-        .saturating_mul(OPACITY_PENALTY_PER_OMISSION_PPM)
-        .clamp(0, MAX_OPACITY_PENALTY_PPM);
+        .saturating_mul(params.opacity_penalty_per_omission_ppm)
+        .clamp(0, params.max_opacity_penalty_ppm);
     let opacity_alert = input.entity_omissions_verified > 0;
     let not_audited_sources_count = input
         .pending_connectors
@@ -890,19 +932,19 @@ pub fn compute_official_outcome_index_with_cir(
     };
 
     let critical_vital_alert =
-        s_vital_ppm.is_some_and(|v| v < MODERATE_OUTCOMES_THRESHOLD_PPM);
+        s_vital_ppm.is_some_and(|v| v < params.moderate_outcomes_threshold_ppm);
 
     let is_critical = critical_vital_alert
-        || final_score_ppm.is_some_and(|score| score < MODERATE_OUTCOMES_THRESHOLD_PPM);
+        || final_score_ppm.is_some_and(|score| score < params.moderate_outcomes_threshold_ppm);
 
     let verdict_code = if is_critical {
         "critical_outcomes"
     } else if opacity_alert {
         "opacity_penalized"
     } else if let Some(score) = final_score_ppm {
-        if score >= STRONG_OUTCOMES_THRESHOLD_PPM {
+        if score >= params.strong_outcomes_threshold_ppm {
             "strong_outcomes"
-        } else if score >= MODERATE_OUTCOMES_THRESHOLD_PPM {
+        } else if score >= params.moderate_outcomes_threshold_ppm {
             "moderate_outcomes"
         } else {
             "critical_outcomes"
@@ -912,7 +954,7 @@ pub fn compute_official_outcome_index_with_cir(
     };
 
     let shortfall_ppm = |axis_opt: Option<i64>| {
-        axis_opt.map(|v| (MODERATE_OUTCOMES_THRESHOLD_PPM - v).max(0))
+        axis_opt.map(|v| (params.moderate_outcomes_threshold_ppm - v).max(0))
     };
 
     OfficialOutcomeScore {
@@ -977,6 +1019,15 @@ pub struct StructuralLoadMetrics {
 /// has not yet been ingested.
 #[must_use]
 pub fn compute_structural_load_metrics(input: &StructuralLoadInput) -> StructuralLoadMetrics {
+    compute_structural_load_metrics_with_params(input, &ReputationPolicyParams::default())
+}
+
+/// Versioned-policy variant of [`compute_structural_load_metrics`].
+#[must_use]
+pub fn compute_structural_load_metrics_with_params(
+    input: &StructuralLoadInput,
+    params: &ReputationPolicyParams,
+) -> StructuralLoadMetrics {
     let loa_execution_ppm = match (input.loa_authorized_cents, input.loa_paid_cents) {
         (Some(auth), Some(paid)) if auth > 0 => {
             let num = i128::from(paid.max(0)).saturating_mul(i128::from(SCALE));
@@ -1059,23 +1110,26 @@ pub fn compute_structural_load_metrics(input: &StructuralLoadInput) -> Structura
     };
 
     let mut v_struct_opt: Option<i64> = None;
+    let cnes_target = params.cnes_target_per_100k_x100.max(1);
     if let Some(rate_x100) = facilities_per_100k_x100 {
-        let scarcity = if rate_x100 < 2_500 {
-            let num = i128::from(2_500 - rate_x100) * i128::from(SCALE);
-            i64::try_from(num / 2_500).unwrap_or(SCALE).clamp(0, SCALE)
+        let scarcity = if rate_x100 < cnes_target {
+            let num = i128::from(cnes_target - rate_x100) * i128::from(SCALE);
+            i64::try_from(num / i128::from(cnes_target))
+                .unwrap_or(SCALE)
+                .clamp(0, SCALE)
         } else {
             0
         };
         v_struct_opt = Some(scarcity);
     }
+    let base_loa_floor = params.structural_loa_floor_per_capita_cents_base.max(1);
     let effective_floor_cents = match input.loa_floor_ipca_factor_ppm {
         Some(f) if f > 0 => i64::try_from(
-            (i128::from(STRUCTURAL_LOA_FLOOR_PER_CAPITA_CENTS_BASE) * i128::from(f))
-                / i128::from(SCALE),
+            (i128::from(base_loa_floor) * i128::from(f)) / i128::from(SCALE),
         )
-        .unwrap_or(STRUCTURAL_LOA_FLOOR_PER_CAPITA_CENTS_BASE)
+        .unwrap_or(base_loa_floor)
         .max(1),
-        _ => STRUCTURAL_LOA_FLOOR_PER_CAPITA_CENTS_BASE,
+        _ => base_loa_floor,
     };
     if let Some(auth_pc_cents) = loa_authorized_per_capita_cents {
         let budget_scarcity = if auth_pc_cents < effective_floor_cents {

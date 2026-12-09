@@ -10,8 +10,7 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use capiba_core::capital::{
-    ClientelismRiskInput, HIGH_DISCRETIONARY_AMENDMENT_RCL_PPM, HIGH_ELECTORAL_HHI_10000,
-    clientelism_risk_alert, evaluate_clientelism_risk, evaluate_stewardship_funder_cap,
+    ClientelismRiskInput, evaluate_clientelism_risk_with_params, evaluate_stewardship_funder_cap,
 };
 use capiba_core::cpf::normalize_pt_ascii;
 use capiba_core::sha256::{parse_sha256_hex, sha256_hex};
@@ -577,8 +576,9 @@ async fn compute_clientelism_risk_json(
         has_opaque_gap,
         has_s3star_divergence,
     };
-    let assessment = evaluate_clientelism_risk(input);
-    let alert_flag = clientelism_risk_alert(input);
+    let capital_params = state.policy_params.params.capital;
+    let assessment = evaluate_clientelism_risk_with_params(input, &capital_params);
+    let alert_flag = assessment.alert;
     let (ratio_ppm, ratio_status) = match assessment.discretionary_rcl_ratio_ppm {
         CoddValue::Known(v) => (Some(v), "known"),
         CoddValue::ApplicableUnknown => (None, "applicable_unknown"),
@@ -607,9 +607,10 @@ async fn compute_clientelism_risk_json(
             "has_s3star_divergence": has_s3star_divergence,
             "opaque_gap_edges_count": summary.opaque_gap_edges,
         },
+        "policy_epoch": state.policy_params.params.policy_epoch,
         "thresholds": {
-            "min_hhi_10000": HIGH_ELECTORAL_HHI_10000,
-            "min_discretionary_rcl_ratio_ppm": HIGH_DISCRETIONARY_AMENDMENT_RCL_PPM,
+            "min_hhi_10000": capital_params.high_electoral_hhi_10000,
+            "min_discretionary_rcl_ratio_ppm": capital_params.high_discretionary_amendment_rcl_ppm,
         },
     }))
 }

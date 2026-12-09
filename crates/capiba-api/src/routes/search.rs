@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::error::{ApiError, ApiResult};
 use crate::harness::{
     HarnessReport, build_algedonic_redirect_report, build_deterministic_fallback_report,
-    build_stochological_system_prompt, build_territory_evidence_bundle,
+    build_stochological_system_prompt, build_territory_evidence_bundle_with_params,
     enrich_bundle_with_gold_diagnostics, enrich_bundle_with_perimeter_theta,
     enrich_bundle_with_vector_lakehouse, resolve_provisional_rollup_provenance_db,
     resolve_regional_harness_scope_db, stamp_provisional_rollup_provenance, verify_llm_output,
@@ -507,12 +507,13 @@ pub async fn assistant_ask_handler(
     };
 
     // 3. Grounding somente-leitura via porta OLTP (Filter I FDE + operador `step` -> Regime)
-    let mut bundle = build_territory_evidence_bundle(
+    let mut bundle = build_territory_evidence_bundle_with_params(
         state.oltp.as_ref(),
         effective_tid,
         effective_mun_id,
         effective_city,
         effective_uf,
+        &state.policy_params.params.capital,
     )
     .await?;
     bundle.regional_scope = regional_scope.clone();

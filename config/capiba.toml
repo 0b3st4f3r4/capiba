@@ -58,3 +58,6 @@ wiki_remote_fetch = true
 # bronze_s3_region = "us-east-1"
 # bronze_s3_endpoint = ""
 # bronze_s3_prefix = "capiba"
+
+# [policy]
+# params_file = "config/policy-params.toml"

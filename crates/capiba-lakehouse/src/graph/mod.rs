@@ -9,7 +9,9 @@
 mod builder;
 mod risk;
 
-pub use risk::evaluate_causal_capital_divergence_alert;
+pub use risk::{
+    evaluate_causal_capital_divergence_alert, evaluate_causal_capital_divergence_alert_with_params,
+};
 
 #[cfg(test)]
 mod tests;

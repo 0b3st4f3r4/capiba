@@ -240,6 +240,7 @@ fn map_toml_key_to_env(section: &str, key: &str) -> String {
         ("lakehouse", "bronze_s3_region") => String::from("CAPIBA_BRONZE_S3_REGION"),
         ("lakehouse", "bronze_s3_endpoint") => String::from("CAPIBA_BRONZE_S3_ENDPOINT"),
         ("lakehouse", "bronze_s3_prefix") => String::from("CAPIBA_BRONZE_S3_PREFIX"),
+        ("policy", "params_file") => String::from("CAPIBA_POLICY_PARAMS_FILE"),
         ("", other) => format!("CAPIBA_{}", other.to_ascii_uppercase()),
         (sec, other) => format!(
             "CAPIBA_{}_{}",

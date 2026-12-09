@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use axum::http::HeaderMap;
+use capiba_core::policy_params::PolicyParams;
 use capiba_core::sha256::{hmac_sha256, sha256};
 #[cfg(feature = "sqlite")]
 use capiba_etl::brazil::{ensure_national_foundation, seed_fallback_municipalities_catalog};
@@ -44,6 +45,7 @@ use capiba_store::ledger_repo::{
     is_frost_nonce_consumed_db, list_pqc_key_epochs_db, record_pqc_key_epoch_tx,
     store_frost_pending_nonce_db, take_frost_pending_nonce_db, utc_now_iso,
 };
+use capiba_store::policy_config::{LoadedPolicyParams, load_policy_params};
 use capiba_store::ports::{CivicOltpStore, IdentityVaultStore, OutboxSignerContext};
 #[cfg(feature = "postgres")]
 use capiba_store::postgres_adapter::{PostgresCivicStore, PostgresIdentityStore};
@@ -901,6 +903,7 @@ pub struct AppStateInner {
     pub wiki_fetch_locks: KeyedAsyncLockPool,
     pub ha_nonce_config: HaNonceConfig,
     pub identity_at_rest_encrypted: bool,
+    pub policy_params: LoadedPolicyParams,
     pub draining: Arc<AtomicBool>,
 }
 
@@ -925,6 +928,7 @@ impl AppState {
     }
 
     pub fn from_env_source(env: &EnvSource) -> StoreResult<Self> {
+        let policy_params = load_policy_params(env)?;
         let db_path = env
             .get("CAPIBA_DB_PATH")
             .map(PathBuf::from)
@@ -1418,6 +1422,10 @@ impl AppState {
         state.email = EmailConfig::from_env_source(env);
         state.govbr = GovBrConfig::from_env_source(env);
         state.runtime_flags = AppRuntimeFlags::from_env_source(env);
+        {
+            let inner = Arc::make_mut(&mut state.0);
+            inner.policy_params = policy_params;
+        }
 
         let previous_signing_seeds: Vec<String> = env
             .get("CAPIBA_PREVIOUS_SIGNING_SEEDS")
@@ -1725,6 +1733,15 @@ impl AppState {
                 replicas: 1,
             },
             identity_at_rest_encrypted: identity_at_rest_key.is_some(),
+            policy_params: {
+                let params = PolicyParams::default();
+                let sha256_hex = params.canonical_hash_hex();
+                LoadedPolicyParams {
+                    params,
+                    sha256_hex,
+                    source_path: None,
+                }
+            },
             draining: Arc::new(AtomicBool::new(false)),
         })))
     }
@@ -2368,6 +2385,96 @@ mod tests {
         );
 
         drop(state2);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn policy_params_fail_closed_and_expose_health_and_policy_routes() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, StatusCode};
+        use capiba_etl::run_offline_fixture;
+        use tower::ServiceExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_state_policy_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let db_path = tmp.join("civic.db");
+        let static_dir = tmp.join("static");
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        run_offline_fixture(&db_path, &static_dir).expect("fixture");
+
+        // 1. Fail-closed when CAPIBA_POLICY_PARAMS_FILE points to invalid TOML / unknown key
+        let bad_toml = tmp.join("bad-policy.toml");
+        std::fs::write(&bad_toml, "[capital]\nunknown_knob = 123\n").expect("write bad toml");
+        let bad_env = EnvSource::parse(&format!(
+            "CAPIBA_DB_PATH={}\nCAPIBA_STATIC_DATA_DIR={}\nCAPIBA_WEB_DIR={}\nCAPIBA_POLICY_PARAMS_FILE={}\n",
+            db_path.display(),
+            static_dir.display(),
+            web_dir.display(),
+            bad_toml.display(),
+        ));
+        assert!(
+            AppState::from_env_source(&bad_env).is_err(),
+            "AppState::from_env_source must fail closed on invalid policy-params.toml"
+        );
+
+        // 2. Valid override propagates to /api/policy/params and /api/health
+        let good_toml = tmp.join("custom-policy.toml");
+        std::fs::write(
+            &good_toml,
+            "schema_version = 1\n\
+             policy_epoch = 7\n\
+             [capital]\n\
+             high_electoral_hhi_10000 = 3_100\n",
+        )
+        .expect("write good toml");
+        let good_env = EnvSource::parse(&format!(
+            "CAPIBA_DB_PATH={}\nCAPIBA_STATIC_DATA_DIR={}\nCAPIBA_WEB_DIR={}\nCAPIBA_POLICY_PARAMS_FILE={}\n",
+            db_path.display(),
+            static_dir.display(),
+            web_dir.display(),
+            good_toml.display(),
+        ));
+        let state = AppState::from_env_source(&good_env).expect("valid policy state");
+        let expected_sha = state.policy_params.sha256_hex.clone();
+        let app = crate::create_router(state);
+
+        let policy_resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/policy/params")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(policy_resp.status(), StatusCode::OK);
+        let policy_body = to_bytes(policy_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let policy_json: serde_json::Value = serde_json::from_slice(&policy_body).unwrap();
+        assert_eq!(policy_json["schema_version"], 1);
+        assert_eq!(policy_json["policy_epoch"], 7);
+        assert_eq!(policy_json["sha256"], expected_sha);
+        assert_eq!(policy_json["source_file"], "custom-policy.toml");
+        assert_eq!(policy_json["capital"]["high_electoral_hhi_10000"], 3_100);
+
+        let health_resp = app
+            .oneshot(Request::get("/api/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+        let health_body = to_bytes(health_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let health_json: serde_json::Value = serde_json::from_slice(&health_body).unwrap();
+        assert_eq!(health_json["policy_epoch"], 7);
+        assert_eq!(health_json["policy_params_sha256"], expected_sha);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -82,7 +82,100 @@ pub async fn health_handler(State(state): State<AppState>) -> ApiResult<Json<Val
         "ledger_delta_checked": health.ledger_delta_checked,
         "ledger_verify_mode": health.ledger_verify_mode,
         "ledger_error": health.ledger_error,
+        "policy_epoch": state.policy_params.params.policy_epoch,
+        "policy_params_sha256": state.policy_params.sha256_hex,
     })))
+}
+
+pub async fn policy_params_handler(State(state): State<AppState>) -> Json<Value> {
+    let p = &state.policy_params.params;
+    let r = &p.reputation;
+    let reg = &p.regional;
+    let c = &p.capital;
+    let ld = &p.lakehouse_diagnostics;
+    let lg = &p.lakehouse_graph_risk;
+    let source_file = state
+        .policy_params
+        .source_path
+        .as_deref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned());
+    Json(json!({
+        "schema_version": p.schema_version,
+        "policy_epoch": p.policy_epoch,
+        "sha256": state.policy_params.sha256_hex,
+        "source_file": source_file,
+        "reputation": {
+            "interior_threshold_ppm": r.interior_threshold_ppm,
+            "boundary_threshold_ppm": r.boundary_threshold_ppm,
+            "shadow_spread_threshold_ppm": r.shadow_spread_threshold_ppm,
+            "rapid_drop_threshold_ppm": r.rapid_drop_threshold_ppm,
+            "default_min_quorum": r.default_min_quorum,
+            "opacity_penalty_per_omission_ppm": r.opacity_penalty_per_omission_ppm,
+            "max_opacity_penalty_ppm": r.max_opacity_penalty_ppm,
+            "strong_outcomes_threshold_ppm": r.strong_outcomes_threshold_ppm,
+            "moderate_outcomes_threshold_ppm": r.moderate_outcomes_threshold_ppm,
+            "infant_mortality_critical_x100": r.infant_mortality_critical_x100,
+            "pne_ideb_early_years_target_x10": r.pne_ideb_early_years_target_x10,
+            "pne_ideb_late_years_target_x10": r.pne_ideb_late_years_target_x10,
+            "cnes_target_per_100k_x100": r.cnes_target_per_100k_x100,
+            "schools_target_per_10k_youth_x100": r.schools_target_per_10k_youth_x100,
+            "cultural_sports_target_per_100k_x100": r.cultural_sports_target_per_100k_x100,
+            "esf_teams_target_per_10k_x100": r.esf_teams_target_per_10k_x100,
+            "sus_beds_target_per_1k_x100": r.sus_beds_target_per_1k_x100,
+            "small_municipality_pop_threshold": r.small_municipality_pop_threshold,
+            "cnes_ambulatory_hours_target_per_10k_x100": r.cnes_ambulatory_hours_target_per_10k_x100,
+            "enrolled_target_per_100_youth_x100": r.enrolled_target_per_100_youth_x100,
+            "structural_loa_floor_per_capita_cents_base": r.structural_loa_floor_per_capita_cents_base,
+            "adaptive_hw_numerator_ppm": r.adaptive_hw_numerator_ppm,
+            "adaptive_hw_min_ppm": r.adaptive_hw_min_ppm,
+            "adaptive_hw_max_ppm": r.adaptive_hw_max_ppm,
+        },
+        "regional": {
+            "base_collapse_territory_ppm": reg.base_collapse_territory_ppm,
+            "base_collapse_entity_ppm": reg.base_collapse_entity_ppm,
+            "pop_exposure_enter_ppm": reg.pop_exposure_enter_ppm,
+            "pop_exposure_exit_ppm": reg.pop_exposure_exit_ppm,
+            "hub_dependency_enter_ppm": reg.hub_dependency_enter_ppm,
+            "coverage_known_floor_ppm": reg.coverage_known_floor_ppm,
+            "coverage_tail_floor_ppm": reg.coverage_tail_floor_ppm,
+            "boundary_floor_ppm": reg.boundary_floor_ppm,
+            "interior_floor_ppm": reg.interior_floor_ppm,
+            "simpson_threshold_ppm": reg.simpson_threshold_ppm,
+            "provisional_manifest_margin_ppm": reg.provisional_manifest_margin_ppm,
+            "intersectional_min_population": reg.intersectional_min_population,
+            "intersectional_min_events": reg.intersectional_min_events,
+            "rcl_tier_3k_cents": reg.rcl_tier_3k_cents,
+            "rcl_tier_5k_cents": reg.rcl_tier_5k_cents,
+            "rcl_tier_8k_cents": reg.rcl_tier_8k_cents,
+        },
+        "capital": {
+            "high_paid_ratio_ppm": c.high_paid_ratio_ppm,
+            "high_amendment_ratio_ppm": c.high_amendment_ratio_ppm,
+            "high_value_silence_cents": c.high_value_silence_cents,
+            "min_high_value_silence_cents": c.min_high_value_silence_cents,
+            "min_contracts_for_concentration": c.min_contracts_for_concentration,
+            "default_s3star_spot_check_rate_ppm": c.default_s3star_spot_check_rate_ppm,
+            "high_electoral_hhi_10000": c.high_electoral_hhi_10000,
+            "high_discretionary_amendment_rcl_ppm": c.high_discretionary_amendment_rcl_ppm,
+            "hub_capture_alert_ppm": c.hub_capture_alert_ppm,
+            "regulator_parallel_gate_min_s3_divergences": c.regulator_parallel_gate_min_s3_divergences,
+            "regulator_parallel_gate_sla_days": c.regulator_parallel_gate_sla_days,
+        },
+        "lakehouse_diagnostics": {
+            "spot_check_rate_ppm": ld.spot_check_rate_ppm,
+            "bunching_min_quorum": ld.bunching_min_quorum,
+            "bunching_alert_share_ppm": ld.bunching_alert_share_ppm,
+            "national_municipality_universe": ld.national_municipality_universe,
+            "moulton_default_icc_ppm": ld.moulton_default_icc_ppm,
+            "ebh_alpha_ppm": ld.ebh_alpha_ppm,
+        },
+        "lakehouse_graph_risk": {
+            "high_paid_ratio_ppm": lg.high_paid_ratio_ppm,
+            "high_amendment_ratio_ppm": lg.high_amendment_ratio_ppm,
+            "min_corroborated_signals": lg.min_corroborated_signals,
+        },
+    }))
 }
 
 pub async fn crypto_public_key_handler(

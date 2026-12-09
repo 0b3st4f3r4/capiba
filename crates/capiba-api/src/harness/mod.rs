@@ -21,10 +21,10 @@ use capiba_store::official_index::EpistemicBlindSpotOut;
 use serde::{Deserialize, Serialize};
 
 pub use filter::{
-    build_territory_evidence_bundle, enrich_bundle_with_gold_diagnostics,
-    enrich_bundle_with_perimeter_theta, enrich_bundle_with_vector_lakehouse,
-    resolve_provisional_rollup_provenance_db, resolve_regional_harness_scope_db,
-    stamp_provisional_rollup_provenance,
+    build_territory_evidence_bundle, build_territory_evidence_bundle_with_params,
+    enrich_bundle_with_gold_diagnostics, enrich_bundle_with_perimeter_theta,
+    enrich_bundle_with_vector_lakehouse, resolve_provisional_rollup_provenance_db,
+    resolve_regional_harness_scope_db, stamp_provisional_rollup_provenance,
 };
 pub use verification::{
     build_algedonic_redirect_report, build_deterministic_fallback_report,

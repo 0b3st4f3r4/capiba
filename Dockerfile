@@ -38,6 +38,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY sql ./sql
+COPY config ./config
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
@@ -68,6 +69,7 @@ COPY --from=litestream /usr/local/bin/litestream /usr/local/bin/litestream
 
 COPY --chown=capiba:capiba web/ /app/web/
 COPY --chown=capiba:capiba sql/ /app/sql/
+COPY --chown=capiba:capiba config/ /app/config/
 COPY --chown=capiba:capiba deploy/litestream.yml /etc/capiba/litestream.yml
 COPY --chown=capiba:capiba deploy/litestream-s3-nacional.yml /etc/capiba/litestream-s3-nacional.yml
 COPY --chown=capiba:capiba deploy/litestream-s3-nacional-age.yml /etc/capiba/litestream-s3-nacional-age.yml

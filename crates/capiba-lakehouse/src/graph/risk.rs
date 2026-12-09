@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use capiba_core::policy_params::LakehouseGraphRiskPolicyParams;
 use capiba_core::sha256::sha256_hex;
 
 use crate::error::{LakehouseError, LakehouseResult};
@@ -15,8 +16,6 @@ use super::{
 };
 
 const SCALE_PPM: i128 = 1_000_000;
-const HIGH_PAID_RATIO_PPM: i64 = 600_000;
-const HIGH_AMENDMENT_RATIO_PPM: i64 = 150_000;
 
 /// Evaluates whether `capital_divergence_alert` may fire for an epistemically-typed set of fiscal edges.
 ///
@@ -31,6 +30,26 @@ pub fn evaluate_causal_capital_divergence_alert(
     corroborated_signals: i64,
     irregular_s3star_audits: i64,
 ) -> bool {
+    evaluate_causal_capital_divergence_alert_with_params(
+        edges,
+        paid_ratio_ppm,
+        amendment_ratio_ppm,
+        corroborated_signals,
+        irregular_s3star_audits,
+        &LakehouseGraphRiskPolicyParams::default(),
+    )
+}
+
+/// Versioned-policy variant of [`evaluate_causal_capital_divergence_alert`].
+#[must_use]
+pub fn evaluate_causal_capital_divergence_alert_with_params(
+    edges: &[FiscalGraphEdgeInput],
+    paid_ratio_ppm: i64,
+    amendment_ratio_ppm: i64,
+    corroborated_signals: i64,
+    irregular_s3star_audits: i64,
+    params: &LakehouseGraphRiskPolicyParams,
+) -> bool {
     let deterministic_flow_cents: i128 = edges
         .iter()
         .filter(|e| e.fiscal_edge_kind.can_trigger_capital_divergence_alert())
@@ -39,10 +58,10 @@ pub fn evaluate_causal_capital_divergence_alert(
     if deterministic_flow_cents <= 0 {
         return false;
     }
-    let high_disbursement =
-        paid_ratio_ppm >= HIGH_PAID_RATIO_PPM || amendment_ratio_ppm >= HIGH_AMENDMENT_RATIO_PPM;
-    (high_disbursement && corroborated_signals >= 2)
-        || (irregular_s3star_audits > 0 && paid_ratio_ppm >= HIGH_PAID_RATIO_PPM)
+    let high_disbursement = paid_ratio_ppm >= params.high_paid_ratio_ppm
+        || amendment_ratio_ppm >= params.high_amendment_ratio_ppm;
+    (high_disbursement && corroborated_signals >= params.min_corroborated_signals)
+        || (irregular_s3star_audits > 0 && paid_ratio_ppm >= params.high_paid_ratio_ppm)
 }
 
 fn edge_fiscal_kind(g: &CsrInner, idx: usize, ek: GraphEdgeKind) -> FiscalEdgeKind {

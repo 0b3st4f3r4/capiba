@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use capiba_stoch::math::CoddValue;
 
+use crate::policy_params::CapitalPolicyParams;
 use crate::reputation::{SCALE, ppm_to_tenths_pct};
 use crate::sha256::sha256_hex;
 
@@ -76,8 +77,17 @@ pub struct ConcentrationShares {
 /// returning `None` when `n < 5` or total sum `<= 0` to prevent illusory concentration on tiny samples (`DEC-017`).
 #[must_use]
 pub fn compute_concentration_shares_ppm(values_cents: &[i64]) -> Option<ConcentrationShares> {
+    compute_concentration_shares_ppm_with_params(values_cents, &CapitalPolicyParams::default())
+}
+
+/// Versioned-policy variant of [`compute_concentration_shares_ppm`].
+#[must_use]
+pub fn compute_concentration_shares_ppm_with_params(
+    values_cents: &[i64],
+    params: &CapitalPolicyParams,
+) -> Option<ConcentrationShares> {
     let positives: Vec<i64> = values_cents.iter().copied().filter(|&v| v > 0).collect();
-    if positives.len() < MIN_CONTRACTS_FOR_CONCENTRATION {
+    if positives.len() < params.min_contracts_for_concentration.max(1) {
         return None;
     }
     let mut sorted = positives;
@@ -129,20 +139,36 @@ pub fn effective_high_value_silence_cents(
     municipal_loa_authorized_cents: Option<i64>,
     population: Option<i64>,
 ) -> (i64, &'static str) {
+    effective_high_value_silence_cents_with_params(
+        municipal_loa_authorized_cents,
+        population,
+        &CapitalPolicyParams::default(),
+    )
+}
+
+/// Versioned-policy variant of [`effective_high_value_silence_cents`].
+#[must_use]
+pub fn effective_high_value_silence_cents_with_params(
+    municipal_loa_authorized_cents: Option<i64>,
+    population: Option<i64>,
+    params: &CapitalPolicyParams,
+) -> (i64, &'static str) {
+    let min_silence = params.min_high_value_silence_cents.max(1);
+    let max_silence = params.high_value_silence_cents.max(min_silence);
     if let Some(loa) = municipal_loa_authorized_cents.filter(|&v| v > 0) {
-        let scaled = (loa / 200).clamp(MIN_HIGH_VALUE_SILENCE_CENTS, HIGH_VALUE_SILENCE_CENTS);
+        let scaled = (loa / 200).clamp(min_silence, max_silence);
         (scaled, "loa_0_5pct_clamped")
     } else if let Some(pop) = population.filter(|&v| v > 0) {
         let band = if pop < 20_000 {
-            10_000_000
+            10_000_000_i64.clamp(min_silence, max_silence)
         } else if pop < 100_000 {
-            25_000_000
+            25_000_000_i64.clamp(min_silence, max_silence)
         } else {
-            HIGH_VALUE_SILENCE_CENTS
+            max_silence
         };
         (band, "ibge_population_band")
     } else {
-        (HIGH_VALUE_SILENCE_CENTS, "national_default_500k")
+        (max_silence, "national_default_500k")
     }
 }
 
@@ -240,6 +266,23 @@ pub fn evaluate_contract_audit_with_reopen(
     disbursement: PaidDisbursementState,
     s3star_reopened: bool,
 ) -> ContractAuditResult {
+    evaluate_contract_audit_with_params(
+        input,
+        silence_threshold_cents,
+        disbursement,
+        s3star_reopened,
+        &CapitalPolicyParams::default(),
+    )
+}
+
+/// Versioned-policy variant of [`evaluate_contract_audit_with_reopen`].
+pub fn evaluate_contract_audit_with_params(
+    input: ContractAuditInput,
+    silence_threshold_cents: i64,
+    disbursement: PaidDisbursementState,
+    s3star_reopened: bool,
+    params: &CapitalPolicyParams,
+) -> ContractAuditResult {
     let total_cents = input
         .initial_value_cents
         .saturating_add(input.amendments_value_cents);
@@ -256,8 +299,8 @@ pub fn evaluate_contract_audit_with_reopen(
 
     let mut reasons = Vec::new();
     let paid_known = disbursement == PaidDisbursementState::Measured;
-    let high_flow = (paid_known && paid_ratio_ppm >= HIGH_PAID_RATIO_PPM)
-        || amendment_ratio_ppm >= HIGH_AMENDMENT_RATIO_PPM;
+    let high_flow = (paid_known && paid_ratio_ppm >= params.high_paid_ratio_ppm)
+        || amendment_ratio_ppm >= params.high_amendment_ratio_ppm;
     let corroborated_cluster = input.corroborated_signals >= 2 && input.affected_facilities >= 2;
 
     if high_flow && (input.corroborated_signals >= 2 || input.affected_facilities >= 2) {
@@ -556,10 +599,19 @@ pub fn evaluate_clientelism_risk_with_thresholds(
 /// Evaluates clientelism risk using canonical thresholds ([`HIGH_ELECTORAL_HHI_10000`], [`HIGH_DISCRETIONARY_AMENDMENT_RCL_PPM`]).
 #[must_use]
 pub fn evaluate_clientelism_risk(input: ClientelismRiskInput) -> ClientelismRiskAssessment {
+    evaluate_clientelism_risk_with_params(input, &CapitalPolicyParams::default())
+}
+
+/// Versioned-policy variant of [`evaluate_clientelism_risk`].
+#[must_use]
+pub fn evaluate_clientelism_risk_with_params(
+    input: ClientelismRiskInput,
+    params: &CapitalPolicyParams,
+) -> ClientelismRiskAssessment {
     evaluate_clientelism_risk_with_thresholds(
         input,
-        HIGH_ELECTORAL_HHI_10000,
-        HIGH_DISCRETIONARY_AMENDMENT_RCL_PPM,
+        params.high_electoral_hhi_10000,
+        params.high_discretionary_amendment_rcl_ppm,
     )
 }
 
@@ -597,6 +649,18 @@ pub struct ConsortiumHubCapture {
 pub fn evaluate_consortium_hub_capture(
     member_allocations_cents: &[i64],
 ) -> Option<ConsortiumHubCapture> {
+    evaluate_consortium_hub_capture_with_params(
+        member_allocations_cents,
+        &CapitalPolicyParams::default(),
+    )
+}
+
+/// Versioned-policy variant of [`evaluate_consortium_hub_capture`].
+#[must_use]
+pub fn evaluate_consortium_hub_capture_with_params(
+    member_allocations_cents: &[i64],
+    params: &CapitalPolicyParams,
+) -> Option<ConsortiumHubCapture> {
     if member_allocations_cents.len() < 2 {
         return None;
     }
@@ -621,7 +685,7 @@ pub fn evaluate_consortium_hub_capture(
         hub_captured_cents: max_member,
         consortium_total_cents: i64::try_from(total).unwrap_or(i64::MAX),
         hub_capture_ratio_ppm: ratio_ppm,
-        hub_capture_alert: ratio_ppm >= HUB_CAPTURE_ALERT_PPM,
+        hub_capture_alert: ratio_ppm >= params.hub_capture_alert_ppm,
     })
 }
 
@@ -671,6 +735,17 @@ pub const fn should_trigger_regulator_parallel_gate(
         || sla_days > REGULATOR_PARALLEL_GATE_SLA_DAYS
 }
 
+/// Versioned-policy variant of [`should_trigger_regulator_parallel_gate`].
+#[must_use]
+pub const fn should_trigger_regulator_parallel_gate_with_params(
+    s3_divergences: i64,
+    sla_days: i64,
+    params: &CapitalPolicyParams,
+) -> bool {
+    s3_divergences >= params.regulator_parallel_gate_min_s3_divergences
+        || sla_days > params.regulator_parallel_gate_sla_days
+}
+
 fn clamped_ratio_ppm(num: i64, den: i64) -> i64 {
     if den <= 0 || num <= 0 {
         return 0;
@@ -683,6 +758,15 @@ fn clamped_ratio_ppm(num: i64, den: i64) -> i64 {
 #[must_use]
 pub fn compute_regulatory_inertia_metrics(
     input: RegulatoryInertiaInput,
+) -> RegulatoryInertiaMetrics {
+    compute_regulatory_inertia_metrics_with_params(input, &CapitalPolicyParams::default())
+}
+
+/// Versioned-policy variant of [`compute_regulatory_inertia_metrics`].
+#[must_use]
+pub fn compute_regulatory_inertia_metrics_with_params(
+    input: RegulatoryInertiaInput,
+    params: &CapitalPolicyParams,
 ) -> RegulatoryInertiaMetrics {
     let protelatory_response_ppm = if input.total_responses > 0 {
         CoddValue::Known(clamped_ratio_ppm(
@@ -708,9 +792,10 @@ pub fn compute_regulatory_inertia_metrics(
     } else {
         CoddValue::Inapplicable
     };
-    let parallel_gate_triggered = should_trigger_regulator_parallel_gate(
+    let parallel_gate_triggered = should_trigger_regulator_parallel_gate_with_params(
         input.regulator_s3_divergences,
         input.max_response_sla_days,
+        params,
     );
 
     RegulatoryInertiaMetrics {
