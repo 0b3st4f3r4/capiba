@@ -1215,8 +1215,9 @@ pub async fn sync_lakehouse_from_db_with_embedder(
     let mut ind_updated_at_by_tid_year: BTreeMap<(String, i32), String> = BTreeMap::new();
     // Estritamente municípios (`t.level == "municipality"`), deduplicado por `territory_id` (`@cross-verifier` P1-3).
     let mut uf_saneamento_by_year: HashMap<(String, i32), BTreeMap<String, i64>> = HashMap::new();
-    let mut uf_mun_pop_mort_by_year: HashMap<(String, i32, String), (Option<i64>, Option<i64>)> =
-        HashMap::new();
+    type UfMunPopMortKey = (String, i32, String);
+    type PopMortPair = (Option<i64>, Option<i64>);
+    let mut uf_mun_pop_mort_by_year: HashMap<UfMunPopMortKey, PopMortPair> = HashMap::new();
     let mut latest_pop_by_tid: HashMap<String, (i32, i64)> = HashMap::new();
     for r in raw_ind_rows {
         let tid = r.get_string(0)?;
@@ -1819,7 +1820,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
 
             let small_births = live_births_n.is_some_and(|b| b < 100);
             let infant_mortality_smoothed_x100 = if small_births {
-                mort_rows_asof.sort_by(|a, b| b.2.cmp(&a.2));
+                mort_rows_asof.sort_by_key(|a| std::cmp::Reverse(a.2));
                 let series =
                     capiba_store::official_index::extract_mortality_multiyear_series(&mort_rows_asof);
                 let peer_prior = if series.len() >= 3 {
@@ -1955,7 +1956,6 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                     measured_zero_sources,
                     inapplicable_sources,
                     capacity_constrained_gaps,
-                    ..OfficialOutcomeInput::default()
                 },
                 &cir_ctx,
             );

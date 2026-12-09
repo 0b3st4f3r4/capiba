@@ -400,7 +400,7 @@ async fn ensure_s2_durable_tables(db: &CivicSqlDb) -> StoreResult<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 async fn get_urgent_delivery_status_db(
     db: &CivicSqlDb,
     seq: i64,
@@ -1157,14 +1157,14 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
                 metrics
                     .dtn_shed_total
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            } else if any_peer_still_pending && now_epoch < bundle.expiry_epoch {
-                if let Err(err) = dtn_queue.enqueue(bundle, now_epoch)
-                    && matches!(err, CrdtError::CapacityFull)
-                {
-                    metrics
-                        .dtn_shed_total
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
+            } else if any_peer_still_pending
+                && now_epoch < bundle.expiry_epoch
+                && let Err(err) = dtn_queue.enqueue(bundle, now_epoch)
+                && matches!(err, CrdtError::CapacityFull)
+            {
+                metrics
+                    .dtn_shed_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -1656,7 +1656,7 @@ mod tests {
         let reject_seq10_srv = Arc::clone(&reject_seq10);
         let delivered_seqs = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
         let delivered_seqs_srv = Arc::clone(&delivered_seqs);
-        let pull_events = vec![ev1.clone(), ev2_poison.clone(), ev3.clone()];
+        let pull_events = [ev1.clone(), ev2_poison.clone(), ev3.clone()];
 
         let app = Router::new()
             .route(

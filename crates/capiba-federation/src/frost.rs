@@ -1600,11 +1600,13 @@ mod tests {
     fn shared_nonce_backend_prevents_cross_replica_replay_and_supports_round1_to_round2_handoff() {
         use std::sync::Mutex;
 
+        type PendingNonceEntry = (String, String, u64, String);
+
         #[derive(Default)]
         struct MemSharedBackend {
             consumed: Mutex<BTreeSet<String>>,
             highest: Mutex<BTreeMap<(String, String, u16), u64>>,
-            pending: Mutex<BTreeMap<(String, u16), (String, String, u64, String)>>,
+            pending: Mutex<BTreeMap<(String, u16), PendingNonceEntry>>,
         }
 
         impl SharedNonceBackend for MemSharedBackend {

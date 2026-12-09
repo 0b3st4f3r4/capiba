@@ -424,6 +424,7 @@ impl RegionalAttestation {
 
     /// Domain-separated canonical payload binding explicit validity timestamps `(issued_ts, expires_ts)`.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn signing_payload_with_window(
         dkg_epoch: u64,
         frost_identifier: u16,
@@ -1566,11 +1567,14 @@ fn register_sybil_records(
     Ok(())
 }
 
+type AsnPopOwnerEntry = (u16, Option<String>);
+type AsnPopSeenMap = BTreeMap<(String, Option<String>), AsnPopOwnerEntry>;
+
 fn register_asn_sybil_records(
     records: &[SybilAffiliationRecord],
     owner_frost_id: u16,
     cnpj_root_8: Option<&str>,
-    seen_map: &mut BTreeMap<(String, Option<String>), (u16, Option<String>)>,
+    seen_map: &mut AsnPopSeenMap,
 ) -> Result<(), FederationError> {
     for rec in records {
         if let Some((asn, pop_opt)) = rec.normalized_asn_in_window()? {

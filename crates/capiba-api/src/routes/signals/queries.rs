@@ -1195,7 +1195,7 @@ fn build_dispatch_pack_canonical_envelope(
 /// Independently verifies the full-envelope PQC/Ed25519 signature of a `dispatch-pack`,
 /// rejecting partial tampering in `oficio_markdown`, `legal_packs`, `contextual_evidence_pack`,
 /// `structural_load`, `top_legislators`, dispatch targets, or metadata.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(all(test, feature = "sqlite")), allow(dead_code))]
 pub fn verify_dispatch_pack_envelope(pack: &Value, pk_info: &HybridPublicKeyInfo) -> bool {
     let Some(signal_id) = pack.get("signal_id").and_then(Value::as_str) else {
         return false;

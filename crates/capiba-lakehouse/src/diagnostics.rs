@@ -648,7 +648,7 @@ pub fn compute_threshold_bunching(contracts: &[ContractDiagnosticInput]) -> Thre
         .enumerate()
         .map(|(i, e)| (i, e.e_value_ppm))
         .collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.1));
     let rhs = i128::try_from(NATIONAL_MUNICIPALITY_UNIVERSE)
         .unwrap_or(5_571)
         .saturating_mul(i128::from(SCALE))

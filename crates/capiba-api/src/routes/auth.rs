@@ -1090,7 +1090,7 @@ pub async fn auto_city_location_handler(
     }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use std::path::PathBuf;
 

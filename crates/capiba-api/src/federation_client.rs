@@ -818,10 +818,7 @@ impl FederationHttpClient {
         }
 
         r1_ok.sort_by_key(|(p, _)| p.guardian_id);
-        let (selected, effective_subs): (
-            Vec<(FederationPeerEndpoint, FrostRound1Response)>,
-            Vec<(u16, u16)>,
-        ) = if let Some(q) = quota_ctx {
+        let (selected, effective_subs): R1QuotaSelection = if let Some(q) = quota_ctx {
             select_quota_compliant_r1_quorum(
                 &q.quota_committee,
                 r1_ok,
@@ -1109,6 +1106,11 @@ fn derive_effective_substitutions(
     subs
 }
 
+pub(crate) type R1QuotaSelection = (
+    Vec<(FederationPeerEndpoint, FrostRound1Response)>,
+    Vec<(u16, u16)>,
+);
+
 /// Selects a §8.2 quota-compliant subset from `r1_ok` (across >= 4/5 macroregions, >= 7/12
 /// civil/interior, >= 2/3 or 3/3 minority classes, and intra-macroregion alternate substitutions)
 /// BEFORE any Round-2 signing shares or `SPENT_UCANS` are requested.
@@ -1117,7 +1119,7 @@ pub(crate) fn select_quota_compliant_r1_quorum(
     r1_ok: Vec<(FederationPeerEndpoint, FrostRound1Response)>,
     declared_subs: &[(u16, u16)],
     checkpoint_kind: CheckpointGovernanceKind,
-) -> StoreResult<(Vec<(FederationPeerEndpoint, FrostRound1Response)>, Vec<(u16, u16)>)> {
+) -> StoreResult<R1QuotaSelection> {
     let threshold = usize::from(committee.threshold);
     if r1_ok.len() < threshold {
         return Err(StoreError::Conflict(format!(

@@ -64,7 +64,7 @@ const fn eq_ascii_ignore_case(a: &str, b: &str) -> bool {
     }
     let mut i = 0;
     while i < ab.len() {
-        if ab[i].to_ascii_lowercase() != bb[i].to_ascii_lowercase() {
+        if !ab[i].eq_ignore_ascii_case(&bb[i]) {
             return false;
         }
         i += 1;

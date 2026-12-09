@@ -9,8 +9,9 @@ use rand::RngCore;
 #[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 #[cfg(feature = "sqlite")]
-use serde_json::{Value, json};
+use serde_json::json;
 #[cfg(feature = "sqlite")]
 use uuid::Uuid;
 
@@ -248,18 +249,16 @@ pub fn verify_stored_vault_author_signature(
         );
     }
 
-    if !blinded {
-        if let Some(nonce) = sealing_nonce {
-            return verify_vault_sealing_signature(
-                sealing_pubkey_hex,
-                sealing_signature_hex,
-                evidence_sha256,
-                territory_id,
-                category,
-                nonce,
-                protective_mode,
-            );
-        }
+    if !blinded && let Some(nonce) = sealing_nonce {
+        return verify_vault_sealing_signature(
+            sealing_pubkey_hex,
+            sealing_signature_hex,
+            evidence_sha256,
+            territory_id,
+            category,
+            nonce,
+            protective_mode,
+        );
     }
     true
 }

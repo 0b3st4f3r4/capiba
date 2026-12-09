@@ -252,7 +252,7 @@ mod tests {
         assert_ne!(root_3, root_4_dup, "odd leaf must not be duplicated");
 
         // [A] must NOT collide with [A, A]
-        let root_1 = compute_merkle_root(&[a.clone()]).expect("1");
+        let root_1 = compute_merkle_root(core::slice::from_ref(&a)).expect("1");
         let root_2_dup = compute_merkle_root(&[a.clone(), a.clone()]).expect("2");
         assert_ne!(root_1, root_2_dup);
 
@@ -261,7 +261,7 @@ mod tests {
         let root_ab = compute_merkle_root(&[a, b]).expect("ab");
         let forged_single_leaf_bytes = decode_hex_32(&root_ab).expect("hex32");
         assert_ne!(
-            compute_merkle_root(&[root_ab.clone()]).expect("single"),
+            compute_merkle_root(core::slice::from_ref(&root_ab)).expect("single"),
             root_ab
         );
         // Verify exact RFC6962-style 0x00 / 0x01 construction for single leaf

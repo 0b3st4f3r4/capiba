@@ -745,7 +745,7 @@ async fn pg_register_citizen_account_only(
     let stored_email = email_norm.as_deref().map(|v| enc_str("email", v));
     let stored_cep = cep_norm.as_deref().map(|v| enc_str("cep", v));
     let stored_nb = enc_str("address_neighborhood", &canonical_nb);
-    let stored_city = enc_str("address_city", &city);
+    let stored_city = enc_str("address_city", city);
     let stored_uf = enc_str("address_state", &uf);
     let stored_role = exposure.role.as_deref().map(|v| enc_str("public_exposure_role", v));
     let stored_org = exposure.org.as_deref().map(|v| enc_str("public_exposure_org", v));

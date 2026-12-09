@@ -5,7 +5,9 @@ use capiba_core::cpf::{
     RawCpf, hash_address, hash_email, mask_email, normalize_and_validate_email, normalize_cep,
     normalize_pt_ascii,
 };
-use capiba_core::sha256::{ct_eq, hmac_sha256, sha256_hex};
+use capiba_core::sha256::{ct_eq, hmac_sha256};
+#[cfg(feature = "sqlite")]
+use capiba_core::sha256::sha256_hex;
 use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
 #[cfg(feature = "sqlite")]
@@ -190,6 +192,7 @@ pub fn decrypt_identity_pii_value(
     Ok(s)
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn maybe_encrypt_pii(
     key: Option<&[u8; 32]>,
     account_id: &str,
@@ -202,6 +205,7 @@ pub(crate) fn maybe_encrypt_pii(
     }
 }
 
+#[cfg(feature = "sqlite")]
 pub(crate) fn maybe_encrypt_pii_opt(
     key: Option<&[u8; 32]>,
     account_id: &str,

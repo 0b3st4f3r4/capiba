@@ -236,7 +236,7 @@ pub(crate) fn select_infodengue_targets_with_omitted_db(
 }
 
 /// Seleciona os municípios mais ativos/populosos até `limit`, opcionalmente filtrados por UF.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(all(test, feature = "sqlite")), allow(dead_code))]
 pub(crate) fn select_infodengue_targets_db(
     db: &CivicSqlDb,
     uf_filter: Option<&str>,

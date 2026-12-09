@@ -74,6 +74,7 @@ fn contract_subject_nullifier_scope_deduplicates_across_signals() {
     );
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn fase0_osc_ed25519_retract_3rd_party_dossier_sumula227_and_safe_channel_quota() {
     use axum::body::Body;

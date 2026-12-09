@@ -89,17 +89,21 @@ fn repair_double_encoded_utf8_mojibake(s: &str) -> String {
 /// Decodifica bytes em UTF-8 (incluindo UTF-16 BOM e reparo de mojibake UTF-8/CP1252)
 /// ou Windows-1252/ISO-8859-1 sem perda silenciosa de acentos PT-BR.
 pub fn decode_latin1_or_utf8(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 && (bytes.len() - 2) % 2 == 0 {
+    if bytes.starts_with(&[0xFF, 0xFE]) && (bytes.len() - 2).is_multiple_of(2) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         return String::from_utf16_lossy(&units);
     }
-    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 && (bytes.len() - 2) % 2 == 0 {
+    if bytes.starts_with(&[0xFE, 0xFF]) && (bytes.len() - 2).is_multiple_of(2) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         return String::from_utf16_lossy(&units);
     }
