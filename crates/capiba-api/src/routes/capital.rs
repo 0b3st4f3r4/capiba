@@ -1263,29 +1263,28 @@ pub async fn record_stewardship_accounting_handler(
         body.cumulative_funder_cents.unwrap_or(0),
         body.annual_budget_cents.unwrap_or(0),
     );
-    if state.identity_store.is_some() {
-        authorize_operator_or_citizen_async(
-            &state,
-            &headers,
-            !state.operator_public_keys_hex.is_empty(),
-            body.nonce.as_deref(),
-            body.signature_hex.as_deref(),
-            "stewardship-accounting",
-            auth_msg.as_bytes(),
-        )
-        .await?;
-    } else if !has_operator_headers(&headers)
-        || verify_operator_headers_async(
-            &state,
-            &headers,
-            body.nonce.as_deref(),
-            body.signature_hex.as_deref(),
-            "stewardship-accounting",
-            auth_msg.as_bytes(),
-        )
-        .await?
-        .is_none()
+    if verify_operator_headers_async(
+        &state,
+        &headers,
+        body.nonce.as_deref(),
+        body.signature_hex.as_deref(),
+        "stewardship-accounting",
+        auth_msg.as_bytes(),
+    )
+    .await?
+    .is_none()
     {
+        if state.identity_store.is_some() {
+            let token = extract_session_token(&headers);
+            let _acc = require_citizen_async(&state, token.as_deref()).await?;
+            return Err(StoreError::Auth {
+                status: 403,
+                message: String::from(
+                    "Operação restrita a operador autorizado (assinatura Ed25519 x-capiba-operator-sig obrigatória; fallback cidadão proibido).",
+                ),
+            }
+            .into());
+        }
         return Err(StoreError::Auth {
             status: 401,
             message: String::from("Assinatura de operador obrigatória nesta configuração de nó."),
@@ -1409,10 +1408,10 @@ pub async fn record_stewardship_accounting_handler(
             ledger_budget
         }
         (Some(ledger_budget), None) => ledger_budget,
-        (None, Some(decl_budget)) => decl_budget,
-        (None, None) => {
-            return Err(StoreError::BadRequest(String::from(
-                "annual_budget_cents obrigatório quando ainda não há orçamento ancorado no audit_ledger para o exercício.",
+        (None, _) => {
+            return Err(StoreError::BadRequest(format!(
+                "Cláusula Pétrea I: orçamento anual não ancorado no audit_ledger para o exercício {} (exige evento prévio 'stewardship_budget_approved' no ledger; autodeclaração inicial de annual_budget_cents é proibida).",
+                body.fiscal_year
             ))
             .into());
         }
@@ -1503,7 +1502,9 @@ mod tests {
         let static_dir = tmp.join("static");
         let web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
 
-        let state = AppState::new(
+        let op_sk = ed25519_dalek::SigningKey::from_bytes(&[41u8; 32]);
+        let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+        let mut state = AppState::new(
             db_path.clone(),
             static_dir,
             web_dir,
@@ -1522,7 +1523,8 @@ mod tests {
             )
             .expect("seed contractor");
         }
-        let app = crate::create_router(state);
+        // App with empty operator_public_keys_hex MUST still reject citizen fallback (403)!
+        let app_no_op = crate::create_router(state.clone());
         let reg_req = Request::builder()
             .method(Method::POST)
             .uri("/api/auth/register")
@@ -1541,7 +1543,7 @@ mod tests {
                 .to_string(),
             ))
             .expect("reg req");
-        let reg_resp = app.clone().oneshot(reg_req).await.expect("reg");
+        let reg_resp = app_no_op.clone().oneshot(reg_req).await.expect("reg");
         assert_eq!(reg_resp.status(), StatusCode::CREATED);
         let reg_bytes = to_bytes(reg_resp.into_body(), 1024 * 1024)
             .await
@@ -1552,15 +1554,60 @@ mod tests {
             .expect("access_token")
             .to_owned();
 
+        let cit_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/stewardship/accounting")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(
+                serde_json::json!({
+                    "funder_hash_hex": sha256_hex(b"osc-matriz-0001"),
+                    "funder_label": "Observatorio Social Independente",
+                    "cnpj_root_8": "99887766",
+                    "funder_kind": "osc",
+                    "fiscal_year": 2026,
+                    "contribution_cents": 30_000_000,
+                    "annual_budget_cents": 1_000_000_000,
+                    "purpose": "Tentativa cidadão sem operador"
+                })
+                .to_string(),
+            ))
+            .expect("cit req");
+        let cit_resp = app_no_op.oneshot(cit_req).await.expect("cit oneshot");
+        assert_eq!(
+            cit_resp.status(),
+            StatusCode::FORBIDDEN,
+            "citizen fallback must be forbidden even when operator_public_keys_hex is empty"
+        );
+
+        state.operator_public_keys_hex = vec![op_pk_hex.clone()];
+        let app = crate::create_router(state.clone());
+        let nonce_seq = std::sync::atomic::AtomicU64::new(1);
+
         let post_steward = |payload: serde_json::Value| {
             let app = app.clone();
-            let token = token.clone();
+            let op_sk = op_sk.clone();
+            let op_pk_hex = op_pk_hex.clone();
+            let n = nonce_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             async move {
+                use ed25519_dalek::Signer as _;
+                let nonce = format!("steward-op-{n}");
+                let auth_msg = format!(
+                    "capiba:stewardship-accounting:v1|{}|{}|{}|{}|{}",
+                    payload["funder_hash_hex"].as_str().unwrap_or(""),
+                    payload["fiscal_year"].as_i64().unwrap_or(0),
+                    payload["contribution_cents"].as_i64().unwrap_or(0),
+                    payload["cumulative_funder_cents"].as_i64().unwrap_or(0),
+                    payload["annual_budget_cents"].as_i64().unwrap_or(0),
+                );
+                let sig = hex::encode(op_sk.sign(auth_msg.as_bytes()).to_bytes());
                 let req = Request::builder()
                     .method(Method::POST)
                     .uri("/api/stewardship/accounting")
                     .header("content-type", "application/json")
-                    .header("authorization", format!("Bearer {token}"))
+                    .header("x-capiba-operator-pubkey", &op_pk_hex)
+                    .header("x-capiba-operator-sig", &sig)
+                    .header("x-capiba-nonce", &nonce)
                     .body(Body::from(payload.to_string()))
                     .expect("req");
                 let resp = app.oneshot(req).await.expect("oneshot");
@@ -1570,6 +1617,35 @@ mod tests {
                 (status, val)
             }
         };
+
+        // 0. Before `stewardship_budget_approved` exists in audit_ledger, self-declaring annual_budget_cents MUST be rejected (400)!
+        let (st_no_budget, _) = post_steward(serde_json::json!({
+            "funder_hash_hex": sha256_hex(b"osc-matriz-0001"),
+            "funder_label": "Observatorio Social Independente",
+            "cnpj_root_8": "99887766",
+            "funder_kind": "osc",
+            "fiscal_year": 2026,
+            "contribution_cents": 30_000_000,
+            "annual_budget_cents": 1_000_000_000,
+            "purpose": "Autodeclaracao inicial sem evento stewardship_budget_approved"
+        }))
+        .await;
+        assert_eq!(st_no_budget, StatusCode::BAD_REQUEST);
+
+        // Anchor annual budget in audit_ledger via `stewardship_budget_approved`
+        state
+            .oltp
+            .append_event(
+                "stewardship_budget_approved",
+                "stewardship:2026:budget",
+                &serde_json::json!({
+                    "fiscal_year": 2026,
+                    "annual_budget_cents": 1_000_000_000_i64,
+                }),
+                None,
+            )
+            .await
+            .expect("seed stewardship_budget_approved");
 
         // 1. Filial 0001 contributes 30M of 1B (3%)
         let (st1, res1) = post_steward(serde_json::json!({

@@ -13,7 +13,10 @@
 
 global:
   persistence:
-    enabled: false
+    enabled: true
+    accessModes:
+      - ReadWriteMany
+    size: 5Gi
 
   database:
     backend: "postgres"
@@ -28,6 +31,8 @@ global:
     sharedAnchorStoreBackend: "postgres"
 
   env:
+    capibaEnv: "production"
+    identityAtRestEncrypted: "1"
     custodyPath: "/app/data/capiba_custody.redb"
     merkleAnchorPath: "/app/data/merkle_anchors.jsonl"
     hstsEnabled: "true"

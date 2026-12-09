@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, HashMap};
 use capiba_core::reputation::{
     AxisBand, LoaFunctionExecution, MODERATE_OUTCOMES_THRESHOLD_PPM, OfficialOutcomeInput,
     OfficialOutcomeScore, PNE_IDEB_ANOS_FINAIS_TARGET_X10, PNE_IDEB_ANOS_INICIAIS_TARGET_X10,
-    SCALE, STRONG_OUTCOMES_THRESHOLD_PPM, adaptive_uncertainty_half_width_ppm,
-    compute_loa_material_floor, compute_official_outcome_index, evaluate_triad_bands,
+    SCALE, STRONG_OUTCOMES_THRESHOLD_PPM, SusCirHospitalContext,
+    adaptive_uncertainty_half_width_ppm, compute_loa_material_floor,
+    compute_official_outcome_index_with_cir, evaluate_triad_bands,
 };
 #[cfg(feature = "sqlite")]
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
@@ -1120,8 +1121,16 @@ fn build_fiscal_solvency(
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn assemble_official_outcome_bundle(
     inputs: OfficialBundleInputs,
+) -> OfficialOutcomeBundle {
+    assemble_official_outcome_bundle_with_cir(inputs, &SusCirHospitalContext::default())
+}
+
+pub(crate) fn assemble_official_outcome_bundle_with_cir(
+    inputs: OfficialBundleInputs,
+    cir_ctx: &SusCirHospitalContext,
 ) -> OfficialOutcomeBundle {
     let raw = &inputs.raw_indicators;
     let raw_val = |k: &str| raw.get(k).map(|r| r.value_x10000);
@@ -1384,7 +1393,11 @@ pub(crate) fn assemble_official_outcome_bundle(
         inapplicable_sources: inputs.prov.inapplicable_sources,
     };
 
-    let score = compute_official_outcome_index(&core_input);
+    let mut effective_cir_ctx = *cir_ctx;
+    if effective_cir_ctx.population_total.is_none() {
+        effective_cir_ctx.population_total = pop_total;
+    }
+    let score = compute_official_outcome_index_with_cir(&core_input, &effective_cir_ctx);
     let territorial_equity = build_territorial_equity_context(raw);
     let epistemic_blind_spot = enrich_blind_spot_with_equity(
         build_epistemic_blind_spot_from_counts(
@@ -1750,6 +1763,140 @@ pub(crate) fn load_all_uf_mortality_peers_sqlite(
 }
 
 #[cfg(feature = "sqlite")]
+pub(crate) fn load_sus_cir_hospital_context_sqlite(
+    conn: &Connection,
+    municipality_tid: &str,
+    pop_total: Option<i64>,
+) -> StoreResult<SusCirHospitalContext> {
+    let tables_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'table' AND name IN ('territory_meshes', 'territory_memberships')",
+        [],
+        |r| r.get(0),
+    )?;
+    if tables_count < 2 {
+        return Ok(SusCirHospitalContext {
+            population_total: pop_total,
+            sus_cir_pactuated: false,
+            cir_sus_beds_per_1k_x100: None,
+        });
+    }
+
+    let mut grp_stmt = conn.prepare(
+        "SELECT DISTINCT m.mesh_id, m.parent_territory_id
+         FROM territory_memberships m
+         JOIN territory_meshes tm ON tm.mesh_id = m.mesh_id
+         WHERE m.child_territory_id = ?1
+           AND (tm.mesh_id = 'sus_cir' OR tm.mesh_kind = 'sus_cir')
+           AND (m.valid_to IS NULL OR m.valid_to = '')
+         ORDER BY m.mesh_id ASC, m.parent_territory_id ASC",
+    )?;
+    let groups: Vec<(String, String)> = grp_stmt
+        .query_map([municipality_tid], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if groups.is_empty() {
+        return Ok(SusCirHospitalContext {
+            population_total: pop_total,
+            sus_cir_pactuated: false,
+            cir_sus_beds_per_1k_x100: None,
+        });
+    }
+
+    let codd_filter = if crate::territory_repo::sqlite_territory_indicators_has_codd_tag(conn) {
+        " AND COALESCE(codd_tag, 0) = 0"
+    } else {
+        ""
+    };
+    let latest_metric_sql = format!(
+        "SELECT metric_value_x10000
+         FROM territory_indicators
+         WHERE territory_id = ?1 AND metric_key = ?2{codd_filter}
+         ORDER BY reference_year DESC, updated_at DESC, id DESC
+         LIMIT 1"
+    );
+    let mut metric_stmt = conn.prepare(&latest_metric_sql)?;
+    let mut members_stmt = conn.prepare(
+        "SELECT DISTINCT child_territory_id
+         FROM territory_memberships
+         WHERE mesh_id = ?1 AND parent_territory_id = ?2
+           AND (valid_to IS NULL OR valid_to = '')",
+    )?;
+
+    let mut best_cir_beds_per_1k_x100: Option<i64> = None;
+    for (mesh_id, parent_tid) in &groups {
+        let member_ids: Vec<String> = members_stmt
+            .query_map(params![mesh_id, parent_tid], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut total_cir_pop: i128 = 0;
+        let mut total_cir_beds: i128 = 0;
+        let mut other_members_with_beds: usize = 0;
+
+        for mid in &member_ids {
+            let m_pop = metric_stmt
+                .query_row(params![mid, "populacao_total"], |r| r.get::<_, i64>(0))
+                .optional()?
+                .map(|v| (v + 5_000) / 10_000)
+                .filter(|&p| p >= 100);
+            if let Some(p) = m_pop {
+                total_cir_pop += i128::from(p);
+            }
+
+            let m_beds = metric_stmt
+                .query_row(params![mid, "cnes_leitos_sus"], |r| r.get::<_, i64>(0))
+                .optional()?
+                .or(
+                    metric_stmt
+                        .query_row(params![mid, "leitos_sus"], |r| r.get::<_, i64>(0))
+                        .optional()?,
+                )
+                .map(|v| (v + 5_000) / 10_000)
+                .filter(|&b| b >= 0);
+            if let Some(b) = m_beds {
+                total_cir_beds += i128::from(b);
+                if mid != municipality_tid {
+                    other_members_with_beds += 1;
+                }
+            }
+        }
+
+        let group_rate = if other_members_with_beds > 0 && total_cir_pop > 0 {
+            i64::try_from((total_cir_beds * 100_000) / total_cir_pop).ok()
+        } else {
+            let parent_beds = metric_stmt
+                .query_row(params![parent_tid, "cnes_leitos_sus"], |r| r.get::<_, i64>(0))
+                .optional()?
+                .or(
+                    metric_stmt
+                        .query_row(params![parent_tid, "leitos_sus"], |r| r.get::<_, i64>(0))
+                        .optional()?,
+                )
+                .map(|v| (v + 5_000) / 10_000)
+                .filter(|&b| b >= 0);
+            let parent_pop = metric_stmt
+                .query_row(params![parent_tid, "populacao_total"], |r| r.get::<_, i64>(0))
+                .optional()?
+                .map(|v| (v + 5_000) / 10_000)
+                .filter(|&p| p >= 100);
+            match (parent_beds, parent_pop.map(i128::from).or((total_cir_pop > 0).then_some(total_cir_pop))) {
+                (Some(b), Some(p)) if p > 0 => i64::try_from((i128::from(b) * 100_000) / p).ok(),
+                _ => None,
+            }
+        };
+
+        if let Some(r) = group_rate {
+            best_cir_beds_per_1k_x100 = Some(best_cir_beds_per_1k_x100.map_or(r, |prev| prev.max(r)));
+        }
+    }
+
+    Ok(SusCirHospitalContext {
+        population_total: pop_total,
+        sus_cir_pactuated: true,
+        cir_sus_beds_per_1k_x100: best_cir_beds_per_1k_x100,
+    })
+}
+
+#[cfg(feature = "sqlite")]
 pub(crate) fn compute_official_outcome_bundle(
     conn: &Connection,
     territory_id: &str,
@@ -1892,24 +2039,29 @@ pub(crate) fn compute_official_outcome_bundle_with_peers(
         None
     };
 
-    Ok(assemble_official_outcome_bundle(OfficialBundleInputs {
-        raw_indicators,
-        loa,
-        amendments_latest_fy,
-        amendments_allocated_cents,
-        prov,
-        prov_by_source,
-        cnes_count,
-        school_count,
-        cultural_count,
-        blind_spot_signals_count: signals_count,
-        blind_spot_facilities_count: facilities_count,
-        blind_spot_pop_total_x10000: pop_total_x10000,
-        blind_spot_axis_b_ingested: axis_b_ingested,
-        blind_spot_axis_b_truncated: axis_b_truncated,
-        mortality_multiyear_series,
-        peer_prior_infant_mortality_x100,
-    }))
+    let cir_ctx = load_sus_cir_hospital_context_sqlite(conn, &prov_and_loa_tid, target_pop)?;
+
+    Ok(assemble_official_outcome_bundle_with_cir(
+        OfficialBundleInputs {
+            raw_indicators,
+            loa,
+            amendments_latest_fy,
+            amendments_allocated_cents,
+            prov,
+            prov_by_source,
+            cnes_count,
+            school_count,
+            cultural_count,
+            blind_spot_signals_count: signals_count,
+            blind_spot_facilities_count: facilities_count,
+            blind_spot_pop_total_x10000: pop_total_x10000,
+            blind_spot_axis_b_ingested: axis_b_ingested,
+            blind_spot_axis_b_truncated: axis_b_truncated,
+            mortality_multiyear_series,
+            peer_prior_infant_mortality_x100,
+        },
+        &cir_ctx,
+    ))
 }
 
 #[cfg(feature = "sqlite")]
@@ -2547,5 +2699,44 @@ mod tests {
         });
         // audited_ok = 3 - 1 = 2; prov_denom = 3 + 2 = 5 -> 40.0%, NOT 100%!
         assert_eq!(bundle.index.indicators.official_provenance_coverage_pct, Some(40.0));
+    }
+
+    #[test]
+    fn small_municipality_lt_20k_with_zero_local_beds_hydrates_sus_cir_context() {
+        let conn = Connection::open_in_memory().expect("mem sqlite");
+        crate::db::init_schema(&conn).expect("init schema");
+        conn.execute_batch(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+                ('br', NULL, 'country', 'Brasil', '76', '2026-01-01T00:00:00Z'),
+                ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
+                ('br-pe-small-cir', 'br-pe', 'municipality', 'Ingazeira', '2607109', '2026-01-01T00:00:00Z'),
+                ('br-pe-polo-cir', 'br-pe', 'municipality', 'Afogados da Ingazeira', '2600104', '2026-01-01T00:00:00Z'),
+                ('cir-pe-10', NULL, 'health_region', 'X GERES - Afogados', '26010', '2026-01-01T00:00:00Z');
+             INSERT INTO territory_meshes (mesh_id, mesh_kind, vintage_year, valid_from, is_exact_partition, source_name, created_at) VALUES
+                ('sus_cir', 'sus_cir', 2025, '2025-01-01', 0, 'DATASUS CIR', '2026-01-01T00:00:00Z');
+             INSERT INTO territory_memberships (mesh_id, parent_territory_id, child_territory_id, valid_from) VALUES
+                ('sus_cir', 'cir-pe-10', 'br-pe-small-cir', '2025-01-01'),
+                ('sus_cir', 'cir-pe-10', 'br-pe-polo-cir', '2025-01-01');
+             INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                ('br-pe-small-cir', 'populacao_total', 50000000, 'hab', 2024, 'IBGE', '2026-01-01T00:00:00Z'),
+                ('br-pe-small-cir', 'cnes_leitos_sus', 0, 'leitos', 2025, 'CNES', '2026-01-01T00:00:00Z'),
+                ('br-pe-small-cir', 'saneamento_adequado_pct', 850000, '%', 2024, 'SNIS', '2026-01-01T00:00:00Z'),
+                ('br-pe-polo-cir', 'populacao_total', 350000000, 'hab', 2024, 'IBGE', '2026-01-01T00:00:00Z'),
+                ('br-pe-polo-cir', 'cnes_leitos_sus', 1000000, 'leitos', 2025, 'CNES', '2026-01-01T00:00:00Z');",
+        )
+        .expect("seed sus_cir");
+
+        let idx = evaluate_official_outcome_index(&conn, Some("br-pe-small-cir"))
+            .expect("eval ok")
+            .expect("eval some");
+        assert!(
+            !idx.critical_vital_alert,
+            "<20k hab with 0 local beds covered by pactuated sus_cir (100 beds / 40k pop = 2.50/1k) must NOT trigger critical vital collapse"
+        );
+        assert!(
+            idx.s_vital_ppm.is_some_and(|v| v >= 800_000),
+            "expected healthy regionalized vital score, got {:?}",
+            idx.s_vital_ppm
+        );
     }
 }

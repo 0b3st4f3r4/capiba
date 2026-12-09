@@ -44,6 +44,7 @@ use crate::federation_sync_repo::{
 use crate::geo_repo::{CatalogCityMatch, DeviceLocationResolution, LocationVerification};
 use crate::ledger_repo::{
     CheckpointProofBundle, IncrementalLedgerVerification, LedgerCheckpointOut, LedgerEntryOut,
+    MerkleAnchorLogOut,
 };
 use crate::notifications_repo::AlgedonicNotificationsFeedOut;
 use crate::official_index::OfficialOutcomeIndexOut;
@@ -624,6 +625,30 @@ pub trait LedgerStorePort: Send + Sync {
         expires_at: &'a str,
         outbox_ctx: Option<&'a OutboxSignerContext>,
     ) -> BoxFuture<'a, StoreResult<bool>>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn consume_frost_nonce<'a>(
+        &'a self,
+        nonce_consumption_id_hex: &'a str,
+        ceremony_id_hex: Option<&'a str>,
+        assembly_id_hex: &'a str,
+        ucan_cid_hex: &'a str,
+        attempt: u64,
+        guardian_id: u16,
+    ) -> BoxFuture<'a, StoreResult<bool>>;
+
+    fn record_merkle_anchor<'a>(
+        &'a self,
+        checkpoint_id: i64,
+        anchor_backend: &'a str,
+        external_anchor_ref: Option<&'a str>,
+        payload_json: &'a str,
+    ) -> BoxFuture<'a, StoreResult<MerkleAnchorLogOut>>;
+
+    fn list_merkle_anchors<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<MerkleAnchorLogOut>>>;
 }
 
 pub trait CapitalStorePort: Send + Sync {

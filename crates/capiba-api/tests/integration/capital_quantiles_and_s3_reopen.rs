@@ -209,7 +209,7 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
         "cap-q-seed",
     )
     .expect("state");
-    let app = create_router(state);
+    let app = create_router(state.clone());
 
     // 1. GET /api/capital/contracts (default array) preserves compatibility and exposes CAP-44-3, CAP-44-5, CAP-44-1
     let (st, arr_val) = send(
@@ -487,7 +487,8 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
         "forensic pack PQC hybrid signature must verify"
     );
 
-    // 9. EVO-A05: Stewardship accounting enforces <= 5% single-funder cap (Clausula Petrea I)
+    // 9. EVO-A05: Stewardship accounting enforces <= 5% single-funder cap (Clausula Petrea I),
+    //    strict operator Ed25519 auth (no citizen fallback), and audit_ledger-anchored annual budget
     let funder_hash = sha256_hex(b"funder-associacao-recife-01");
     let (st_anon, _) = send(
         &app,
@@ -507,7 +508,7 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
     .await;
     assert_eq!(st_anon, StatusCode::UNAUTHORIZED, "anonymous stewardship write must fail 401");
 
-    let (st_exact, res_exact) = send(
+    let (st_cit, _) = send(
         &app,
         Method::POST,
         "/api/stewardship/accounting",
@@ -519,8 +520,93 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
             "contribution_cents": 50_000_000,
             "cumulative_funder_cents": 50_000_000,
             "annual_budget_cents": 1_000_000_000,
-            "purpose": "Custeio de auditoria independente dentro do limite de 5%"
+            "purpose": "Tentativa cidadao sem assinatura de operador"
         })),
+    )
+    .await;
+    assert_eq!(st_cit, StatusCode::FORBIDDEN, "citizen fallback must fail 403 even with empty operator keys");
+
+    let op_sk = SigningKey::from_bytes(&[73u8; 32]);
+    let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+    let mut op_state = state.clone();
+    op_state.operator_public_keys_hex = vec![op_pk_hex.clone()];
+    let op_app = create_router(op_state);
+
+    let post_op_steward = |payload: Value, nonce: &str| {
+        let op_app = op_app.clone();
+        let op_sk = op_sk.clone();
+        let op_pk_hex = op_pk_hex.clone();
+        let nonce = nonce.to_owned();
+        async move {
+            let auth_msg = format!(
+                "capiba:stewardship-accounting:v1|{}|{}|{}|{}|{}",
+                payload["funder_hash_hex"].as_str().unwrap_or(""),
+                payload["fiscal_year"].as_i64().unwrap_or(0),
+                payload["contribution_cents"].as_i64().unwrap_or(0),
+                payload["cumulative_funder_cents"].as_i64().unwrap_or(0),
+                payload["annual_budget_cents"].as_i64().unwrap_or(0),
+            );
+            let sig = hex::encode(op_sk.sign(auth_msg.as_bytes()).to_bytes());
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/stewardship/accounting")
+                .header("content-type", "application/json")
+                .header("x-capiba-operator-pubkey", &op_pk_hex)
+                .header("x-capiba-operator-sig", &sig)
+                .header("x-capiba-nonce", &nonce)
+                .body(Body::from(payload.to_string()))
+                .expect("req");
+            let resp = op_app.oneshot(req).await.expect("oneshot");
+            let st = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("bytes");
+            let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (st, val)
+        }
+    };
+
+    // Without prior `stewardship_budget_approved` in audit_ledger, self-declaring annual_budget_cents MUST fail 400!
+    let (st_unanchored, _) = post_op_steward(
+        json!({
+            "funder_hash_hex": funder_hash,
+            "funder_label": "Fundo Civico Comunitario A",
+            "fiscal_year": 2026,
+            "contribution_cents": 50_000_000,
+            "cumulative_funder_cents": 50_000_000,
+            "annual_budget_cents": 1_000_000_000,
+            "purpose": "Sem evento stewardship_budget_approved"
+        }),
+        "steward-unanchored-1",
+    )
+    .await;
+    assert_eq!(st_unanchored, StatusCode::BAD_REQUEST);
+
+    state
+        .oltp
+        .append_event(
+            "stewardship_budget_approved",
+            "stewardship:2026:budget",
+            &json!({
+                "fiscal_year": 2026,
+                "annual_budget_cents": 1_000_000_000_i64,
+            }),
+            None,
+        )
+        .await
+        .expect("seed stewardship_budget_approved");
+
+    let (st_exact, res_exact) = post_op_steward(
+        json!({
+            "funder_hash_hex": funder_hash,
+            "funder_label": "Fundo Civico Comunitario A",
+            "fiscal_year": 2026,
+            "contribution_cents": 50_000_000,
+            "cumulative_funder_cents": 50_000_000,
+            "annual_budget_cents": 1_000_000_000,
+            "purpose": "Custeio de auditoria independente dentro do limite de 5%"
+        }),
+        "steward-exact-1",
     )
     .await;
     assert_eq!(st_exact, StatusCode::CREATED, "exact 5% cap failed: {res_exact}");
@@ -534,12 +620,8 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
             .expect("count audit_ledger")
     };
 
-    let (st_over, res_over) = send(
-        &app,
-        Method::POST,
-        "/api/stewardship/accounting",
-        Some(&tok1),
-        Some(json!({
+    let (st_over, res_over) = post_op_steward(
+        json!({
             "funder_hash_hex": funder_hash,
             "funder_label": "Fundo Civico Comunitario A",
             "fiscal_year": 2026,
@@ -547,7 +629,8 @@ async fn capital_quantiles_linkage_mixed_basis_and_s3_reopen_e2e() {
             "cumulative_funder_cents": 50_000_001,
             "annual_budget_cents": 1_000_000_000,
             "purpose": "Excedente de 1 centavo acima da Clausula Petrea I"
-        })),
+        }),
+        "steward-over-1",
     )
     .await;
     assert_eq!(st_over, StatusCode::BAD_REQUEST, "over 5% cap must return 400: {res_over}");

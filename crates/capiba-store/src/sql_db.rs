@@ -997,6 +997,15 @@ impl CivicSqlDb {
     }
 
     #[cfg(feature = "sqlite")]
+    pub fn open_identity_sqlite(path: &Path) -> StoreResult<Self> {
+        let conn = crate::db::open_identity_connection(path)?;
+        Ok(Self::Sqlite {
+            conn: Arc::new(Mutex::new(conn)),
+            read_only: false,
+        })
+    }
+
+    #[cfg(feature = "sqlite")]
     pub fn open_sqlite_readonly(path: &Path) -> StoreResult<Self> {
         let conn = open_readonly_connection(path)?;
         Ok(Self::Sqlite {

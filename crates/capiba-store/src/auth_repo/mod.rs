@@ -5,8 +5,7 @@ use capiba_core::cpf::{
     RawCpf, hash_address, hash_email, mask_email, normalize_and_validate_email, normalize_cep,
     normalize_pt_ascii,
 };
-#[cfg(feature = "sqlite")]
-use capiba_core::sha256::sha256_hex;
+use capiba_core::sha256::{ct_eq, hmac_sha256, sha256_hex};
 use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
 #[cfg(feature = "sqlite")]
@@ -15,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(feature = "sqlite")]
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::env_file::{EnvSource, get_env_var};
 use crate::error::{StoreError, StoreResult};
@@ -40,6 +40,332 @@ pub const GOVBR_STATE_TTL_SECS: i64 = 600;
 pub const GOVBR_PENDING_TTL_SECS: i64 = 900;
 pub const DEFAULT_LGPD_CONSENT_VERSION: &str = "lgpd-v1-2026";
 pub const IDENTITY_CHALLENGE_TTL_GRACE_SECS: i64 = 3600;
+pub const IDENTITY_AT_REST_PREFIX: &str = "capiba_id_enc:v1:";
+
+/// Derives a segregated 32-byte key for application-level authenticated encryption
+/// of PII fields at rest in `capiba_identity.db` / PostgreSQL `identity` vault.
+#[must_use]
+pub fn derive_identity_at_rest_key(secret: &str) -> [u8; 32] {
+    hmac_sha256(secret.trim().as_bytes(), b"capiba:identity-at-rest:v1")
+}
+
+/// Reads optional `CAPIBA_IDENTITY_AT_REST_KEY` from process/`EnvSource` configuration.
+#[must_use]
+pub fn identity_at_rest_key_from_env() -> Option<[u8; 32]> {
+    get_env_var("CAPIBA_IDENTITY_AT_REST_KEY")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(|s| derive_identity_at_rest_key(&s))
+}
+
+/// Encrypts a single PII string using Encrypt-then-MAC (24-byte random nonce, HMAC-SHA256
+/// keystream + domain-separated HMAC-SHA256 authentication tag bound to `aad_context`).
+#[must_use]
+pub fn encrypt_identity_pii_value(key: &[u8; 32], aad_context: &str, plaintext: &str) -> String {
+    if plaintext.starts_with(IDENTITY_AT_REST_PREFIX) {
+        return plaintext.to_owned();
+    }
+    let mut nonce = [0_u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+
+    let pt_bytes = plaintext.as_bytes();
+    let mut ciphertext = Vec::with_capacity(pt_bytes.len());
+    let mut counter: u32 = 0;
+    for chunk in pt_bytes.chunks(32) {
+        let mut ks_input = Vec::with_capacity(28 + 24 + 4);
+        ks_input.extend_from_slice(b"capiba:id-at-rest-stream:v1");
+        ks_input.extend_from_slice(&nonce);
+        ks_input.extend_from_slice(&counter.to_le_bytes());
+        let mut block = hmac_sha256(key, &ks_input);
+        for (i, b) in chunk.iter().enumerate() {
+            ciphertext.push(*b ^ block[i]);
+        }
+        block.zeroize();
+        counter = counter.saturating_add(1);
+    }
+
+    let mut mac_input = Vec::with_capacity(25 + aad_context.len() + 1 + 24 + ciphertext.len());
+    mac_input.extend_from_slice(b"capiba:id-at-rest-mac:v1");
+    mac_input.extend_from_slice(aad_context.as_bytes());
+    mac_input.push(0x00);
+    mac_input.extend_from_slice(&nonce);
+    mac_input.extend_from_slice(&ciphertext);
+    let tag = hmac_sha256(key, &mac_input);
+
+    let out = format!(
+        "{IDENTITY_AT_REST_PREFIX}{}:{}:{}",
+        hex::encode(nonce),
+        hex::encode(&ciphertext),
+        hex::encode(tag)
+    );
+    nonce.zeroize();
+    ciphertext.zeroize();
+    out
+}
+
+/// Decrypts and authenticates an at-rest PII string produced by [`encrypt_identity_pii_value`].
+/// Legacy/dev plaintext strings without the `capiba_id_enc:v1:` prefix pass through unchanged.
+pub fn decrypt_identity_pii_value(
+    key: Option<&[u8; 32]>,
+    aad_context: &str,
+    stored: &str,
+) -> StoreResult<String> {
+    let Some(rest) = stored.strip_prefix(IDENTITY_AT_REST_PREFIX) else {
+        return Ok(stored.to_owned());
+    };
+    let Some(k) = key else {
+        return Err(StoreError::Auth {
+            status: 500,
+            message: String::from(
+                "CAPIBA_IDENTITY_AT_REST_KEY obrigatória para decifrar dados pessoais protegidos em repouso.",
+            ),
+        });
+    };
+    let mut parts = rest.split(':');
+    let (Some(nonce_hex), Some(ct_hex), Some(tag_hex), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(StoreError::Crypto(String::from(
+            "Envelope cifrado de identidade malformado.",
+        )));
+    };
+    let mut nonce = hex::decode(nonce_hex).map_err(|_| {
+        StoreError::Crypto(String::from("Nonce hex inválido em registro de identidade."))
+    })?;
+    if nonce.len() != 24 {
+        nonce.zeroize();
+        return Err(StoreError::Crypto(String::from(
+            "Tamanho de nonce inválido em registro de identidade.",
+        )));
+    }
+    let mut ciphertext = hex::decode(ct_hex).map_err(|_| {
+        StoreError::Crypto(String::from("Ciphertext hex inválido em registro de identidade."))
+    })?;
+    let tag = hex::decode(tag_hex).map_err(|_| {
+        StoreError::Crypto(String::from("Tag hex inválida em registro de identidade."))
+    })?;
+    if tag.len() != 32 {
+        nonce.zeroize();
+        ciphertext.zeroize();
+        return Err(StoreError::Crypto(String::from(
+            "Tag HMAC inválida em registro de identidade.",
+        )));
+    }
+
+    let mut mac_input = Vec::with_capacity(25 + aad_context.len() + 1 + 24 + ciphertext.len());
+    mac_input.extend_from_slice(b"capiba:id-at-rest-mac:v1");
+    mac_input.extend_from_slice(aad_context.as_bytes());
+    mac_input.push(0x00);
+    mac_input.extend_from_slice(&nonce);
+    mac_input.extend_from_slice(&ciphertext);
+    let expected_tag = hmac_sha256(k, &mac_input);
+    if !ct_eq(&tag, &expected_tag) {
+        nonce.zeroize();
+        ciphertext.zeroize();
+        return Err(StoreError::Crypto(String::from(
+            "Falha de integridade/autenticação ao decifrar campo PII de identidade.",
+        )));
+    }
+
+    let mut plaintext = Vec::with_capacity(ciphertext.len());
+    let mut counter: u32 = 0;
+    for chunk in ciphertext.chunks(32) {
+        let mut ks_input = Vec::with_capacity(28 + 24 + 4);
+        ks_input.extend_from_slice(b"capiba:id-at-rest-stream:v1");
+        ks_input.extend_from_slice(&nonce);
+        ks_input.extend_from_slice(&counter.to_le_bytes());
+        let mut block = hmac_sha256(k, &ks_input);
+        for (i, b) in chunk.iter().enumerate() {
+            plaintext.push(*b ^ block[i]);
+        }
+        block.zeroize();
+        counter = counter.saturating_add(1);
+    }
+    nonce.zeroize();
+    ciphertext.zeroize();
+
+    let s = String::from_utf8(plaintext).map_err(|_| {
+        StoreError::Crypto(String::from("UTF-8 inválido após decifragem PII de identidade."))
+    })?;
+    Ok(s)
+}
+
+pub(crate) fn maybe_encrypt_pii(
+    key: Option<&[u8; 32]>,
+    account_id: &str,
+    col: &str,
+    val: &str,
+) -> String {
+    match key {
+        Some(k) => encrypt_identity_pii_value(k, &format!("citizen_accounts:{account_id}:{col}"), val),
+        None => val.to_owned(),
+    }
+}
+
+pub(crate) fn maybe_encrypt_pii_opt(
+    key: Option<&[u8; 32]>,
+    account_id: &str,
+    col: &str,
+    val: Option<&str>,
+) -> Option<String> {
+    val.map(|v| maybe_encrypt_pii(key, account_id, col, v))
+}
+
+/// Decrypts encrypted PII fields on a [`CitizenAccount`] in place.
+pub fn decrypt_citizen_account_pii(
+    account: &mut CitizenAccount,
+    key: Option<&[u8; 32]>,
+) -> StoreResult<()> {
+    let id = account.id.clone();
+    account.display_name = decrypt_identity_pii_value(
+        key,
+        &format!("citizen_accounts:{id}:display_name"),
+        &account.display_name,
+    )?;
+    if let Some(ref em) = account.email {
+        account.email = Some(decrypt_identity_pii_value(
+            key,
+            &format!("citizen_accounts:{id}:email"),
+            em,
+        )?);
+    }
+    if let Some(ref c) = account.cep {
+        account.cep = Some(decrypt_identity_pii_value(
+            key,
+            &format!("citizen_accounts:{id}:cep"),
+            c,
+        )?);
+    }
+    account.address_neighborhood = decrypt_identity_pii_value(
+        key,
+        &format!("citizen_accounts:{id}:address_neighborhood"),
+        &account.address_neighborhood,
+    )?;
+    account.address_city = decrypt_identity_pii_value(
+        key,
+        &format!("citizen_accounts:{id}:address_city"),
+        &account.address_city,
+    )?;
+    account.address_state = decrypt_identity_pii_value(
+        key,
+        &format!("citizen_accounts:{id}:address_state"),
+        &account.address_state,
+    )?;
+    if let Some(ref role) = account.public_exposure_role {
+        account.public_exposure_role = Some(decrypt_identity_pii_value(
+            key,
+            &format!("citizen_accounts:{id}:public_exposure_role"),
+            role,
+        )?);
+    }
+    if let Some(ref org) = account.public_exposure_org {
+        account.public_exposure_org = Some(decrypt_identity_pii_value(
+            key,
+            &format!("citizen_accounts:{id}:public_exposure_org"),
+            org,
+        )?);
+    }
+    Ok(())
+}
+
+/// Decrypts encrypted PII (`cep`) on a [`TemporaryStayOut`] in place.
+pub fn decrypt_temporary_stay_pii(
+    stay: &mut TemporaryStayOut,
+    account_id: &str,
+    key: Option<&[u8; 32]>,
+) -> StoreResult<()> {
+    if let Some(ref c) = stay.cep {
+        stay.cep = Some(decrypt_identity_pii_value(
+            key,
+            &format!("citizen_temporary_stays:{account_id}:{}:cep", stay.id),
+            c,
+        )?);
+    }
+    Ok(())
+}
+
+/// Idempotently encrypts any unencrypted PII columns for `account_id` in SQLite.
+#[cfg(feature = "sqlite")]
+pub fn encrypt_citizen_account_pii_in_sqlite(
+    conn: &Connection,
+    account_id: &str,
+    key: &[u8; 32],
+) -> StoreResult<()> {
+    let acc_opt: Option<CitizenAccount> = conn
+        .query_row(
+            "SELECT * FROM citizen_accounts WHERE id = ?1",
+            [account_id],
+            row_to_account,
+        )
+        .optional()?;
+    let Some(acc) = acc_opt else {
+        return Ok(());
+    };
+    let enc_name = encrypt_identity_pii_value(
+        key,
+        &format!("citizen_accounts:{account_id}:display_name"),
+        &acc.display_name,
+    );
+    let enc_email = acc.email.as_deref().map(|v| {
+        encrypt_identity_pii_value(key, &format!("citizen_accounts:{account_id}:email"), v)
+    });
+    let enc_cep = acc.cep.as_deref().map(|v| {
+        encrypt_identity_pii_value(key, &format!("citizen_accounts:{account_id}:cep"), v)
+    });
+    let enc_nb = encrypt_identity_pii_value(
+        key,
+        &format!("citizen_accounts:{account_id}:address_neighborhood"),
+        &acc.address_neighborhood,
+    );
+    let enc_city = encrypt_identity_pii_value(
+        key,
+        &format!("citizen_accounts:{account_id}:address_city"),
+        &acc.address_city,
+    );
+    let enc_state = encrypt_identity_pii_value(
+        key,
+        &format!("citizen_accounts:{account_id}:address_state"),
+        &acc.address_state,
+    );
+    let enc_role = acc.public_exposure_role.as_deref().map(|v| {
+        encrypt_identity_pii_value(
+            key,
+            &format!("citizen_accounts:{account_id}:public_exposure_role"),
+            v,
+        )
+    });
+    let enc_org = acc.public_exposure_org.as_deref().map(|v| {
+        encrypt_identity_pii_value(
+            key,
+            &format!("citizen_accounts:{account_id}:public_exposure_org"),
+            v,
+        )
+    });
+    conn.execute(
+        "UPDATE citizen_accounts
+         SET display_name = ?1,
+             email = ?2,
+             cep = ?3,
+             address_neighborhood = ?4,
+             address_city = ?5,
+             address_state = ?6,
+             public_exposure_role = ?7,
+             public_exposure_org = ?8
+         WHERE id = ?9",
+        params![
+            enc_name,
+            enc_email,
+            enc_cep,
+            enc_nb,
+            enc_city,
+            enc_state,
+            enc_role,
+            enc_org,
+            account_id
+        ],
+    )?;
+    Ok(())
+}
 
 pub(crate) fn normalize_lgpd_consent_version(raw: Option<&str>) -> StoreResult<String> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -629,6 +955,24 @@ pub fn register_citizen_account_only(
     input: RegisterCitizenInput,
     secret_salt: &str,
 ) -> StoreResult<CitizenAccount> {
+    let key = identity_at_rest_key_from_env();
+    register_citizen_account_only_with_at_rest_key(
+        id_conn,
+        pub_conn,
+        input,
+        secret_salt,
+        key.as_ref(),
+    )
+}
+
+#[cfg(feature = "sqlite")]
+pub fn register_citizen_account_only_with_at_rest_key(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    input: RegisterCitizenInput,
+    secret_salt: &str,
+    at_rest_key: Option<&[u8; 32]>,
+) -> StoreResult<CitizenAccount> {
     // RawCpf is opaque: validates mod-11 check digits and must never be logged or serialized!
     let raw_cpf = RawCpf::parse(&input.cpf_raw)?;
     let cpf_hash = derive_cpf_lookup_argon2id(&raw_cpf, secret_salt)?;
@@ -794,6 +1138,25 @@ pub fn register_citizen_account_only(
         input.address_state.trim().to_uppercase()
     };
 
+    let stored_name = maybe_encrypt_pii(at_rest_key, &account_id, "display_name", clean_name);
+    let stored_email = maybe_encrypt_pii_opt(at_rest_key, &account_id, "email", email_norm.as_deref());
+    let stored_cep = maybe_encrypt_pii_opt(at_rest_key, &account_id, "cep", cep_norm.as_deref());
+    let stored_nb = maybe_encrypt_pii(at_rest_key, &account_id, "address_neighborhood", &canonical_nb);
+    let stored_city = maybe_encrypt_pii(at_rest_key, &account_id, "address_city", city);
+    let stored_uf = maybe_encrypt_pii(at_rest_key, &account_id, "address_state", &uf);
+    let stored_role = maybe_encrypt_pii_opt(
+        at_rest_key,
+        &account_id,
+        "public_exposure_role",
+        exposure.role.as_deref(),
+    );
+    let stored_org = maybe_encrypt_pii_opt(
+        at_rest_key,
+        &account_id,
+        "public_exposure_org",
+        exposure.org.as_deref(),
+    );
+
     id_conn.execute(
         "INSERT INTO citizen_accounts (
             id, cpf_hash, cpf_masked, display_name,
@@ -809,24 +1172,24 @@ pub fn register_citizen_account_only(
             account_id,
             cpf_hash,
             cpf_masked.as_str(),
-            clean_name,
-            email_norm,
+            stored_name,
+            stored_email,
             email_hash_opt,
             email_masked_opt,
             i64::from(two_fa_enabled),
             pw_hash,
             input.housing_status,
-            cep_norm,
-            canonical_nb,
-            city,
-            uf,
+            stored_cep,
+            stored_nb,
+            stored_city,
+            stored_uf,
             addr_hash,
             input.reference_facility_id,
             home_territory_id,
             home_rpa_id,
             exposure.status,
-            exposure.role,
-            exposure.org,
+            stored_role,
+            stored_org,
             exposure.relationship,
             consent_version,
             now_str,
@@ -835,11 +1198,12 @@ pub fn register_citizen_account_only(
         ],
     )?;
 
-    let account = id_conn.query_row(
+    let mut account = id_conn.query_row(
         "SELECT * FROM citizen_accounts WHERE id = ?1",
         [&account_id],
         row_to_account,
     )?;
+    decrypt_citizen_account_pii(&mut account, at_rest_key)?;
     Ok(account)
 }
 
@@ -850,7 +1214,25 @@ pub fn register_citizen(
     input: RegisterCitizenInput,
     secret_salt: &str,
 ) -> StoreResult<(CitizenAccount, String, String)> {
-    let account = register_citizen_account_only(id_conn, pub_conn, input, secret_salt)?;
+    let key = identity_at_rest_key_from_env();
+    register_citizen_with_at_rest_key(id_conn, pub_conn, input, secret_salt, key.as_ref())
+}
+
+#[cfg(feature = "sqlite")]
+pub fn register_citizen_with_at_rest_key(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    input: RegisterCitizenInput,
+    secret_salt: &str,
+    at_rest_key: Option<&[u8; 32]>,
+) -> StoreResult<(CitizenAccount, String, String)> {
+    let account = register_citizen_account_only_with_at_rest_key(
+        id_conn,
+        pub_conn,
+        input,
+        secret_salt,
+        at_rest_key,
+    )?;
     let (token, expires_at) = create_session(id_conn, &account.id)?;
     Ok((account, token, expires_at))
 }
@@ -861,6 +1243,24 @@ pub fn verify_citizen_credentials(
     identifier_raw: &str,
     password: &str,
     secret_salt: &str,
+) -> StoreResult<CitizenAccount> {
+    let key = identity_at_rest_key_from_env();
+    verify_citizen_credentials_with_at_rest_key(
+        id_conn,
+        identifier_raw,
+        password,
+        secret_salt,
+        key.as_ref(),
+    )
+}
+
+#[cfg(feature = "sqlite")]
+pub fn verify_citizen_credentials_with_at_rest_key(
+    id_conn: &Connection,
+    identifier_raw: &str,
+    password: &str,
+    secret_salt: &str,
+    at_rest_key: Option<&[u8; 32]>,
 ) -> StoreResult<CitizenAccount> {
     let trimmed_id = identifier_raw.trim();
     if trimmed_id.contains('@') {
@@ -873,7 +1273,7 @@ pub fn verify_citizen_credentials(
                 |r| Ok((row_to_account(r)?, r.get::<_, String>("password_hash")?)),
             )
             .optional()?;
-        let Some((account, stored_pw)) = row else {
+        let Some((mut account, stored_pw)) = row else {
             let _ = verify_password_argon2id(password, DUMMY_ARGON2ID_HASH);
             return Err(StoreError::Auth {
                 status: 401,
@@ -886,6 +1286,7 @@ pub fn verify_citizen_credentials(
                 message: String::from("CPF/e-mail ou senha inválidos."),
             });
         }
+        decrypt_citizen_account_pii(&mut account, at_rest_key)?;
         return Ok(account);
     }
 
@@ -913,7 +1314,7 @@ pub fn verify_citizen_credentials(
         matched_legacy = row.is_some();
     }
 
-    let Some((account, stored_pw)) = row else {
+    let Some((mut account, stored_pw)) = row else {
         // Mitigate timing oracle by running a dummy Argon2id verification when CPF does not exist.
         let _ = verify_password_argon2id(password, DUMMY_ARGON2ID_HASH);
         return Err(StoreError::Auth {
@@ -936,6 +1337,7 @@ pub fn verify_citizen_credentials(
         )?;
     }
 
+    decrypt_citizen_account_pii(&mut account, at_rest_key)?;
     Ok(account)
 }
 
@@ -956,12 +1358,22 @@ pub fn get_citizen_by_token(
     id_conn: &Connection,
     raw_token: &str,
 ) -> StoreResult<Option<CitizenAccount>> {
+    let key = identity_at_rest_key_from_env();
+    get_citizen_by_token_with_at_rest_key(id_conn, raw_token, key.as_ref())
+}
+
+#[cfg(feature = "sqlite")]
+pub fn get_citizen_by_token_with_at_rest_key(
+    id_conn: &Connection,
+    raw_token: &str,
+    at_rest_key: Option<&[u8; 32]>,
+) -> StoreResult<Option<CitizenAccount>> {
     if raw_token.is_empty() {
         return Ok(None);
     }
     let now_str = utc_now_iso();
     let token_hash = sha256_hex(raw_token.as_bytes());
-    let acc = id_conn
+    let mut acc = id_conn
         .query_row(
             "SELECT ca.*
              FROM citizen_sessions cs
@@ -971,6 +1383,9 @@ pub fn get_citizen_by_token(
             row_to_account,
         )
         .optional()?;
+    if let Some(ref mut account) = acc {
+        decrypt_citizen_account_pii(account, at_rest_key)?;
+    }
     Ok(acc)
 }
 
@@ -993,6 +1408,31 @@ pub fn create_temporary_stay(
     stay_reason: &str,
     cep: Option<&str>,
     duration_days: i64,
+) -> StoreResult<TemporaryStayOut> {
+    let key = identity_at_rest_key_from_env();
+    create_temporary_stay_with_at_rest_key(
+        id_conn,
+        pub_conn,
+        account_id,
+        territory_id,
+        stay_reason,
+        cep,
+        duration_days,
+        key.as_ref(),
+    )
+}
+
+#[cfg(feature = "sqlite")]
+#[allow(clippy::too_many_arguments)]
+pub fn create_temporary_stay_with_at_rest_key(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    account_id: &str,
+    territory_id: &str,
+    stay_reason: &str,
+    cep: Option<&str>,
+    duration_days: i64,
+    at_rest_key: Option<&[u8; 32]>,
 ) -> StoreResult<TemporaryStayOut> {
     if !matches!(
         stay_reason,
@@ -1042,6 +1482,14 @@ pub fn create_temporary_stay(
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
     let stay_id = Uuid::new_v4().to_string();
+    let stored_cep = cep_norm.as_deref().map(|c| match at_rest_key {
+        Some(k) => encrypt_identity_pii_value(
+            k,
+            &format!("citizen_temporary_stays:{account_id}:{stay_id}:cep"),
+            c,
+        ),
+        None => c.to_owned(),
+    });
 
     id_conn.execute(
         "INSERT INTO citizen_temporary_stays (
@@ -1054,7 +1502,7 @@ pub fn create_temporary_stay(
             territory_id,
             rpa_id,
             stay_reason,
-            cep_norm,
+            stored_cep,
             now_str,
             expires_at,
             now_str
@@ -1080,6 +1528,17 @@ pub fn list_active_temporary_stays(
     pub_conn: &Connection,
     account_id: &str,
 ) -> StoreResult<Vec<TemporaryStayOut>> {
+    let key = identity_at_rest_key_from_env();
+    list_active_temporary_stays_with_at_rest_key(id_conn, pub_conn, account_id, key.as_ref())
+}
+
+#[cfg(feature = "sqlite")]
+pub fn list_active_temporary_stays_with_at_rest_key(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    account_id: &str,
+    at_rest_key: Option<&[u8; 32]>,
+) -> StoreResult<Vec<TemporaryStayOut>> {
     let now_str = utc_now_iso();
     let mut stmt = id_conn.prepare(
         "SELECT id, territory_id, rpa_id, stay_reason,
@@ -1104,6 +1563,7 @@ pub fn list_active_temporary_stays(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     for row in &mut rows {
+        decrypt_temporary_stay_pii(row, account_id, at_rest_key)?;
         row.territory_name = pub_conn
             .query_row(
                 "SELECT name FROM territories WHERE id = ?1",
@@ -1238,6 +1698,28 @@ pub fn update_citizen_profile(
     secret_salt: &str,
     policy: ProfileUpdatePolicy,
 ) -> StoreResult<(CitizenAccount, ProfileUpdateQuota)> {
+    let key = identity_at_rest_key_from_env();
+    update_citizen_profile_with_at_rest_key(
+        id_conn,
+        pub_conn,
+        account_id,
+        input,
+        secret_salt,
+        policy,
+        key.as_ref(),
+    )
+}
+
+#[cfg(feature = "sqlite")]
+pub fn update_citizen_profile_with_at_rest_key(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    account_id: &str,
+    input: UpdateCitizenProfileInput,
+    secret_salt: &str,
+    policy: ProfileUpdatePolicy,
+    at_rest_key: Option<&[u8; 32]>,
+) -> StoreResult<(CitizenAccount, ProfileUpdateQuota)> {
     let row: Option<(CitizenAccount, String, Option<String>)> = id_conn
         .query_row(
             "SELECT * FROM citizen_accounts WHERE id = ?1",
@@ -1251,12 +1733,13 @@ pub fn update_citizen_profile(
             },
         )
         .optional()?;
-    let Some((current, current_pw_hash, current_addr_hash)) = row else {
+    let Some((mut current, current_pw_hash, current_addr_hash)) = row else {
         return Err(StoreError::Auth {
             status: 404,
             message: String::from("Conta cidadã não encontrada."),
         });
     };
+    decrypt_citizen_account_pii(&mut current, at_rest_key)?;
 
     let mut changed_fields: Vec<&'static str> = Vec::new();
 
@@ -1601,6 +2084,27 @@ pub fn update_citizen_profile(
         });
     }
 
+    let stored_name = maybe_encrypt_pii(at_rest_key, account_id, "display_name", &next_name);
+    let stored_email =
+        maybe_encrypt_pii_opt(at_rest_key, account_id, "email", next_email.as_deref());
+    let stored_cep = maybe_encrypt_pii_opt(at_rest_key, account_id, "cep", next_cep.as_deref());
+    let stored_nb =
+        maybe_encrypt_pii(at_rest_key, account_id, "address_neighborhood", &next_nb);
+    let stored_city = maybe_encrypt_pii(at_rest_key, account_id, "address_city", &next_city);
+    let stored_uf = maybe_encrypt_pii(at_rest_key, account_id, "address_state", &next_uf);
+    let stored_role = maybe_encrypt_pii_opt(
+        at_rest_key,
+        account_id,
+        "public_exposure_role",
+        next_exposure.role.as_deref(),
+    );
+    let stored_org = maybe_encrypt_pii_opt(
+        at_rest_key,
+        account_id,
+        "public_exposure_org",
+        next_exposure.org.as_deref(),
+    );
+
     id_conn.execute(
         "UPDATE citizen_accounts
          SET display_name = ?1,
@@ -1629,25 +2133,25 @@ pub fn update_citizen_profile(
              updated_at = ?24
          WHERE id = ?25",
         params![
-            next_name,
-            next_email,
+            stored_name,
+            stored_email,
             next_email_hash,
             next_email_masked,
             i64::from(next_email_verified),
             i64::from(next_two_factor),
             next_pw_hash,
             next_housing,
-            next_cep,
-            next_nb,
-            next_city,
-            next_uf,
+            stored_cep,
+            stored_nb,
+            stored_city,
+            stored_uf,
             next_addr_hash,
             next_ref_fac,
             next_home_terr,
             next_home_rpa,
             next_exposure.status,
-            next_exposure.role,
-            next_exposure.org,
+            stored_role,
+            stored_org,
             next_exposure.relationship,
             next_consent_version,
             next_consent_accepted_at,
@@ -1665,11 +2169,12 @@ pub fn update_citizen_profile(
         params![update_id, account_id, fields_json, now_str],
     )?;
 
-    let updated_account = id_conn.query_row(
+    let mut updated_account = id_conn.query_row(
         "SELECT * FROM citizen_accounts WHERE id = ?1",
         [account_id],
         row_to_account,
     )?;
+    decrypt_citizen_account_pii(&mut updated_account, at_rest_key)?;
     let updated_quota = get_profile_update_quota(id_conn, account_id, policy)?;
     Ok((updated_account, updated_quota))
 }
@@ -1934,7 +2439,19 @@ pub fn export_citizen_data(
     account_id: &str,
     policy: ProfileUpdatePolicy,
 ) -> StoreResult<Value> {
-    let account: CitizenAccount = id_conn
+    let key = identity_at_rest_key_from_env();
+    export_citizen_data_with_at_rest_key(id_conn, pub_conn, account_id, policy, key.as_ref())
+}
+
+#[cfg(feature = "sqlite")]
+pub fn export_citizen_data_with_at_rest_key(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    account_id: &str,
+    policy: ProfileUpdatePolicy,
+    at_rest_key: Option<&[u8; 32]>,
+) -> StoreResult<Value> {
+    let mut account: CitizenAccount = id_conn
         .query_row(
             "SELECT * FROM citizen_accounts WHERE id = ?1",
             [account_id],
@@ -1945,8 +2462,15 @@ pub fn export_citizen_data(
             status: 404,
             message: String::from("Conta cidadã não encontrada."),
         })?;
+    decrypt_citizen_account_pii(&mut account, at_rest_key)?;
 
-    let profile_json = build_citizen_profile_json_with_policy(id_conn, pub_conn, &account, policy)?;
+    let profile_json = build_citizen_profile_json_with_policy_and_key(
+        id_conn,
+        pub_conn,
+        &account,
+        policy,
+        at_rest_key,
+    )?;
 
     let mut stay_stmt = id_conn.prepare(
         "SELECT id, territory_id, rpa_id, stay_reason, cep, starts_at, expires_at, active
@@ -1970,6 +2494,7 @@ pub fn export_citizen_data(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     for stay in &mut all_stays {
+        decrypt_temporary_stay_pii(stay, account_id, at_rest_key)?;
         stay.territory_name = pub_conn
             .query_row(
                 "SELECT name FROM territories WHERE id = ?1",
@@ -2142,6 +2667,27 @@ pub fn build_citizen_profile_json_with_policy(
     account: &CitizenAccount,
     policy: ProfileUpdatePolicy,
 ) -> StoreResult<Value> {
+    let key = identity_at_rest_key_from_env();
+    build_citizen_profile_json_with_policy_and_key(
+        id_conn,
+        pub_conn,
+        account,
+        policy,
+        key.as_ref(),
+    )
+}
+
+#[cfg(feature = "sqlite")]
+pub fn build_citizen_profile_json_with_policy_and_key(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    account: &CitizenAccount,
+    policy: ProfileUpdatePolicy,
+    at_rest_key: Option<&[u8; 32]>,
+) -> StoreResult<Value> {
+    let mut decrypted_acc = account.clone();
+    decrypt_citizen_account_pii(&mut decrypted_acc, at_rest_key)?;
+    let account = &decrypted_acc;
     let home_t: Option<(String, String, String)> = pub_conn
         .query_row(
             "SELECT id, name, level FROM territories WHERE id = ?1",
@@ -2160,7 +2706,8 @@ pub fn build_citizen_profile_json_with_policy(
         None => None,
     };
 
-    let stays = list_active_temporary_stays(id_conn, pub_conn, &account.id)?;
+    let stays =
+        list_active_temporary_stays_with_at_rest_key(id_conn, pub_conn, &account.id, at_rest_key)?;
     let quota = get_profile_update_quota(id_conn, &account.id, policy)?;
     let mut anchor_names = std::collections::HashMap::new();
     for st in &stays {
@@ -2186,5 +2733,137 @@ pub fn build_citizen_profile_json_with_policy(
         &anchor_names,
         quota,
     ))
+}
+
+#[cfg(test)]
+mod at_rest_encryption_tests {
+    use super::*;
+
+    #[test]
+    fn identity_at_rest_key_encrypts_authenticates_and_detects_tampering() {
+        let key = derive_identity_at_rest_key("strong-identity-at-rest-secret-2026");
+        let aad = "citizen_accounts:acct-123:email";
+        let sealed = encrypt_identity_pii_value(&key, aad, "maria@example.org");
+        assert!(sealed.starts_with(IDENTITY_AT_REST_PREFIX));
+        assert!(!sealed.contains("maria@example.org"));
+
+        let opened = decrypt_identity_pii_value(Some(&key), aad, &sealed).expect("decrypt ok");
+        assert_eq!(opened, "maria@example.org");
+
+        // Wrong AAD context fails MAC authentication
+        assert!(
+            decrypt_identity_pii_value(Some(&key), "citizen_accounts:acct-999:email", &sealed)
+                .is_err()
+        );
+        // Wrong key fails MAC authentication
+        let wrong_key = derive_identity_at_rest_key("wrong-secret-key-2026");
+        assert!(decrypt_identity_pii_value(Some(&wrong_key), aad, &sealed).is_err());
+        // Missing key fails closed
+        assert!(decrypt_identity_pii_value(None, aad, &sealed).is_err());
+        // Legacy plaintext passes through cleanly
+        assert_eq!(
+            decrypt_identity_pii_value(None, aad, "legacy-plain@example.org").unwrap(),
+            "legacy-plain@example.org"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sqlite_identity_db_persists_encrypted_pii_and_roundtrips_with_key() {
+        let conn = crate::db::open_connection(std::path::Path::new(":memory:")).expect("mem civic");
+        crate::db::init_schema(&conn).expect("init civic");
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, created_at)
+             VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("seed territory");
+
+        let id_conn =
+            crate::db::open_identity_connection(std::path::Path::new(":memory:")).expect("mem id");
+        crate::db::init_identity_schema(&id_conn).expect("init id");
+
+        let key = derive_identity_at_rest_key("prod-identity-at-rest-key-0123456789");
+        let (acc, tok, _) = register_citizen_with_at_rest_key(
+            &id_conn,
+            &conn,
+            RegisterCitizenInput {
+                cpf_raw: String::from("52998224725"),
+                password: String::from("SenhaForte!123"),
+                display_name: String::from("Maria da Silva"),
+                email: Some(String::from("maria.silva@example.org")),
+                two_factor_email_enabled: Some(false),
+                housing_status: String::from("fixed_residence"),
+                cep: Some(String::from("50030-230")),
+                address_street: Some(String::from("Rua do Bom Jesus, 100")),
+                address_neighborhood: String::from("Recife"),
+                address_city: String::from("Recife"),
+                address_state: String::from("PE"),
+                reference_facility_id: None,
+                territory_id: Some(String::from("br-pe-recife")),
+                public_exposure_status: String::from("none"),
+                public_exposure_role: None,
+                public_exposure_org: None,
+                public_exposure_relationship: None,
+                lgpd_consent_accepted: Some(true),
+                lgpd_consent_version: None,
+            },
+            "salt-test-key",
+            Some(&key),
+        )
+        .expect("register with at-rest key");
+
+        assert_eq!(acc.display_name, "Maria da Silva");
+        assert_eq!(acc.email.as_deref(), Some("maria.silva@example.org"));
+        assert_eq!(acc.cep.as_deref(), Some("50030-230"));
+
+        // Raw DB columns must store ciphertext, never plaintext PII
+        let (raw_name, raw_email, raw_cep): (String, Option<String>, Option<String>) = id_conn
+            .query_row(
+                "SELECT display_name, email, cep FROM citizen_accounts WHERE id = ?1",
+                [&acc.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("raw row");
+        assert!(raw_name.starts_with(IDENTITY_AT_REST_PREFIX));
+        assert!(!raw_name.contains("Maria"));
+        assert!(raw_email.as_deref().is_some_and(|s| s.starts_with(IDENTITY_AT_REST_PREFIX)));
+        assert!(raw_cep.as_deref().is_some_and(|s| s.starts_with(IDENTITY_AT_REST_PREFIX)));
+
+        // Authenticating via token and credentials with key recovers plaintext
+        let by_tok = get_citizen_by_token_with_at_rest_key(&id_conn, &tok, Some(&key))
+            .expect("by tok")
+            .expect("some acc");
+        assert_eq!(by_tok.display_name, "Maria da Silva");
+        assert_eq!(by_tok.email.as_deref(), Some("maria.silva@example.org"));
+
+        // Authenticating without key fails closed
+        assert!(get_citizen_by_token_with_at_rest_key(&id_conn, &tok, None).is_err());
+
+        // Profile update preserves encryption on disk
+        let (updated, _) = update_citizen_profile_with_at_rest_key(
+            &id_conn,
+            &conn,
+            &acc.id,
+            UpdateCitizenProfileInput {
+                display_name: Some(String::from("Maria Recife")),
+                ..Default::default()
+            },
+            "salt-test-key",
+            ProfileUpdatePolicy::default(),
+            Some(&key),
+        )
+        .expect("update profile");
+        assert_eq!(updated.display_name, "Maria Recife");
+        let raw_name2: String = id_conn
+            .query_row(
+                "SELECT display_name FROM citizen_accounts WHERE id = ?1",
+                [&acc.id],
+                |r| r.get(0),
+            )
+            .expect("raw name 2");
+        assert!(raw_name2.starts_with(IDENTITY_AT_REST_PREFIX));
+        assert!(!raw_name2.contains("Maria"));
+    }
 }
 

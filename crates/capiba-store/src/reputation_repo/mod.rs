@@ -1554,8 +1554,9 @@ pub fn compute_level1_cue_from_profile(
         || codd_status == CoddStatusTag::ApplicableUnknown
     {
         RegimeTag::ReversibleFractionalProbe
-    } else if reputation.verdict == "interior"
-        || oi.is_some_and(|o| o.verdict_code == "strong_outcomes")
+    } else if reputation.total_signals > 0
+        && (reputation.verdict == "interior"
+            || oi.is_some_and(|o| o.verdict_code == "strong_outcomes"))
     {
         RegimeTag::BufferedAction
     } else {
@@ -1748,6 +1749,96 @@ pub(crate) fn diagnostic_priority_key(
     )
 }
 
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::official_index::OfficialOutcomeIndicatorsOut;
+    use capiba_core::reputation::{ReputationInput, TemporalDeltas, compute_anti_shadow_reputation};
+
+    #[test]
+    fn f5_zero_signals_never_emits_buffered_action_even_with_strong_official_outcomes() {
+        let zero_sig_rep = ReputationMetricsOut::from(compute_anti_shadow_reputation(
+            ReputationInput {
+                total_signals: 0,
+                eligible_signals: 0,
+                open_signals: 0,
+                confirmed_resolutions: 0,
+                responses_total: 0,
+                contested_responses: 0,
+                overdue_or_escalated: 0,
+                min_quorum: 3,
+                deltas: TemporalDeltas::default(),
+            },
+        ));
+        let strong_oi = OfficialOutcomeIndexOut {
+            base_outcome_ppm: Some(900_000),
+            base_outcome_pct: Some(90.0),
+            opacity_penalty_ppm: 0,
+            opacity_penalty_pct: 0.0,
+            final_score_ppm: Some(900_000),
+            final_score_pct: Some(90.0),
+            audited_metrics_count: 5,
+            ingested_sources: 5,
+            measured_zero_sources: 0,
+            inapplicable_sources: 0,
+            entity_omissions_verified: 0,
+            pending_connectors: 0,
+            unavailable_sources: 0,
+            not_audited_sources_count: 0,
+            capacity_support_needed: false,
+            opacity_alert: false,
+            verdict_code: String::from("strong_outcomes"),
+            verdict_label: String::from("Sólido"),
+            binding_axis: None,
+            binding_axis_inconclusive: false,
+            olc_calibrated: true,
+            tied_or_overlapping_axes: Vec::new(),
+            independently_breached_axes: Vec::new(),
+            threshold_penumbra_axes: Vec::new(),
+            truncated_sources: Vec::new(),
+            fiscal_solvency: None,
+            s_vital_ppm: Some(900_000),
+            s_epi_ppm: Some(900_000),
+            s_gov_ppm: Some(900_000),
+            s_vital_pct: Some(90.0),
+            s_epi_pct: Some(90.0),
+            s_gov_pct: Some(90.0),
+            vital_shortfall_ppm: Some(0),
+            epistemic_shortfall_ppm: Some(0),
+            governance_shortfall_ppm: Some(0),
+            critical_vital_alert: false,
+            epistemic_blind_spot: None,
+            territorial_equity: None,
+            zero_synthetic_policy: true,
+            indicators: OfficialOutcomeIndicatorsOut::default(),
+        };
+
+        let cue_zero = compute_level1_cue_from_profile(&zero_sig_rep, Some(&strong_oi));
+        assert_ne!(
+            cue_zero.regime,
+            RegimeTag::BufferedAction,
+            "total_signals == 0 must NEVER emit BufferedAction"
+        );
+        assert_eq!(cue_zero.regime, RegimeTag::ReversibleFractionalProbe);
+
+        let positive_sig_rep = ReputationMetricsOut::from(compute_anti_shadow_reputation(
+            ReputationInput {
+                total_signals: 4,
+                eligible_signals: 4,
+                open_signals: 0,
+                confirmed_resolutions: 4,
+                responses_total: 4,
+                contested_responses: 0,
+                overdue_or_escalated: 0,
+                min_quorum: 3,
+                deltas: TemporalDeltas::default(),
+            },
+        ));
+        let cue_pos = compute_level1_cue_from_profile(&positive_sig_rep, Some(&strong_oi));
+        assert_eq!(cue_pos.regime, RegimeTag::BufferedAction);
+    }
+}
 
 mod queries;
 #[cfg(test)]

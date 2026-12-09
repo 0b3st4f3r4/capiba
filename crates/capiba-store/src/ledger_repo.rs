@@ -23,6 +23,36 @@ use crate::sql_db::{CivicSqlDb, SqlExec, SqlParam};
 use crate::sql_db::SqliteConnRef;
 
 const PG_LEDGER_XACT_LOCK_KEY: i64 = 7_242_001;
+const PG_FROST_NONCE_XACT_LOCK_KEY: i64 = 7_242_002;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MerkleAnchorLogOut {
+    pub id: i64,
+    pub checkpoint_id: i64,
+    pub seq_start: i64,
+    pub seq_end: i64,
+    pub entry_count: i64,
+    pub merkle_root: String,
+    pub last_entry_hash: String,
+    pub anchor_backend: String,
+    pub external_anchor_ref: Option<String>,
+    pub signature_scheme: Option<String>,
+    pub signature_hex: Option<String>,
+    pub payload_json: String,
+    pub created_at: String,
+}
+
+fn ha_table_exists(tx: &impl SqlExec, table_name: &str) -> StoreResult<bool> {
+    if tx.is_postgres() {
+        return Ok(true);
+    }
+    Ok(tx
+        .query_opt(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            &[SqlParam::from(table_name)],
+        )?
+        .is_some())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LedgerEntryOut {
@@ -337,8 +367,7 @@ pub fn create_signed_checkpoint_tx(
             StoreError::BadRequest(String::from("Falha ao inserir checkpoint do ledger."))
         })?;
     let id = inserted.get_i64(0)?;
-
-    Ok(LedgerCheckpointOut {
+    let cp = LedgerCheckpointOut {
         id,
         seq_start: actual_start,
         seq_end: actual_end,
@@ -349,7 +378,46 @@ pub fn create_signed_checkpoint_tx(
         signature_scheme: sig_scheme,
         signature_hex: sig_hex,
         created_at: ts,
-    })
+    };
+
+    if ha_table_exists(tx, "merkle_anchors_log")? {
+        let backend_label = if tx.is_postgres() { "postgres" } else { "sqlite" };
+        let payload_str = serde_json::json!({
+            "checkpoint_id": cp.id,
+            "seq_start": cp.seq_start,
+            "seq_end": cp.seq_end,
+            "entry_count": cp.entry_count,
+            "merkle_root": cp.merkle_root,
+            "last_entry_hash": cp.last_entry_hash,
+            "anchor_backend": backend_label,
+            "external_anchor_ref": cp.external_anchor_ref,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO merkle_anchors_log (
+                checkpoint_id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                anchor_backend, external_anchor_ref, signature_scheme, signature_hex,
+                payload_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT (checkpoint_id) DO NOTHING",
+            &[
+                SqlParam::from(cp.id),
+                SqlParam::from(cp.seq_start),
+                SqlParam::from(cp.seq_end),
+                SqlParam::from(cp.entry_count),
+                SqlParam::from(&cp.merkle_root),
+                SqlParam::from(&cp.last_entry_hash),
+                SqlParam::from(backend_label),
+                SqlParam::from(cp.external_anchor_ref.as_deref()),
+                SqlParam::from(cp.signature_scheme.as_deref()),
+                SqlParam::from(cp.signature_hex.as_deref()),
+                SqlParam::from(&payload_str),
+                SqlParam::from(&cp.created_at),
+            ],
+        )?;
+    }
+
+    Ok(cp)
 }
 
 pub fn create_signed_checkpoint_db(
@@ -795,6 +863,341 @@ pub fn export_public_cdc_since(
         entries.truncate(clamped_limit);
     }
     Ok((entries, has_more))
+}
+
+/// Atomically records single-use FROST nonce consumption in `frost_consumed_nonces`.
+///
+/// Returns `Ok(true)` if the nonce was newly consumed, or `Ok(false)` if this
+/// `nonce_consumption_id_hex` (or a higher/equal `attempt` for the same `(assembly_id, ucan_cid, guardian_id)`)
+/// was already consumed (blocking cross-replica replay and `R0` rollback).
+pub fn consume_frost_nonce_tx(
+    tx: &impl SqlExec,
+    nonce_consumption_id_hex: &str,
+    ceremony_id_hex: Option<&str>,
+    assembly_id_hex: &str,
+    ucan_cid_hex: &str,
+    attempt: u64,
+    guardian_id: u16,
+) -> StoreResult<bool> {
+    let cid = nonce_consumption_id_hex.trim();
+    let aid = assembly_id_hex.trim();
+    let ucid = ucan_cid_hex.trim();
+    if cid.is_empty() || aid.is_empty() || ucid.is_empty() || attempt == 0 {
+        return Err(StoreError::BadRequest(String::from(
+            "Parâmetros inválidos para consumo atômico de nonce FROST.",
+        )));
+    }
+    let attempt_i64 = i64::try_from(attempt).map_err(|_| {
+        StoreError::BadRequest(String::from("attempt FROST excede i64::MAX."))
+    })?;
+    let guardian_i64 = i64::from(guardian_id);
+    if tx.is_postgres() {
+        let _ = tx.query_opt(
+            "SELECT pg_advisory_xact_lock(?1)",
+            &[SqlParam::from(PG_FROST_NONCE_XACT_LOCK_KEY)],
+        )?;
+    }
+
+    let max_prev: Option<i64> = tx
+        .query_opt(
+            "SELECT MAX(attempt) FROM frost_consumed_nonces
+             WHERE assembly_id_hex = ?1 AND ucan_cid_hex = ?2 AND guardian_id = ?3",
+            &[
+                SqlParam::from(aid),
+                SqlParam::from(ucid),
+                SqlParam::from(guardian_i64),
+            ],
+        )?
+        .and_then(|r| r.get_opt_i64(0).ok().flatten());
+    if max_prev.is_some_and(|prev| attempt_i64 <= prev) {
+        return Ok(false);
+    }
+
+    let now = utc_now_iso();
+    let inserted = tx.execute(
+        "INSERT INTO frost_consumed_nonces (
+            nonce_consumption_id_hex, ceremony_id_hex, assembly_id_hex, ucan_cid_hex,
+            attempt, guardian_id, consumed_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (nonce_consumption_id_hex) DO NOTHING",
+        &[
+            SqlParam::from(cid),
+            SqlParam::from(ceremony_id_hex.map(str::trim).filter(|s| !s.is_empty())),
+            SqlParam::from(aid),
+            SqlParam::from(ucid),
+            SqlParam::from(attempt_i64),
+            SqlParam::from(guardian_i64),
+            SqlParam::from(&now),
+        ],
+    )?;
+    Ok(inserted > 0)
+}
+
+pub fn consume_frost_nonce_db(
+    db: &CivicSqlDb,
+    nonce_consumption_id_hex: &str,
+    ceremony_id_hex: Option<&str>,
+    assembly_id_hex: &str,
+    ucan_cid_hex: &str,
+    attempt: u64,
+    guardian_id: u16,
+) -> StoreResult<bool> {
+    db.in_transaction(|tx| {
+        consume_frost_nonce_tx(
+            tx,
+            nonce_consumption_id_hex,
+            ceremony_id_hex,
+            assembly_id_hex,
+            ucan_cid_hex,
+            attempt,
+            guardian_id,
+        )
+    })
+}
+
+pub fn is_frost_nonce_consumed_db(
+    db: &CivicSqlDb,
+    nonce_consumption_id_hex: &str,
+) -> StoreResult<bool> {
+    let cid = nonce_consumption_id_hex.trim();
+    if cid.is_empty() {
+        return Ok(false);
+    }
+    Ok(db
+        .query_opt(
+            "SELECT 1 FROM frost_consumed_nonces WHERE nonce_consumption_id_hex = ?1 LIMIT 1",
+            &[SqlParam::from(cid)],
+        )?
+        .is_some())
+}
+
+pub fn frost_nonce_highest_attempt_db(
+    db: &CivicSqlDb,
+    assembly_id_hex: &str,
+    ucan_cid_hex: &str,
+    guardian_id: u16,
+) -> StoreResult<Option<u64>> {
+    let row = db.query_opt(
+        "SELECT MAX(attempt) FROM frost_consumed_nonces
+         WHERE assembly_id_hex = ?1 AND ucan_cid_hex = ?2 AND guardian_id = ?3",
+        &[
+            SqlParam::from(assembly_id_hex.trim()),
+            SqlParam::from(ucan_cid_hex.trim()),
+            SqlParam::from(i64::from(guardian_id)),
+        ],
+    )?;
+    Ok(row
+        .and_then(|r| r.get_opt_i64(0).ok().flatten())
+        .and_then(|v| u64::try_from(v).ok()))
+}
+
+pub fn store_frost_pending_nonce_db(
+    db: &CivicSqlDb,
+    ceremony_id_hex: &str,
+    guardian_id: u16,
+    assembly_id_hex: &str,
+    ucan_cid_hex: &str,
+    attempt: u64,
+    sealed_nonce_hex: &str,
+) -> StoreResult<()> {
+    let attempt_i64 = i64::try_from(attempt).map_err(|_| {
+        StoreError::BadRequest(String::from("attempt FROST excede i64::MAX."))
+    })?;
+    let now = utc_now_iso();
+    let inserted = db.execute(
+        "INSERT INTO frost_pending_nonces (
+            ceremony_id_hex, guardian_id, assembly_id_hex, ucan_cid_hex,
+            attempt, sealed_nonce_hex, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (ceremony_id_hex, guardian_id) DO NOTHING",
+        &[
+            SqlParam::from(ceremony_id_hex.trim()),
+            SqlParam::from(i64::from(guardian_id)),
+            SqlParam::from(assembly_id_hex.trim()),
+            SqlParam::from(ucan_cid_hex.trim()),
+            SqlParam::from(attempt_i64),
+            SqlParam::from(sealed_nonce_hex.trim()),
+            SqlParam::from(&now),
+        ],
+    )?;
+    if inserted == 0 {
+        return Err(StoreError::Conflict(String::from(
+            "Nonce FROST Round-1 pendente já registrado para (ceremony_id, guardian_id).",
+        )));
+    }
+    Ok(())
+}
+
+pub fn take_frost_pending_nonce_db(
+    db: &CivicSqlDb,
+    ceremony_id_hex: &str,
+    guardian_id: u16,
+) -> StoreResult<Option<(String, String, u64, String)>> {
+    let row = db.query_opt(
+        "DELETE FROM frost_pending_nonces
+         WHERE ceremony_id_hex = ?1 AND guardian_id = ?2
+         RETURNING assembly_id_hex, ucan_cid_hex, attempt, sealed_nonce_hex",
+        &[
+            SqlParam::from(ceremony_id_hex.trim()),
+            SqlParam::from(i64::from(guardian_id)),
+        ],
+    )?;
+    let Some(r) = row else {
+        return Ok(None);
+    };
+    let aid = r.get_string(0)?;
+    let ucid = r.get_string(1)?;
+    let att_i64 = r.get_i64(2)?;
+    let att = u64::try_from(att_i64).map_err(|_| {
+        StoreError::Crypto(String::from("attempt inválido em frost_pending_nonces."))
+    })?;
+    let sealed = r.get_string(3)?;
+    Ok(Some((aid, ucid, att, sealed)))
+}
+
+pub fn delete_frost_pending_nonce_db(
+    db: &CivicSqlDb,
+    ceremony_id_hex: &str,
+    guardian_id: u16,
+) -> StoreResult<bool> {
+    let affected = db.execute(
+        "DELETE FROM frost_pending_nonces WHERE ceremony_id_hex = ?1 AND guardian_id = ?2",
+        &[
+            SqlParam::from(ceremony_id_hex.trim()),
+            SqlParam::from(i64::from(guardian_id)),
+        ],
+    )?;
+    Ok(affected > 0)
+}
+
+pub fn record_merkle_anchor_tx(
+    tx: &impl SqlExec,
+    checkpoint_id: i64,
+    anchor_backend: &str,
+    external_anchor_ref: Option<&str>,
+    payload_json: &str,
+) -> StoreResult<MerkleAnchorLogOut> {
+    let cp_row = tx
+        .query_opt(
+            "SELECT id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                    external_anchor_ref, signature_scheme, signature_hex, created_at
+             FROM ledger_checkpoints WHERE id = ?1",
+            &[SqlParam::from(checkpoint_id)],
+        )?
+        .ok_or_else(|| {
+            StoreError::NotFound(format!("Checkpoint #{checkpoint_id} não encontrado."))
+        })?;
+    let seq_start = cp_row.get_i64(1)?;
+    let seq_end = cp_row.get_i64(2)?;
+    let entry_count = cp_row.get_i64(3)?;
+    let merkle_root = cp_row.get_string(4)?;
+    let last_entry_hash = cp_row.get_string(5)?;
+    let cp_ext_ref = cp_row.get_opt_string(6)?;
+    let signature_scheme = cp_row.get_opt_string(7)?;
+    let signature_hex = cp_row.get_opt_string(8)?;
+    let created_at = cp_row.get_string(9)?;
+    let eff_ref = external_anchor_ref
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(cp_ext_ref);
+    let backend_clean = anchor_backend.trim();
+    let backend = if backend_clean.is_empty() {
+        if tx.is_postgres() { "postgres" } else { "sqlite" }
+    } else {
+        backend_clean
+    };
+    let payload_clean = if payload_json.trim().is_empty() {
+        "{}"
+    } else {
+        payload_json.trim()
+    };
+
+    tx.execute(
+        "INSERT INTO merkle_anchors_log (
+            checkpoint_id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+            anchor_backend, external_anchor_ref, signature_scheme, signature_hex,
+            payload_json, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT (checkpoint_id) DO NOTHING",
+        &[
+            SqlParam::from(checkpoint_id),
+            SqlParam::from(seq_start),
+            SqlParam::from(seq_end),
+            SqlParam::from(entry_count),
+            SqlParam::from(&merkle_root),
+            SqlParam::from(&last_entry_hash),
+            SqlParam::from(backend),
+            SqlParam::from(eff_ref.as_deref()),
+            SqlParam::from(signature_scheme.as_deref()),
+            SqlParam::from(signature_hex.as_deref()),
+            SqlParam::from(payload_clean),
+            SqlParam::from(&created_at),
+        ],
+    )?;
+
+    let row = tx
+        .query_opt(
+            "SELECT id, checkpoint_id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                    anchor_backend, external_anchor_ref, signature_scheme, signature_hex,
+                    payload_json, created_at
+             FROM merkle_anchors_log
+             WHERE checkpoint_id = ?1",
+            &[SqlParam::from(checkpoint_id)],
+        )?
+        .ok_or_else(|| {
+            StoreError::Database(String::from("Falha ao ler merkle_anchors_log após inserção."))
+        })?;
+    Ok(MerkleAnchorLogOut {
+        id: row.get_i64(0)?,
+        checkpoint_id: row.get_i64(1)?,
+        seq_start: row.get_i64(2)?,
+        seq_end: row.get_i64(3)?,
+        entry_count: row.get_i64(4)?,
+        merkle_root: row.get_string(5)?,
+        last_entry_hash: row.get_string(6)?,
+        anchor_backend: row.get_string(7)?,
+        external_anchor_ref: row.get_opt_string(8)?,
+        signature_scheme: row.get_opt_string(9)?,
+        signature_hex: row.get_opt_string(10)?,
+        payload_json: row.get_string(11)?,
+        created_at: row.get_string(12)?,
+    })
+}
+
+pub fn list_merkle_anchors_db(
+    db: &CivicSqlDb,
+    limit: usize,
+) -> StoreResult<Vec<MerkleAnchorLogOut>> {
+    let lim = i64::try_from(limit.clamp(1, 5_000)).unwrap_or(5_000);
+    let rows = db.query_rows(
+        "SELECT id, checkpoint_id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                anchor_backend, external_anchor_ref, signature_scheme, signature_hex,
+                payload_json, created_at
+         FROM merkle_anchors_log
+         ORDER BY id DESC
+         LIMIT ?1",
+        &[SqlParam::from(lim)],
+    )?;
+    rows.into_iter()
+        .map(|r| {
+            Ok(MerkleAnchorLogOut {
+                id: r.get_i64(0)?,
+                checkpoint_id: r.get_i64(1)?,
+                seq_start: r.get_i64(2)?,
+                seq_end: r.get_i64(3)?,
+                entry_count: r.get_i64(4)?,
+                merkle_root: r.get_string(5)?,
+                last_entry_hash: r.get_string(6)?,
+                anchor_backend: r.get_string(7)?,
+                external_anchor_ref: r.get_opt_string(8)?,
+                signature_scheme: r.get_opt_string(9)?,
+                signature_hex: r.get_opt_string(10)?,
+                payload_json: r.get_string(11)?,
+                created_at: r.get_string(12)?,
+            })
+        })
+        .collect()
 }
 
 #[cfg(all(test, feature = "sqlite"))]

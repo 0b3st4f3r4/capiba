@@ -24,7 +24,8 @@ use crate::auth_repo::{
     RegisterCitizenInput, SESSION_TTL_DAYS, TemporaryStayOut, TerritorialEligibilityPass,
     UpdateCitizenProfileInput, append_pass_pep_claim, base64url_encode_no_pad,
     build_citizen_export_json_from_parts, build_profile_json_from_parts, compute_otp_hash,
-    compute_profile_update_quota_from_timestamps, eligibility_pass_message,
+    compute_profile_update_quota_from_timestamps, decrypt_citizen_account_pii,
+    decrypt_temporary_stay_pii, eligibility_pass_message, encrypt_identity_pii_value,
     generate_random_b64url, generate_session_token, generate_six_digit_otp,
     normalize_action_scope, normalize_and_validate_public_exposure, normalize_lgpd_consent_version,
     sanitize_return_to, scoped_eligibility_pass_message, stay_reason_label,
@@ -124,6 +125,7 @@ async fn verify_password_argon2id_async(
 pub struct PostgresIdentityStore {
     pub(crate) identity_pool: Pool,
     civic_store: PostgresCivicStore,
+    identity_at_rest_key: Option<[u8; 32]>,
 }
 
 impl PostgresIdentityStore {
@@ -131,10 +133,19 @@ impl PostgresIdentityStore {
         identity_database_url: &str,
         civic_store: PostgresCivicStore,
     ) -> StoreResult<Self> {
+        Self::connect_with_at_rest_key(identity_database_url, civic_store, None)
+    }
+
+    pub fn connect_with_at_rest_key(
+        identity_database_url: &str,
+        civic_store: PostgresCivicStore,
+        identity_at_rest_key: Option<[u8; 32]>,
+    ) -> StoreResult<Self> {
         let identity_pool = build_pg_pool(identity_database_url)?;
         Ok(Self {
             identity_pool,
             civic_store,
+            identity_at_rest_key,
         })
     }
 
@@ -416,6 +427,7 @@ async fn pg_list_active_temporary_stays<CI: GenericClient + Sync, CP: GenericCli
     id_client: &CI,
     pub_client: &CP,
     account_id: &str,
+    at_rest_key: Option<&[u8; 32]>,
 ) -> StoreResult<Vec<TemporaryStayOut>> {
     let now_str = utc_now_iso();
     let rows = id_client
@@ -446,6 +458,7 @@ async fn pg_list_active_temporary_stays<CI: GenericClient + Sync, CP: GenericCli
         .collect();
 
     for stay in &mut out {
+        decrypt_temporary_stay_pii(stay, account_id, at_rest_key)?;
         stay.territory_name = pub_client
             .query_opt(
                 "SELECT name FROM territories WHERE id = $1",
@@ -526,7 +539,7 @@ async fn pg_check_territory_eligibility<CI: GenericClient + Sync, CP: GenericCli
         });
     }
 
-    let stays = pg_list_active_temporary_stays(id_client, pub_client, &account.id).await?;
+    let stays = pg_list_active_temporary_stays(id_client, pub_client, &account.id, None).await?;
     for stay in stays {
         let stay_anchor = stay.rpa_id.as_deref().unwrap_or(&stay.territory_id);
         let stay_anc = pg_get_territory_ancestry(pub_client, &stay.territory_id).await?;
@@ -723,6 +736,19 @@ async fn pg_register_citizen_account_only(
     };
     let cpf_masked_str = cpf_masked.as_str();
     let two_fa_i32 = i32::from(two_fa_enabled);
+    let key_opt = store.identity_at_rest_key.as_ref();
+    let enc_str = |col: &str, val: &str| match key_opt {
+        Some(k) => encrypt_identity_pii_value(k, &format!("citizen_accounts:{account_id}:{col}"), val),
+        None => val.to_owned(),
+    };
+    let stored_name = enc_str("display_name", clean_name);
+    let stored_email = email_norm.as_deref().map(|v| enc_str("email", v));
+    let stored_cep = cep_norm.as_deref().map(|v| enc_str("cep", v));
+    let stored_nb = enc_str("address_neighborhood", &canonical_nb);
+    let stored_city = enc_str("address_city", &city);
+    let stored_uf = enc_str("address_state", &uf);
+    let stored_role = exposure.role.as_deref().map(|v| enc_str("public_exposure_role", v));
+    let stored_org = exposure.org.as_deref().map(|v| enc_str("public_exposure_org", v));
 
     let id_client = store.id_client().await?;
     id_client
@@ -741,24 +767,24 @@ async fn pg_register_citizen_account_only(
                 &account_id,
                 &cpf_hash,
                 &cpf_masked_str,
-                &clean_name,
-                &email_norm,
+                &stored_name,
+                &stored_email,
                 &email_hash_opt,
                 &email_masked_opt,
                 &two_fa_i32,
                 &pw_hash,
                 &input.housing_status,
-                &cep_norm,
-                &canonical_nb,
-                &city,
-                &uf,
+                &stored_cep,
+                &stored_nb,
+                &stored_city,
+                &stored_uf,
                 &addr_hash,
                 &input.reference_facility_id,
                 &home_territory_id,
                 &home_rpa_id,
                 &exposure.status,
-                &exposure.role,
-                &exposure.org,
+                &stored_role,
+                &stored_org,
                 &exposure.relationship,
                 &consent_version,
                 &now_str,
@@ -774,7 +800,9 @@ async fn pg_register_citizen_account_only(
         .query_one(&select_sql, &[&account_id])
         .await
         .map_err(|e| pg_err("register_select", e))?;
-    Ok(row_to_pg_account(&row))
+    let mut acc = row_to_pg_account(&row);
+    decrypt_citizen_account_pii(&mut acc, key_opt)?;
+    Ok(acc)
 }
 
 async fn pg_create_email_2fa_challenge<C: GenericClient + Sync>(
@@ -865,7 +893,11 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 .query_opt(&sql, &[&token_hash, &now_str])
                 .await
                 .map_err(|e| pg_err("authenticate_token", e))?;
-            Ok(row.as_ref().map(row_to_pg_account))
+            let mut acc_opt = row.as_ref().map(row_to_pg_account);
+            if let Some(ref mut acc) = acc_opt {
+                decrypt_citizen_account_pii(acc, self.identity_at_rest_key.as_ref())?;
+            }
+            Ok(acc_opt)
         })
     }
 
@@ -934,7 +966,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                         message: String::from("CPF/e-mail ou senha inválidos."),
                     });
                 };
-                let account = row_to_pg_account(&r);
+                let mut account = row_to_pg_account(&r);
                 let stored_pw: String = r.get(27);
                 if !verify_password_argon2id_async(password.to_owned(), stored_pw).await? {
                     return Err(StoreError::Auth {
@@ -942,6 +974,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                         message: String::from("CPF/e-mail ou senha inválidos."),
                     });
                 }
+                decrypt_citizen_account_pii(&mut account, self.identity_at_rest_key.as_ref())?;
                 return Ok(account);
             }
 
@@ -980,7 +1013,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                     message: String::from("CPF/e-mail ou senha inválidos."),
                 });
             };
-            let account = row_to_pg_account(&r);
+            let mut account = row_to_pg_account(&r);
             let stored_pw: String = r.get(27);
             if !verify_password_argon2id_async(password.to_owned(), stored_pw).await? {
                 return Err(StoreError::Auth {
@@ -1000,6 +1033,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                     .await
                     .map_err(|e| pg_err("verify_creds_upgrade_hash", e))?;
             }
+            decrypt_citizen_account_pii(&mut account, self.identity_at_rest_key.as_ref())?;
             Ok(account)
         })
     }
@@ -1107,7 +1141,8 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 .query_one(&acc_sql, &[&account_id])
                 .await
                 .map_err(|e| pg_err("resend_2fa_account", e))?;
-            let account = row_to_pg_account(&acc_row);
+            let mut account = row_to_pg_account(&acc_row);
+            decrypt_citizen_account_pii(&mut account, self.identity_at_rest_key.as_ref())?;
             let created = pg_create_email_2fa_challenge(
                 &id_client,
                 &account_id,
@@ -1216,13 +1251,14 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 .await
                 .map_err(|e| pg_err("verify_2fa_consume", e))?;
 
+            let target_email_hash = hash_email(&target_email, secret_salt);
             id_client
                 .execute(
                     "UPDATE citizen_accounts
-                     SET email_verified = CASE WHEN email = $1 THEN 1 ELSE email_verified END,
-                         updated_at = $2
-                     WHERE id = $3",
-                    &[&target_email, &now_str, &account_id],
+                     SET email_verified = CASE WHEN email = $1 OR email_hash = $2 THEN 1 ELSE email_verified END,
+                         updated_at = $3
+                     WHERE id = $4",
+                    &[&target_email, &target_email_hash, &now_str, &account_id],
                 )
                 .await
                 .map_err(|e| pg_err("verify_2fa_mark_verified", e))?;
@@ -1233,7 +1269,9 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 .query_one(&acc_sql, &[&account_id])
                 .await
                 .map_err(|e| pg_err("verify_2fa_account", e))?;
-            Ok((row_to_pg_account(&acc_row), purpose))
+            let mut acc = row_to_pg_account(&acc_row);
+            decrypt_citizen_account_pii(&mut acc, self.identity_at_rest_key.as_ref())?;
+            Ok((acc, purpose))
         })
     }
 
@@ -1267,9 +1305,16 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 None => None,
             };
 
-            let stays =
-                pg_list_active_temporary_stays(&id_client, &pub_client, &account.id).await?;
-            let quota = pg_get_profile_update_quota(&id_client, &account.id, policy).await?;
+            let mut dec_account = account.clone();
+            decrypt_citizen_account_pii(&mut dec_account, self.identity_at_rest_key.as_ref())?;
+            let stays = pg_list_active_temporary_stays(
+                &id_client,
+                &pub_client,
+                &dec_account.id,
+                self.identity_at_rest_key.as_ref(),
+            )
+            .await?;
+            let quota = pg_get_profile_update_quota(&id_client, &dec_account.id, policy).await?;
             let mut anchor_names = HashMap::new();
             for st in &stays {
                 let anchor_id = st.rpa_id.as_deref().unwrap_or(&st.territory_id);
@@ -1284,7 +1329,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
             }
 
             Ok(build_profile_json_from_parts(
-                account,
+                &dec_account,
                 home_t,
                 home_rpa,
                 &stays,
@@ -1312,7 +1357,8 @@ impl IdentityVaultStore for PostgresIdentityStore {
                     status: 404,
                     message: String::from("Conta cidadã não encontrada."),
                 })?;
-            let account = row_to_pg_account(&acc_row);
+            let mut account = row_to_pg_account(&acc_row);
+            decrypt_citizen_account_pii(&mut account, self.identity_at_rest_key.as_ref())?;
 
             let home_t: Option<(String, String, String)> = pub_client
                 .query_opt(
@@ -1335,8 +1381,13 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 None => None,
             };
 
-            let active_stays =
-                pg_list_active_temporary_stays(&id_client, &pub_client, &account.id).await?;
+            let active_stays = pg_list_active_temporary_stays(
+                &id_client,
+                &pub_client,
+                &account.id,
+                self.identity_at_rest_key.as_ref(),
+            )
+            .await?;
             let quota = pg_get_profile_update_quota(&id_client, &account.id, policy).await?;
             let mut anchor_names = HashMap::new();
             for st in &active_stays {
@@ -1384,6 +1435,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 })
                 .collect();
             for stay in &mut all_stays {
+                decrypt_temporary_stay_pii(stay, account_id, self.identity_at_rest_key.as_ref())?;
                 stay.territory_name = pub_client
                     .query_opt(
                         "SELECT name FROM territories WHERE id = $1",
@@ -1630,9 +1682,10 @@ impl IdentityVaultStore for PostgresIdentityStore {
                     message: String::from("Conta cidadã não encontrada."),
                 });
             };
-            let current = row_to_pg_account(&r);
-            let current_pw_hash: String = r.get(24);
-            let current_addr_hash: Option<String> = r.get(25);
+            let mut current = row_to_pg_account(&r);
+            decrypt_citizen_account_pii(&mut current, self.identity_at_rest_key.as_ref())?;
+            let current_pw_hash: String = r.get(27);
+            let current_addr_hash: Option<String> = r.get(28);
 
             let mut changed_fields: Vec<&'static str> = Vec::new();
             let next_name = match input.display_name {
@@ -1997,6 +2050,30 @@ impl IdentityVaultStore for PostgresIdentityStore {
 
             let ev_i32 = i32::from(next_email_verified);
             let two_fa_i32 = i32::from(next_two_factor);
+            let key_opt = self.identity_at_rest_key.as_ref();
+            let enc_str = |col: &str, val: &str| match key_opt {
+                Some(k) => encrypt_identity_pii_value(
+                    k,
+                    &format!("citizen_accounts:{account_id}:{col}"),
+                    val,
+                ),
+                None => val.to_owned(),
+            };
+            let stored_name = enc_str("display_name", &next_name);
+            let stored_email = next_email.as_deref().map(|v| enc_str("email", v));
+            let stored_cep = next_cep.as_deref().map(|v| enc_str("cep", v));
+            let stored_nb = enc_str("address_neighborhood", &next_nb);
+            let stored_city = enc_str("address_city", &next_city);
+            let stored_uf = enc_str("address_state", &next_uf);
+            let stored_role = next_exposure
+                .role
+                .as_deref()
+                .map(|v| enc_str("public_exposure_role", v));
+            let stored_org = next_exposure
+                .org
+                .as_deref()
+                .map(|v| enc_str("public_exposure_org", v));
+
             id_client
                 .execute(
                     "UPDATE citizen_accounts
@@ -2026,25 +2103,25 @@ impl IdentityVaultStore for PostgresIdentityStore {
                          updated_at = $24
                      WHERE id = $25",
                     &[
-                        &next_name,
-                        &next_email,
+                        &stored_name,
+                        &stored_email,
                         &next_email_hash,
                         &next_email_masked,
                         &ev_i32,
                         &two_fa_i32,
                         &next_pw_hash,
                         &next_housing,
-                        &next_cep,
-                        &next_nb,
-                        &next_city,
-                        &next_uf,
+                        &stored_cep,
+                        &stored_nb,
+                        &stored_city,
+                        &stored_uf,
                         &next_addr_hash,
                         &next_ref_fac,
                         &next_home_terr,
                         &next_home_rpa,
                         &next_exposure.status,
-                        &next_exposure.role,
-                        &next_exposure.org,
+                        &stored_role,
+                        &stored_org,
                         &next_exposure.relationship,
                         &next_consent_version,
                         &next_consent_accepted_at,
@@ -2073,7 +2150,8 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 .query_one(&acc_sql, &[&account_id])
                 .await
                 .map_err(|e| pg_err("update_profile_reload", e))?;
-            let updated_account = row_to_pg_account(&acc_row);
+            let mut updated_account = row_to_pg_account(&acc_row);
+            decrypt_citizen_account_pii(&mut updated_account, key_opt)?;
             let updated_quota =
                 pg_get_profile_update_quota(&id_client, account_id, policy).await?;
             Ok((updated_account, updated_quota))
@@ -2252,6 +2330,14 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 .format("%Y-%m-%dT%H:%M:%S+00:00")
                 .to_string();
             let stay_id = Uuid::new_v4().to_string();
+            let stored_cep = cep_norm.as_deref().map(|c| match self.identity_at_rest_key {
+                Some(ref k) => encrypt_identity_pii_value(
+                    k,
+                    &format!("citizen_temporary_stays:{account_id}:{stay_id}:cep"),
+                    c,
+                ),
+                None => c.to_owned(),
+            });
 
             id_client
                 .execute(
@@ -2265,7 +2351,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                         &territory_id,
                         &rpa_id,
                         &stay_reason,
-                        &cep_norm,
+                        &stored_cep,
                         &now_str,
                         &expires_at,
                         &now_str,
@@ -2476,6 +2562,14 @@ impl IdentityVaultStore for PostgresIdentityStore {
                         .is_ok()
                 {
                     let ev_i32 = i32::from(claims.email_verified);
+                    let stored_em = match self.identity_at_rest_key {
+                        Some(ref k) => encrypt_identity_pii_value(
+                            k,
+                            &format!("citizen_accounts:{}:email", acc.id),
+                            em_norm,
+                        ),
+                        None => em_norm.to_owned(),
+                    };
                     id_client
                         .execute(
                             "UPDATE citizen_accounts
@@ -2485,7 +2579,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                                  email_verified = $4,
                                  two_factor_email_enabled = 1
                              WHERE id = $5",
-                            &[&em_norm, &em_hash, &em_mask, &ev_i32, &acc.id],
+                            &[&stored_em, &em_hash, &em_mask, &ev_i32, &acc.id],
                         )
                         .await
                         .map_err(|e| pg_err("govbr_login_set_email", e))?;
@@ -2512,9 +2606,9 @@ impl IdentityVaultStore for PostgresIdentityStore {
                     .query_one(&ref_sql, &[&acc.id])
                     .await
                     .map_err(|e| pg_err("govbr_login_refresh", e))?;
-                return Ok(GovBrLoginOutcome::Authenticated(Box::new(
-                    row_to_pg_account(&refreshed),
-                )));
+                let mut refreshed_acc = row_to_pg_account(&refreshed);
+                decrypt_citizen_account_pii(&mut refreshed_acc, self.identity_at_rest_key.as_ref())?;
+                return Ok(GovBrLoginOutcome::Authenticated(Box::new(refreshed_acc)));
             }
 
             let pending_token = generate_session_token();
@@ -2810,7 +2904,29 @@ impl IdentityVaultStore for PostgresIdentityStore {
 
             let ev_i32 = i32::from(email_verified_flag);
             let two_fa_i32 = i32::from(email_norm.is_some());
-            let email_norm_ref = email_norm.as_deref();
+            let key_opt = self.identity_at_rest_key.as_ref();
+            let enc_str = |col: &str, val: &str| match key_opt {
+                Some(k) => encrypt_identity_pii_value(
+                    k,
+                    &format!("citizen_accounts:{account_id}:{col}"),
+                    val,
+                ),
+                None => val.to_owned(),
+            };
+            let stored_name = enc_str("display_name", &final_name);
+            let stored_email = email_norm.as_deref().map(|v| enc_str("email", v));
+            let stored_cep = cep_norm.as_deref().map(|v| enc_str("cep", v));
+            let stored_nb = enc_str("address_neighborhood", &canonical_nb);
+            let stored_city = enc_str("address_city", &city_owned);
+            let stored_uf = enc_str("address_state", &uf);
+            let stored_role = exposure
+                .role
+                .as_deref()
+                .map(|v| enc_str("public_exposure_role", v));
+            let stored_org = exposure
+                .org
+                .as_deref()
+                .map(|v| enc_str("public_exposure_org", v));
             id_client
                 .execute(
                     "INSERT INTO citizen_accounts (
@@ -2828,8 +2944,8 @@ impl IdentityVaultStore for PostgresIdentityStore {
                         &account_id,
                         &cpf_hash,
                         &cpf_masked,
-                        &final_name,
-                        &email_norm_ref,
+                        &stored_name,
+                        &stored_email,
                         &email_hash_opt,
                         &email_masked_opt,
                         &ev_i32,
@@ -2839,17 +2955,17 @@ impl IdentityVaultStore for PostgresIdentityStore {
                         &now_str,
                         &pw_hash,
                         &input.housing_status,
-                        &cep_norm,
-                        &canonical_nb,
-                        &city_owned,
-                        &uf,
+                        &stored_cep,
+                        &stored_nb,
+                        &stored_city,
+                        &stored_uf,
                         &addr_hash,
                         &input.reference_facility_id,
                         &home_territory_id,
                         &home_rpa_id,
                         &exposure.status,
-                        &exposure.role,
-                        &exposure.org,
+                        &stored_role,
+                        &stored_org,
                         &exposure.relationship,
                         &consent_version,
                         &now_str,
@@ -2867,7 +2983,9 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 .query_one(&acc_sql, &[&account_id])
                 .await
                 .map_err(|e| pg_err("complete_govbr_reload", e))?;
-            Ok((row_to_pg_account(&acc_row), token, sess_expires_at))
+            let mut acc = row_to_pg_account(&acc_row);
+            decrypt_citizen_account_pii(&mut acc, key_opt)?;
+            Ok((acc, token, sess_expires_at))
         })
     }
 }

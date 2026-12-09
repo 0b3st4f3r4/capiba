@@ -29,14 +29,17 @@ use crate::auth_repo::{
     CitizenAccount, CompleteGovBrRegistrationInput, EligibilityResult, EmailOtpChallengeCreated,
     GovBrClaimsInput, GovBrLoginOutcome, GovBrOAuthState, ProfileUpdatePolicy, ProfileUpdateQuota,
     RegisterCitizenInput, TemporaryStayOut, TerritorialEligibilityPass, UpdateCitizenProfileInput,
-    build_citizen_profile_json_with_policy, cancel_temporary_stay, check_territory_eligibility,
-    complete_govbr_registration, consume_govbr_oauth_state, create_email_2fa_challenge,
-    create_govbr_oauth_state, create_session_for_account, create_temporary_stay,
-    delete_citizen_account, export_citizen_data, get_citizen_by_token,
-    get_govbr_pending_signup_preview, issue_territorial_eligibility_pass_scoped_with_pepper,
-    purge_expired_identity_records, register_citizen, register_citizen_account_only,
+    build_citizen_profile_json_with_policy_and_key, cancel_temporary_stay,
+    check_territory_eligibility, complete_govbr_registration, consume_govbr_oauth_state,
+    create_email_2fa_challenge, create_govbr_oauth_state, create_session_for_account,
+    create_temporary_stay_with_at_rest_key, decrypt_citizen_account_pii, delete_citizen_account,
+    encrypt_citizen_account_pii_in_sqlite, export_citizen_data_with_at_rest_key,
+    get_citizen_by_token_with_at_rest_key, get_govbr_pending_signup_preview,
+    issue_territorial_eligibility_pass_scoped_with_pepper, purge_expired_identity_records,
+    register_citizen_account_only_with_at_rest_key, register_citizen_with_at_rest_key,
     resend_email_2fa_challenge, resolve_or_prepare_govbr_login, revoke_session,
-    update_citizen_profile, verify_citizen_credentials, verify_email_2fa_challenge,
+    update_citizen_profile_with_at_rest_key, verify_citizen_credentials_with_at_rest_key,
+    verify_email_2fa_challenge,
 };
 use crate::capital_repo::{
     ContractAuditOut, EquivocationCertificateOut, FieldAuditQuorumOut, FiscalEdgeKind,
@@ -65,9 +68,10 @@ use crate::geo_repo::{
 };
 use crate::ledger_repo::{
     CheckpointProofBundle, IncrementalLedgerVerification, LedgerCheckpointOut, LedgerEntryOut,
-    append_event, create_signed_checkpoint, export_public_cdc_since, get_checkpoint_proof,
-    latest_checkpoint, list_checkpoints, list_pqc_key_epochs, record_pqc_key_epoch, utc_now_iso,
-    verify_chain, verify_chain_incremental,
+    MerkleAnchorLogOut, append_event, consume_frost_nonce_tx, create_signed_checkpoint,
+    export_public_cdc_since, get_checkpoint_proof, latest_checkpoint, list_checkpoints,
+    list_merkle_anchors_db, list_pqc_key_epochs, record_merkle_anchor_tx, record_pqc_key_epoch,
+    utc_now_iso, verify_chain, verify_chain_incremental,
 };
 use crate::notifications_repo::{
     AlgedonicNotificationsFeedOut, NotificationQuery, list_algedonic_notifications,
@@ -1912,6 +1916,99 @@ impl LedgerStorePort for SqliteCivicStore {
             Ok(fresh)
         }))
     }
+
+    fn consume_frost_nonce<'a>(
+        &'a self,
+        nonce_consumption_id_hex: &'a str,
+        ceremony_id_hex: Option<&'a str>,
+        assembly_id_hex: &'a str,
+        ucan_cid_hex: &'a str,
+        attempt: u64,
+        guardian_id: u16,
+    ) -> BoxFuture<'a, StoreResult<bool>> {
+        let cid = nonce_consumption_id_hex.to_owned();
+        let cer_id = ceremony_id_hex.map(str::to_owned);
+        let aid = assembly_id_hex.to_owned();
+        let ucid = ucan_cid_hex.to_owned();
+        Box::pin(self.run_write(move |conn| {
+            let tx = conn.transaction()?;
+            let sql_tx = crate::sql_db::SqliteConnRef(&tx);
+            let consumed = consume_frost_nonce_tx(
+                &sql_tx,
+                &cid,
+                cer_id.as_deref(),
+                &aid,
+                &ucid,
+                attempt,
+                guardian_id,
+            )?;
+            tx.commit()?;
+            Ok(consumed)
+        }))
+    }
+
+    fn record_merkle_anchor<'a>(
+        &'a self,
+        checkpoint_id: i64,
+        anchor_backend: &'a str,
+        external_anchor_ref: Option<&'a str>,
+        payload_json: &'a str,
+    ) -> BoxFuture<'a, StoreResult<MerkleAnchorLogOut>> {
+        let backend = anchor_backend.to_owned();
+        let ext_ref = external_anchor_ref.map(str::to_owned);
+        let payload = payload_json.to_owned();
+        Box::pin(self.run_write(move |conn| {
+            let tx = conn.transaction()?;
+            let sql_tx = crate::sql_db::SqliteConnRef(&tx);
+            let out = record_merkle_anchor_tx(
+                &sql_tx,
+                checkpoint_id,
+                &backend,
+                ext_ref.as_deref(),
+                &payload,
+            )?;
+            tx.commit()?;
+            Ok(out)
+        }))
+    }
+
+    fn list_merkle_anchors<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<MerkleAnchorLogOut>>> {
+        Box::pin(self.run_read(move |conn| {
+            let lim = i64::try_from(limit.clamp(1, 5_000)).unwrap_or(5_000);
+            let mut stmt = conn.prepare(
+                "SELECT id, checkpoint_id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                        anchor_backend, external_anchor_ref, signature_scheme, signature_hex,
+                        payload_json, created_at
+                 FROM merkle_anchors_log
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt
+                .query_map([lim], |r| {
+                    Ok(MerkleAnchorLogOut {
+                        id: r.get(0)?,
+                        checkpoint_id: r.get(1)?,
+                        seq_start: r.get(2)?,
+                        seq_end: r.get(3)?,
+                        entry_count: r.get(4)?,
+                        merkle_root: r.get(5)?,
+                        last_entry_hash: r.get(6)?,
+                        anchor_backend: r.get(7)?,
+                        external_anchor_ref: r.get(8)?,
+                        signature_scheme: r.get(9)?,
+                        signature_hex: r.get(10)?,
+                        payload_json: r.get(11)?,
+                        created_at: r.get(12)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let _ = list_merkle_anchors_db;
+            Ok(rows)
+        }))
+    }
 }
 
 impl CapitalStorePort for SqliteCivicStore {
@@ -2334,6 +2431,7 @@ impl CivicOltpStore for SqliteCivicStore {
 pub struct SqliteIdentityStore {
     identity_db_path: PathBuf,
     civic_db_path: PathBuf,
+    identity_at_rest_key: Option<[u8; 32]>,
     id_read_pool: SqliteReadPool,
     civic_read_pool: SqliteReadPool,
     write_gate: Arc<tokio::sync::Mutex<Option<PooledConn>>>,
@@ -2342,10 +2440,20 @@ pub struct SqliteIdentityStore {
 impl SqliteIdentityStore {
     #[must_use]
     pub fn new(identity_db_path: PathBuf, civic_db_path: PathBuf) -> Self {
+        Self::new_with_at_rest_key(identity_db_path, civic_db_path, None)
+    }
+
+    #[must_use]
+    pub fn new_with_at_rest_key(
+        identity_db_path: PathBuf,
+        civic_db_path: PathBuf,
+        identity_at_rest_key: Option<[u8; 32]>,
+    ) -> Self {
         let max_idle = configured_read_pool_max();
         Self {
             identity_db_path,
             civic_db_path,
+            identity_at_rest_key,
             id_read_pool: SqliteReadPool::new(max_idle),
             civic_read_pool: SqliteReadPool::new(max_idle),
             write_gate: Arc::new(tokio::sync::Mutex::new(None)),
@@ -2461,7 +2569,10 @@ impl IdentityVaultStore for SqliteIdentityStore {
         raw_token: &'a str,
     ) -> BoxFuture<'a, StoreResult<Option<CitizenAccount>>> {
         let tok = raw_token.to_owned();
-        Box::pin(self.run_id_read(move |id_conn| get_citizen_by_token(id_conn, &tok)))
+        let key = self.identity_at_rest_key;
+        Box::pin(self.run_id_read(move |id_conn| {
+            get_citizen_by_token_with_at_rest_key(id_conn, &tok, key.as_ref())
+        }))
     }
 
     fn check_territory_eligibility<'a>(
@@ -2482,8 +2593,15 @@ impl IdentityVaultStore for SqliteIdentityStore {
         secret_salt: &'a str,
     ) -> BoxFuture<'a, StoreResult<CitizenAccount>> {
         let salt = secret_salt.to_owned();
+        let key = self.identity_at_rest_key;
         Box::pin(self.run_dual_write(move |id_conn, pub_conn| {
-            register_citizen_account_only(id_conn, pub_conn, input, &salt)
+            register_citizen_account_only_with_at_rest_key(
+                id_conn,
+                pub_conn,
+                input,
+                &salt,
+                key.as_ref(),
+            )
         }))
     }
 
@@ -2493,8 +2611,9 @@ impl IdentityVaultStore for SqliteIdentityStore {
         secret_salt: &'a str,
     ) -> BoxFuture<'a, StoreResult<(CitizenAccount, String, String)>> {
         let salt = secret_salt.to_owned();
+        let key = self.identity_at_rest_key;
         Box::pin(self.run_dual_write(move |id_conn, pub_conn| {
-            register_citizen(id_conn, pub_conn, input, &salt)
+            register_citizen_with_at_rest_key(id_conn, pub_conn, input, &salt, key.as_ref())
         }))
     }
 
@@ -2507,8 +2626,15 @@ impl IdentityVaultStore for SqliteIdentityStore {
         let id_raw = identifier_raw.to_owned();
         let pw = password.to_owned();
         let salt = secret_salt.to_owned();
+        let key = self.identity_at_rest_key;
         Box::pin(self.run_id_write(move |id_conn| {
-            verify_citizen_credentials(id_conn, &id_raw, &pw, &salt)
+            verify_citizen_credentials_with_at_rest_key(
+                id_conn,
+                &id_raw,
+                &pw,
+                &salt,
+                key.as_ref(),
+            )
         }))
     }
 
@@ -2548,7 +2674,12 @@ impl IdentityVaultStore for SqliteIdentityStore {
     ) -> BoxFuture<'a, StoreResult<(CitizenAccount, EmailOtpChallengeCreated)>> {
         let cid = challenge_id.to_owned();
         let salt = secret_salt.to_owned();
-        Box::pin(self.run_id_write(move |id_conn| resend_email_2fa_challenge(id_conn, &cid, &salt)))
+        let key = self.identity_at_rest_key;
+        Box::pin(self.run_id_write(move |id_conn| {
+            let (mut acc, challenge) = resend_email_2fa_challenge(id_conn, &cid, &salt)?;
+            decrypt_citizen_account_pii(&mut acc, key.as_ref())?;
+            Ok((acc, challenge))
+        }))
     }
 
     fn verify_email_2fa_challenge<'a>(
@@ -2560,8 +2691,11 @@ impl IdentityVaultStore for SqliteIdentityStore {
         let cid = challenge_id.to_owned();
         let code = raw_code.to_owned();
         let salt = secret_salt.to_owned();
+        let key = self.identity_at_rest_key;
         Box::pin(self.run_id_write(move |id_conn| {
-            verify_email_2fa_challenge(id_conn, &cid, &code, &salt)
+            let (mut acc, tok) = verify_email_2fa_challenge(id_conn, &cid, &code, &salt)?;
+            decrypt_citizen_account_pii(&mut acc, key.as_ref())?;
+            Ok((acc, tok))
         }))
     }
 
@@ -2571,8 +2705,15 @@ impl IdentityVaultStore for SqliteIdentityStore {
         policy: ProfileUpdatePolicy,
     ) -> BoxFuture<'a, StoreResult<Value>> {
         let acc = account.clone();
+        let key = self.identity_at_rest_key;
         Box::pin(self.run_dual_read(move |id_conn, pub_conn| {
-            build_citizen_profile_json_with_policy(id_conn, pub_conn, &acc, policy)
+            build_citizen_profile_json_with_policy_and_key(
+                id_conn,
+                pub_conn,
+                &acc,
+                policy,
+                key.as_ref(),
+            )
         }))
     }
 
@@ -2582,8 +2723,9 @@ impl IdentityVaultStore for SqliteIdentityStore {
         policy: ProfileUpdatePolicy,
     ) -> BoxFuture<'a, StoreResult<Value>> {
         let aid = account_id.to_owned();
+        let key = self.identity_at_rest_key;
         Box::pin(self.run_dual_read(move |id_conn, pub_conn| {
-            export_citizen_data(id_conn, pub_conn, &aid, policy)
+            export_citizen_data_with_at_rest_key(id_conn, pub_conn, &aid, policy, key.as_ref())
         }))
     }
 
@@ -2608,8 +2750,17 @@ impl IdentityVaultStore for SqliteIdentityStore {
     ) -> BoxFuture<'a, StoreResult<(CitizenAccount, ProfileUpdateQuota)>> {
         let aid = account_id.to_owned();
         let salt = secret_salt.to_owned();
+        let key = self.identity_at_rest_key;
         Box::pin(self.run_dual_write(move |id_conn, pub_conn| {
-            update_citizen_profile(id_conn, pub_conn, &aid, input, &salt, policy)
+            update_citizen_profile_with_at_rest_key(
+                id_conn,
+                pub_conn,
+                &aid,
+                input,
+                &salt,
+                policy,
+                key.as_ref(),
+            )
         }))
     }
 
@@ -2655,8 +2806,9 @@ impl IdentityVaultStore for SqliteIdentityStore {
         let tid = territory_id.to_owned();
         let reason = stay_reason.to_owned();
         let cep_opt = cep.map(str::to_owned);
+        let key = self.identity_at_rest_key;
         Box::pin(self.run_dual_write(move |id_conn, pub_conn| {
-            create_temporary_stay(
+            create_temporary_stay_with_at_rest_key(
                 id_conn,
                 pub_conn,
                 &aid,
@@ -2664,6 +2816,7 @@ impl IdentityVaultStore for SqliteIdentityStore {
                 &reason,
                 cep_opt.as_deref(),
                 duration_days,
+                key.as_ref(),
             )
         }))
     }
@@ -2700,8 +2853,19 @@ impl IdentityVaultStore for SqliteIdentityStore {
         secret_salt: &'a str,
     ) -> BoxFuture<'a, StoreResult<GovBrLoginOutcome>> {
         let salt = secret_salt.to_owned();
+        let key = self.identity_at_rest_key;
         Box::pin(self.run_id_write(move |id_conn| {
-            resolve_or_prepare_govbr_login(id_conn, claims, &salt)
+            let outcome = resolve_or_prepare_govbr_login(id_conn, claims, &salt)?;
+            match outcome {
+                GovBrLoginOutcome::Authenticated(mut acc) => {
+                    if let Some(ref k) = key {
+                        encrypt_citizen_account_pii_in_sqlite(id_conn, &acc.id, k)?;
+                    }
+                    decrypt_citizen_account_pii(&mut acc, key.as_ref())?;
+                    Ok(GovBrLoginOutcome::Authenticated(acc))
+                }
+                other => Ok(other),
+            }
         }))
     }
 
@@ -2719,8 +2883,15 @@ impl IdentityVaultStore for SqliteIdentityStore {
         secret_salt: &'a str,
     ) -> BoxFuture<'a, StoreResult<(CitizenAccount, String, String)>> {
         let salt = secret_salt.to_owned();
+        let key = self.identity_at_rest_key;
         Box::pin(self.run_dual_write(move |id_conn, pub_conn| {
-            complete_govbr_registration(id_conn, pub_conn, input, &salt)
+            let (mut acc, tok, exp) =
+                complete_govbr_registration(id_conn, pub_conn, input, &salt)?;
+            if let Some(ref k) = key {
+                encrypt_citizen_account_pii_in_sqlite(id_conn, &acc.id, k)?;
+            }
+            decrypt_citizen_account_pii(&mut acc, key.as_ref())?;
+            Ok((acc, tok, exp))
         }))
     }
 }

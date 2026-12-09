@@ -66,7 +66,19 @@ pub async fn frost_ceremony_handler(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| {
+            state
+                .ha_nonce_config
+                .anchor_store_backend
+                .is_persistent_db()
+                .then(|| {
+                    format!(
+                        "{}:merkle_anchors_log",
+                        state.ha_nonce_config.anchor_store_backend.as_str()
+                    )
+                })
+        });
     let auth_msg = format!(
         "capiba:federation:frost:v1|{}|{}|{}",
         scope,
@@ -237,6 +249,36 @@ pub async fn frost_ceremony_handler(
         )
         .await?;
 
+    let anchor_log = if state
+        .ha_nonce_config
+        .anchor_store_backend
+        .is_persistent_db()
+    {
+        let payload_str = json!({
+            "checkpoint_id": checkpoint_id,
+            "territory_scope": scope,
+            "threshold": threshold,
+            "total_signers": total,
+            "assembly_id_hex": hex::encode(assembly_id),
+            "ucan_cid_hex": hex::encode(ucan_cid),
+            "attempt": attempt,
+        })
+        .to_string();
+        Some(
+            state
+                .oltp
+                .record_merkle_anchor(
+                    cp.id,
+                    state.ha_nonce_config.anchor_store_backend.as_str(),
+                    anchor_ref.as_deref(),
+                    &payload_str,
+                )
+                .await?,
+        )
+    } else {
+        None
+    };
+
     let fed_stage3 = Arc::clone(&state.federation);
     let cp_id_s3 = checkpoint_id.clone();
     let scope_s3 = scope.clone();
@@ -252,6 +294,9 @@ pub async fn frost_ceremony_handler(
                 ucan_cid,
                 attempt,
             };
+            rt.nonce_store
+                .consume_ceremony_nonce(ceremony_key, 1)
+                .map_err(ApiError::from)?;
             let now_ts = unix_now_secs();
             let seq_u64 = u64::try_from(seq_end_s3.max(0)).unwrap_or(0);
             let envelope = if let Some((committee, signers, subs, kind)) = quota_plan {
@@ -319,6 +364,13 @@ pub async fn frost_ceremony_handler(
             "dkg_committee_root_sha256": dkg_committee_root_sha256,
             "committee_quota_sha256": committee_quota_sha256,
             "checkpoint": cp,
+            "merkle_anchor_log": anchor_log,
+            "ha_config": {
+                "shared_nonce_store": state.ha_nonce_config.shared_nonce_store,
+                "nonce_store_backend": state.ha_nonce_config.nonce_store_backend.as_str(),
+                "anchor_store_backend": state.ha_nonce_config.anchor_store_backend.as_str(),
+                "replicas": state.ha_nonce_config.replicas,
+            },
             "ledger_verification": {
                 "valid": ver.valid,
                 "checked_entries": ver.checked_entries,

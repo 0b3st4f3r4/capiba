@@ -1056,7 +1056,27 @@ mod tests {
         let ver_tsa = verify_temporal_vault_seal(&conn, &kp, &rec2.seal_id).expect("verify tsa");
         assert!(ver_tsa.externally_anchored);
 
-        // 3. Forged sealing_signature_hex re-signed by rogue server receipt MUST fail author signature check
+        // 3. WORM triggers block normal UPDATE/DELETE; simulating out-of-band disk corruption
+        // (dropping triggers in isolated test) still fails author signature verification on read.
+        assert!(
+            conn.execute(
+                "UPDATE temporal_vault_seals SET sealing_signature_hex = ?1 WHERE id = ?2",
+                params![ "11".repeat(64), rec.seal_id ],
+            )
+            .is_err(),
+            "WORM trigger must block UPDATE on temporal_vault_seals"
+        );
+        assert!(
+            conn.execute(
+                "DELETE FROM temporal_vault_seals WHERE id = ?1",
+                params![rec.seal_id],
+            )
+            .is_err(),
+            "WORM trigger must block DELETE on temporal_vault_seals"
+        );
+        conn.execute_batch("DROP TRIGGER IF EXISTS trg_temporal_vault_seals_no_update;")
+            .expect("drop trigger in isolated test to simulate physical file corruption");
+
         let forged_sig = "11".repeat(64);
         let mut parsed: Value = serde_json::from_str(&rec.receipt_json).expect("json");
         parsed["payload"]["sealing_signature_hex"] = Value::String(forged_sig.clone());

@@ -1166,6 +1166,23 @@ CREATE INDEX IF NOT EXISTS idx_vault_seals_pubkey
 CREATE INDEX IF NOT EXISTS idx_vault_seals_evidence
     ON temporal_vault_seals(evidence_sha256);
 
+CREATE OR REPLACE FUNCTION capiba_temporal_vault_seals_immutable()
+RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'temporal_vault_seals is append-only (WORM): % is forbidden', TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_temporal_vault_seals_no_update ON temporal_vault_seals;
+CREATE TRIGGER trg_temporal_vault_seals_no_update
+BEFORE UPDATE ON temporal_vault_seals
+FOR EACH ROW EXECUTE FUNCTION capiba_temporal_vault_seals_immutable();
+
+DROP TRIGGER IF EXISTS trg_temporal_vault_seals_no_delete ON temporal_vault_seals;
+CREATE TRIGGER trg_temporal_vault_seals_no_delete
+BEFORE DELETE ON temporal_vault_seals
+FOR EACH ROW EXECUTE FUNCTION capiba_temporal_vault_seals_immutable();
+
 -- 30. Notificações Algedônicas Permanentes
 CREATE TABLE IF NOT EXISTS algedonic_notifications (
     id BIGSERIAL PRIMARY KEY,
@@ -1672,3 +1689,82 @@ CREATE INDEX IF NOT EXISTS idx_territory_flows_origin
     ON territory_flows(origin_territory_id, flow_kind, reference_year);
 CREATE INDEX IF NOT EXISTS idx_territory_flows_dest
     ON territory_flows(destination_territory_id, flow_kind, reference_year);
+
+-- 42. HA Multi-Réplica: Consumo atômico persistente de nonces FROST (anti-reuso / rollback R0)
+CREATE TABLE IF NOT EXISTS frost_consumed_nonces (
+    nonce_consumption_id_hex TEXT PRIMARY KEY,
+    ceremony_id_hex TEXT,
+    assembly_id_hex TEXT NOT NULL,
+    ucan_cid_hex TEXT NOT NULL,
+    attempt BIGINT NOT NULL CHECK (attempt >= 1),
+    guardian_id INTEGER NOT NULL DEFAULT 0,
+    consumed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_frost_consumed_nonces_ceremony
+    ON frost_consumed_nonces(assembly_id_hex, ucan_cid_hex, guardian_id, attempt DESC);
+
+CREATE OR REPLACE FUNCTION capiba_frost_consumed_nonces_immutable()
+RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'frost_consumed_nonces is append-only (WORM): % is forbidden', TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_frost_consumed_nonces_no_update ON frost_consumed_nonces;
+CREATE TRIGGER trg_frost_consumed_nonces_no_update
+BEFORE UPDATE ON frost_consumed_nonces
+FOR EACH ROW EXECUTE FUNCTION capiba_frost_consumed_nonces_immutable();
+
+DROP TRIGGER IF EXISTS trg_frost_consumed_nonces_no_delete ON frost_consumed_nonces;
+CREATE TRIGGER trg_frost_consumed_nonces_no_delete
+BEFORE DELETE ON frost_consumed_nonces
+FOR EACH ROW EXECUTE FUNCTION capiba_frost_consumed_nonces_immutable();
+
+CREATE TABLE IF NOT EXISTS frost_pending_nonces (
+    ceremony_id_hex TEXT NOT NULL,
+    guardian_id INTEGER NOT NULL,
+    assembly_id_hex TEXT NOT NULL,
+    ucan_cid_hex TEXT NOT NULL,
+    attempt BIGINT NOT NULL CHECK (attempt >= 1),
+    sealed_nonce_hex TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (ceremony_id_hex, guardian_id)
+);
+
+-- 43. HA Multi-Réplica: Registro persistente de âncoras Merkle em PostgreSQL
+CREATE TABLE IF NOT EXISTS merkle_anchors_log (
+    id BIGSERIAL PRIMARY KEY,
+    checkpoint_id BIGINT NOT NULL UNIQUE REFERENCES ledger_checkpoints(id) ON DELETE RESTRICT,
+    seq_start BIGINT NOT NULL,
+    seq_end BIGINT NOT NULL,
+    entry_count BIGINT NOT NULL,
+    merkle_root TEXT NOT NULL,
+    last_entry_hash TEXT NOT NULL,
+    anchor_backend TEXT NOT NULL,
+    external_anchor_ref TEXT,
+    signature_scheme TEXT,
+    signature_hex TEXT,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_merkle_anchors_log_seq_end
+    ON merkle_anchors_log(seq_end DESC);
+
+CREATE OR REPLACE FUNCTION capiba_merkle_anchors_log_immutable()
+RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'merkle_anchors_log is append-only (WORM): % is forbidden', TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_merkle_anchors_log_no_update ON merkle_anchors_log;
+CREATE TRIGGER trg_merkle_anchors_log_no_update
+BEFORE UPDATE ON merkle_anchors_log
+FOR EACH ROW EXECUTE FUNCTION capiba_merkle_anchors_log_immutable();
+
+DROP TRIGGER IF EXISTS trg_merkle_anchors_log_no_delete ON merkle_anchors_log;
+CREATE TRIGGER trg_merkle_anchors_log_no_delete
+BEFORE DELETE ON merkle_anchors_log
+FOR EACH ROW EXECUTE FUNCTION capiba_merkle_anchors_log_immutable();

@@ -613,11 +613,35 @@ async fn full_brazil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    let (st, ch_ok) = send_json(
+    // Citizen-only session without OSC/operator Ed25519 signature MUST fail 403
+    let (st_cit_ch, _) = send_json(
         &app,
         Method::POST,
         "/api/authorities/sec-educ-recife/official-channels",
         Some(&token1),
+        Some(json!({
+            "community_org_id": "org-rpa6-ibura-em-rede",
+            "channel_type": "ouvidoria_oficial",
+            "channel_value": "https://ouvidoria.recife.pe.gov.br/",
+            "justification": "Tentativa sem assinatura Ed25519 da OSC."
+        })),
+    )
+    .await;
+    assert_eq!(st_cit_ch, StatusCode::FORBIDDEN);
+
+    let ch_nonce = "e2e-osc-ch-1";
+    let ch_msg = "capiba:official-channel:v1|sec-educ-recife|ouvidoria_oficial|https://ouvidoria.recife.pe.gov.br/|e2e-osc-ch-1";
+    let ch_sig = hex::encode(osc_sk.sign(ch_msg.as_bytes()).to_bytes());
+    let (st, _, ch_ok) = send_json_with_headers(
+        &app,
+        Method::POST,
+        "/api/authorities/sec-educ-recife/official-channels",
+        Some(&token1),
+        &[
+            ("x-capiba-org-pubkey", &osc_pk_hex),
+            ("x-capiba-org-signature", &ch_sig),
+            ("x-capiba-nonce", ch_nonce),
+        ],
         Some(json!({
             "community_org_id": "org-rpa6-ibura-em-rede",
             "channel_type": "ouvidoria_oficial",

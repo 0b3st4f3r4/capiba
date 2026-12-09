@@ -23,7 +23,8 @@ use capiba_core::privacy::sanitize_signal_text;
 use capiba_core::regional::is_pre_emancipation_for_ibge;
 use capiba_core::reputation::{
     LoaFunctionExecution, OfficialOutcomeInput, PNE_IDEB_EARLY_YEARS_TARGET_X10,
-    PNE_IDEB_LATE_YEARS_TARGET_X10, compute_loa_material_floor, compute_official_outcome_index,
+    PNE_IDEB_LATE_YEARS_TARGET_X10, SusCirHospitalContext, compute_loa_material_floor,
+    compute_official_outcome_index_with_cir,
 };
 use capiba_core::sha256::sha256_hex;
 use capiba_lakehouse::CapibaLakehouse;
@@ -1497,6 +1498,70 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             n_obs: i64,
             reserve_brl: Option<i64>,
         }
+        let mut cir_groups_by_mun: HashMap<String, Vec<String>> = HashMap::new();
+        let mut muns_by_cir_group: HashMap<String, Vec<String>> = HashMap::new();
+        let cir_link_rows = db
+            .query_rows_async(
+                "SELECT DISTINCT tc.ancestor_id, tc.descendant_id
+                 FROM territory_closure tc
+                 LEFT JOIN territory_meshes tm ON tm.mesh_id = tc.mesh_id
+                 JOIN territories desc_t ON desc_t.id = tc.descendant_id
+                 WHERE tc.depth >= 1
+                   AND (tc.mesh_id = 'sus_cir' OR tm.mesh_kind = 'sus_cir')
+                   AND tc.ancestor_id != tc.descendant_id
+                   AND desc_t.level = 'municipality'
+                 UNION
+                 SELECT DISTINCT m.parent_territory_id, m.child_territory_id
+                 FROM territory_memberships m
+                 LEFT JOIN territory_meshes tm ON tm.mesh_id = m.mesh_id
+                 JOIN territories desc_t ON desc_t.id = m.child_territory_id
+                 WHERE (m.mesh_id = 'sus_cir' OR tm.mesh_kind = 'sus_cir')
+                   AND m.parent_territory_id != m.child_territory_id
+                   AND desc_t.level = 'municipality'",
+                &[],
+            )
+            .await?;
+        for r in &cir_link_rows {
+            let cir_id = r.get_string(0)?;
+            let mun_id = r.get_string(1)?;
+            cir_groups_by_mun
+                .entry(mun_id.clone())
+                .or_default()
+                .push(cir_id.clone());
+            muns_by_cir_group.entry(cir_id).or_default().push(mun_id);
+        }
+
+        let latest_pop_and_beds_asof = |target_tid: &str, yr: i32| -> (Option<i64>, Option<i64>) {
+            let mut m_pop: Option<i64> = None;
+            let mut m_beds: Option<i64> = None;
+            let mut m_beds_fallback: Option<i64> = None;
+            for ((t, _), items) in
+                ind_by_tid_year.range((target_tid.to_owned(), i32::MIN)..=(target_tid.to_owned(), yr))
+            {
+                if t != target_tid {
+                    continue;
+                }
+                for (k, v, _, _, codd_tag) in items {
+                    if *codd_tag == 0 {
+                        if k == "populacao_total" && *v > 0 {
+                            m_pop = Some((*v + 5_000) / 10_000);
+                        } else if k == "cnes_leitos_sus" && *v >= 0 {
+                            m_beds = Some((*v + 5_000) / 10_000);
+                        } else if k == "leitos_sus" && *v >= 0 {
+                            m_beds_fallback = Some((*v + 5_000) / 10_000);
+                        }
+                    } else if k == "populacao_total" {
+                        m_pop = None;
+                    } else if k == "cnes_leitos_sus" {
+                        m_beds = None;
+                    } else if k == "leitos_sus" {
+                        m_beds_fallback = None;
+                    }
+                }
+            }
+            (m_pop, m_beds.or(m_beds_fallback))
+        };
+
         // Composição as-of `y <= yr` evita falsos `Score::Missing` em fontes assíncronas reais (`@cross-verifier` P0).
         let compute_year_axes = |tid: &str, uf: &str, yr: i32| -> YearAxesComputed {
             let mut latest_by_key: BTreeMap<&str, (i64, bool, Option<&str>, i32)> = BTreeMap::new();
@@ -1804,35 +1869,96 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 None
             };
             let has_loa_ingested = u32::from(loa_exec_ppm.is_some());
-            let score = compute_official_outcome_index(&OfficialOutcomeInput {
-                ideb_anos_iniciais_x10: get_tenth("ideb_anos_iniciais"),
-                ideb_anos_finais_x10: get_tenth("ideb_anos_finais"),
-                ideb_anos_iniciais_target_x10: target_ai,
-                ideb_anos_finais_target_x10: target_af,
-                infant_mortality_x100: get_cent("taxa_mortalidade_infantil"),
-                infant_mortality_smoothed_x100,
-                small_live_births_lt_100: small_births,
-                sanitation_pct_x10: get_tenth("saneamento_adequado_pct"),
-                literacy_pct_x10: get_tenth("taxa_alfabetizacao_pct"),
-                loa_execution_ppm: loa_exec_ppm,
-                cnes_per_100k_x100,
-                esf_teams_per_10k_x100,
-                sus_beds_per_1k_x100,
-                cnes_ambulatory_hours_per_10k_x100,
-                schools_per_10k_youth_x100,
-                enrolled_per_100_youth_x100,
-                official_provenance_coverage_ppm,
-                pncp_transparency_ppm,
-                cultural_sports_per_100k_x100,
-                ingested_sources: ingested_sources.max(has_loa_ingested),
-                entity_omissions_verified,
-                pending_connectors,
-                unavailable_sources,
-                measured_zero_sources,
-                inapplicable_sources,
-                capacity_constrained_gaps,
-                ..OfficialOutcomeInput::default()
-            });
+            let cir_ctx = if let Some(cir_ids) = cir_groups_by_mun.get(tid) {
+                let mut best_cir_beds_per_1k_x100: Option<i64> = None;
+                for cir_id in cir_ids {
+                    let mut cir_beds_sum = 0_i64;
+                    let mut cir_pop_sum = 0_i64;
+                    let mut other_or_cir_reported_beds = false;
+                    if let Some(members) = muns_by_cir_group.get(cir_id) {
+                        for m_tid in members {
+                            let (m_pop, m_beds) = latest_pop_and_beds_asof(m_tid, yr);
+                            if let Some(p) = m_pop.filter(|&p| p > 0) {
+                                cir_pop_sum = cir_pop_sum.saturating_add(p);
+                            }
+                            if let Some(b) = m_beds {
+                                cir_beds_sum = cir_beds_sum.saturating_add(b);
+                                if m_tid != tid {
+                                    other_or_cir_reported_beds = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!other_or_cir_reported_beds && cir_beds_sum == 0) || cir_pop_sum <= 0 {
+                        let (c_pop, c_beds) = latest_pop_and_beds_asof(cir_id, yr);
+                        if !other_or_cir_reported_beds
+                            && cir_beds_sum == 0
+                            && let Some(b) = c_beds
+                        {
+                            cir_beds_sum = b;
+                            other_or_cir_reported_beds = true;
+                        }
+                        if cir_pop_sum <= 0
+                            && let Some(p) = c_pop.filter(|&p| p > 0)
+                        {
+                            cir_pop_sum = p;
+                        }
+                    }
+                    if (cir_beds_sum > 0 || other_or_cir_reported_beds)
+                        && cir_pop_sum > 0
+                        && let Ok(rate_x100) = i64::try_from(
+                            (i128::from(cir_beds_sum) * 100_000) / i128::from(cir_pop_sum),
+                        )
+                    {
+                        best_cir_beds_per_1k_x100 = Some(
+                            best_cir_beds_per_1k_x100.map_or(rate_x100, |prev| prev.max(rate_x100)),
+                        );
+                    }
+                }
+                SusCirHospitalContext {
+                    population_total: pop_n,
+                    sus_cir_pactuated: !cir_ids.is_empty(),
+                    cir_sus_beds_per_1k_x100: best_cir_beds_per_1k_x100,
+                }
+            } else {
+                SusCirHospitalContext {
+                    population_total: pop_n,
+                    sus_cir_pactuated: false,
+                    cir_sus_beds_per_1k_x100: None,
+                }
+            };
+            let score = compute_official_outcome_index_with_cir(
+                &OfficialOutcomeInput {
+                    ideb_anos_iniciais_x10: get_tenth("ideb_anos_iniciais"),
+                    ideb_anos_finais_x10: get_tenth("ideb_anos_finais"),
+                    ideb_anos_iniciais_target_x10: target_ai,
+                    ideb_anos_finais_target_x10: target_af,
+                    infant_mortality_x100: get_cent("taxa_mortalidade_infantil"),
+                    infant_mortality_smoothed_x100,
+                    small_live_births_lt_100: small_births,
+                    sanitation_pct_x10: get_tenth("saneamento_adequado_pct"),
+                    literacy_pct_x10: get_tenth("taxa_alfabetizacao_pct"),
+                    loa_execution_ppm: loa_exec_ppm,
+                    cnes_per_100k_x100,
+                    esf_teams_per_10k_x100,
+                    sus_beds_per_1k_x100,
+                    cnes_ambulatory_hours_per_10k_x100,
+                    schools_per_10k_youth_x100,
+                    enrolled_per_100_youth_x100,
+                    official_provenance_coverage_ppm,
+                    pncp_transparency_ppm,
+                    cultural_sports_per_100k_x100,
+                    ingested_sources: ingested_sources.max(has_loa_ingested),
+                    entity_omissions_verified,
+                    pending_connectors,
+                    unavailable_sources,
+                    measured_zero_sources,
+                    inapplicable_sources,
+                    capacity_constrained_gaps,
+                    ..OfficialOutcomeInput::default()
+                },
+                &cir_ctx,
+            );
             YearAxesComputed {
                 s_epi_ppm: score.s_epi_ppm,
                 s_vital_ppm: score.s_vital_ppm,
@@ -2864,7 +2990,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
     }
 
     // 4c. SanitizedSignals: sinais públicos coletivos já validados por ECA/LGPD,
-    // excluindo logged, retracted, flagged_anomaly, mediated_institutional, embargoed_pending_guarantor e small_cell.
+    // excluindo logged, retracted, flagged_anomaly, mediated_institutional, embargoed_pending_guarantor, auto_escalated_168h e small_cell.
     {
         let terr_rows = db
             .query_rows_async("SELECT id, parent_id, level FROM territories", &[])
@@ -2900,7 +3026,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                 "SELECT territory_id, COUNT(*)
                  FROM algedonic_signals
                  WHERE trust_tier NOT IN ('logged', 'flagged_anomaly', 'retracted')
-                   AND COALESCE(embargo_status, 'none') != 'embargoed_pending_guarantor'
+                   AND COALESCE(embargo_status, 'none') NOT IN ('embargoed_pending_guarantor', 'auto_escalated_168h')
                  GROUP BY territory_id",
                 &[],
             )
@@ -2921,7 +3047,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
                      'corroborated', 'alert_ready', 'dispatched',
                      'response_under_review', 'resolved_confirmed', 'reopened', 'escalated'
                  )
-                   AND COALESCE(s.embargo_status, 'none') != 'embargoed_pending_guarantor'
+                   AND COALESCE(s.embargo_status, 'none') NOT IN ('embargoed_pending_guarantor', 'auto_escalated_168h')
                  ORDER BY s.id ASC",
                 &[],
             )
@@ -5124,6 +5250,257 @@ mod tests {
         assert!(
             gold_tcut.iter().any(|g| g.territory_id == "br-pe-small"),
             "bitemporal t_cut=2024-12-31 must find 2023 row recorded in 2024-05-01"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn vec_sanitized_signals_excludes_auto_escalated_168h_from_k_eligible_and_index() {
+        use capiba_lakehouse::vector::{HybridRetrievalOutcome, VectorScopeFilter};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_sync_vec_embargo_168h_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let stat = tmp.join("static");
+        std::fs::create_dir_all(&stat).unwrap();
+        let db_path = tmp.join("vec_embargo.sqlite");
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        db.init_schema_async().await.expect("init schema");
+
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, name, level, parent_id, metadata_json, created_at)
+                 VALUES ('br-pe', 'Pernambuco', 'state', NULL, '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+                        ('br-pe-ktest', 'Cidade K-Test', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+                        ('br-pe-full', 'Cidade Full-Test', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+                 VALUES ('br-pe-ktest', 'populacao_total', 500000000, 'hab', 2025, 'IBGE', '2026-01-01T00:00:00Z'),
+                        ('br-pe-full', 'populacao_total', 500000000, 'hab', 2025, 'IBGE', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, created_at)
+                 VALUES ('au-ktest', 'Secretaria Saude', 'executive', 'secretariat_or_ministry', 'municipal', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            // br-pe-ktest: 3 normal corroborated + 3 auto_escalated_168h => k_eligible MUST be 3 (<5), so small_cell suppresses ALL 6!
+            for idx in 1..=3 {
+                tx.execute(
+                    "INSERT INTO algedonic_signals (
+                        id, protocol_code, territory_id, policy_domain_code, demand_nature,
+                        federative_sphere, primary_authority_unit_id, severity, algedonic_score_x100,
+                        summary, reporter_pseudonym_hash, trust_tier, embargo_status, created_at, updated_at
+                     ) VALUES (?1, ?2, 'br-pe-ktest', 'saude', 'service_or_infrastructure_gap', 'municipal', 'au-ktest', 4, 400, ?3, ?4, 'corroborated', 'none', '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')",
+                    &[
+                        capiba_store::sql_db::SqlParam::from(format!("sig-k-norm-{idx}")),
+                        capiba_store::sql_db::SqlParam::from(format!("CAP-K-NORM-{idx}")),
+                        capiba_store::sql_db::SqlParam::from(format!("Falta de insumos na unidade basica ktest {idx}")),
+                        capiba_store::sql_db::SqlParam::from(format!("rep-k-norm-{idx}")),
+                    ],
+                )?;
+            }
+            for idx in 1..=3 {
+                tx.execute(
+                    "INSERT INTO algedonic_signals (
+                        id, protocol_code, territory_id, policy_domain_code, demand_nature,
+                        federative_sphere, primary_authority_unit_id, severity, algedonic_score_x100,
+                        summary, reporter_pseudonym_hash, trust_tier, embargo_status, created_at, updated_at
+                     ) VALUES (?1, ?2, 'br-pe-ktest', 'saude', 'service_or_infrastructure_gap', 'municipal', 'au-ktest', 5, 800, ?3, ?4, 'escalated', 'auto_escalated_168h', '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')",
+                    &[
+                        capiba_store::sql_db::SqlParam::from(format!("sig-k-emb-{idx}")),
+                        capiba_store::sql_db::SqlParam::from(format!("CAP-K-EMB-{idx}")),
+                        capiba_store::sql_db::SqlParam::from(format!("Relato sensivel embargado 168h ktest {idx}")),
+                        capiba_store::sql_db::SqlParam::from(format!("rep-k-emb-{idx}")),
+                    ],
+                )?;
+            }
+            // br-pe-full: 5 normal corroborated (k_eligible=5 >= 5) + 1 auto_escalated_168h => ONLY the 5 normal signals may enter vec_sanitized_signals!
+            for idx in 1..=5 {
+                tx.execute(
+                    "INSERT INTO algedonic_signals (
+                        id, protocol_code, territory_id, policy_domain_code, demand_nature,
+                        federative_sphere, primary_authority_unit_id, severity, algedonic_score_x100,
+                        summary, reporter_pseudonym_hash, trust_tier, embargo_status, created_at, updated_at
+                     ) VALUES (?1, ?2, 'br-pe-full', 'saude', 'service_or_infrastructure_gap', 'municipal', 'au-ktest', 4, 400, ?3, ?4, 'corroborated', 'none', '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')",
+                    &[
+                        capiba_store::sql_db::SqlParam::from(format!("sig-f-norm-{idx}")),
+                        capiba_store::sql_db::SqlParam::from(format!("CAP-F-NORM-{idx}")),
+                        capiba_store::sql_db::SqlParam::from(format!("Falta de agua na escola fulltest {idx}")),
+                        capiba_store::sql_db::SqlParam::from(format!("rep-f-norm-{idx}")),
+                    ],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO algedonic_signals (
+                    id, protocol_code, territory_id, policy_domain_code, demand_nature,
+                    federative_sphere, primary_authority_unit_id, severity, algedonic_score_x100,
+                    summary, reporter_pseudonym_hash, trust_tier, embargo_status, created_at, updated_at
+                 ) VALUES ('sig-f-emb-1', 'CAP-F-EMB-1', 'br-pe-full', 'saude', 'service_or_infrastructure_gap', 'municipal', 'au-ktest', 5, 900, 'Segredo embargado 168h fulltest', 'rep-f-emb-1', 'escalated', 'auto_escalated_168h', '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed vec embargo");
+
+        let emb = DeterministicHashEmbedder::default();
+        let lk_dir = tmp.join("lakehouse");
+        let _rep = sync_lakehouse_from_db_with_embedder(&db, &stat, &lk_dir, None, &emb)
+            .await
+            .expect("sync vec embargo");
+        let lk = CapibaLakehouse::open_local(lk_dir);
+
+        // 1. br-pe-ktest must have ZERO hits (k_eligible = 3 < 5 after excluding auto_escalated_168h)
+        let q_ktest = emb.embed_batch(&["insumos unidade basica ktest"]).await.unwrap();
+        let out_ktest = lk
+            .vector
+            .hybrid_search(
+                VectorCollection::SanitizedSignals,
+                emb.spec(),
+                "insumos unidade basica ktest",
+                &q_ktest[0],
+                &VectorScopeFilter {
+                    territory_id: Some(String::from("br-pe-ktest")),
+                    ..Default::default()
+                },
+                20,
+            )
+            .await
+            .unwrap();
+        if let HybridRetrievalOutcome::Hits { hits, .. } = out_ktest {
+            assert!(
+                hits.is_empty(),
+                "auto_escalated_168h must NOT inflate k_eligible in vec_sanitized_signals: {hits:?}"
+            );
+        }
+
+        // 2. br-pe-full must index the 5 normal signals and NEVER index sig-f-emb-1 (auto_escalated_168h)
+        let q_full = emb.embed_batch(&["embargado 168h fulltest agua escola"]).await.unwrap();
+        let out_full = lk
+            .vector
+            .hybrid_search(
+                VectorCollection::SanitizedSignals,
+                emb.spec(),
+                "embargado 168h fulltest agua escola",
+                &q_full[0],
+                &VectorScopeFilter {
+                    territory_id: Some(String::from("br-pe-full")),
+                    ..Default::default()
+                },
+                20,
+            )
+            .await
+            .unwrap();
+        match out_full {
+            HybridRetrievalOutcome::Hits { hits, .. } => {
+                assert_eq!(hits.len(), 5, "expected only 5 non-embargoed signals: {hits:?}");
+                assert!(
+                    !hits.iter().any(|h| h.ref_id == "SIG:CAP-F-EMB-1" || h.excerpt.contains("Segredo embargado")),
+                    "auto_escalated_168h signal must never enter vec_sanitized_signals: {hits:?}"
+                );
+            }
+            other => panic!("expected hits for br-pe-full, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn gold_sync_hydrates_sus_cir_hospital_context_for_small_municipality_lt_20k() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_sync_sus_cir_lt20k_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let stat = tmp.join("static");
+        std::fs::create_dir_all(&stat).unwrap();
+        let db_path = tmp.join("sus_cir_gold.sqlite");
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+        db.init_schema_async().await.expect("init schema");
+
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, name, level, parent_id, metadata_json, created_at)
+                 VALUES ('br-pe', 'Pernambuco', 'state', NULL, '{\"uf\":\"PE\"}', '2025-01-01T00:00:00Z'),
+                        ('br-pe-mun-small', 'Mun Pequeno CIR', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2025-01-01T00:00:00Z'),
+                        ('br-pe-mun-no-cir', 'Mun Pequeno Sem CIR', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2025-01-01T00:00:00Z'),
+                        ('br-pe-mun-hub', 'Mun Polo CIR', 'municipality', 'br-pe', '{\"uf\":\"PE\"}', '2025-01-01T00:00:00Z'),
+                        ('cir-pe-agreste', 'CIR Agreste', 'health_region', NULL, '{\"uf\":\"PE\",\"mesh_id\":\"sus_cir\"}', '2025-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_meshes (mesh_id, mesh_kind, vintage_year, valid_from, is_exact_partition, source_name, created_at)
+                 VALUES ('sus_cir', 'sus_cir', 2025, '2025-01-01', 0, 'DATASUS CIR', '2025-01-01T00:00:00Z')",
+                &[],
+            )?;
+            tx.execute(
+                "INSERT INTO territory_closure (mesh_id, ancestor_id, descendant_id, depth)
+                 VALUES ('sus_cir', 'cir-pe-agreste', 'br-pe-mun-small', 1),
+                        ('sus_cir', 'cir-pe-agreste', 'br-pe-mun-hub', 1)",
+                &[],
+            )?;
+            // Small municipality < 20k (10_000 hab) has 0 local SUS beds (`cnes_leitos_sus = 0`),
+            // while hub (90_000 hab) has 250 SUS beds => regional CIR density = 250 / 100k = 2.50/1k (250_x100 -> 1_000_000 ppm!).
+            tx.execute(
+                "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+                 VALUES ('br-pe-mun-small', 'populacao_total', 100000000, 'hab', 2025, 'IBGE', '2026-01-01T00:00:00Z'),
+                        ('br-pe-mun-small', 'cnes_leitos_sus', 0, 'leitos', 2025, 'CNES', '2026-01-01T00:00:00Z'),
+                        ('br-pe-mun-small', 'cnes_equipes_esf', 30000, 'equipes', 2025, 'CNES', '2026-01-01T00:00:00Z'),
+                        ('br-pe-mun-small', 'saneamento_adequado_pct', 900000, '%', 2025, 'SNIS', '2026-01-01T00:00:00Z'),
+                        ('br-pe-mun-small', 'taxa_mortalidade_infantil', 100000, 'por_mil', 2025, 'SIM', '2026-01-01T00:00:00Z'),
+                        ('br-pe-mun-small', 'taxa_alfabetizacao_pct', 920000, '%', 2025, 'IBGE', '2026-01-01T00:00:00Z'),
+                        ('br-pe-mun-no-cir', 'populacao_total', 100000000, 'hab', 2025, 'IBGE', '2026-01-01T00:00:00Z'),
+                        ('br-pe-mun-no-cir', 'cnes_leitos_sus', 0, 'leitos', 2025, 'CNES', '2026-01-01T00:00:00Z'),
+                        ('br-pe-mun-no-cir', 'cnes_equipes_esf', 30000, 'equipes', 2025, 'CNES', '2026-01-01T00:00:00Z'),
+                        ('br-pe-mun-no-cir', 'saneamento_adequado_pct', 900000, '%', 2025, 'SNIS', '2026-01-01T00:00:00Z'),
+                        ('br-pe-mun-no-cir', 'taxa_mortalidade_infantil', 100000, 'por_mil', 2025, 'SIM', '2026-01-01T00:00:00Z'),
+                        ('br-pe-mun-no-cir', 'taxa_alfabetizacao_pct', 920000, '%', 2025, 'IBGE', '2026-01-01T00:00:00Z'),
+                        ('br-pe-mun-hub', 'populacao_total', 900000000, 'hab', 2025, 'IBGE', '2026-01-01T00:00:00Z'),
+                        ('br-pe-mun-hub', 'cnes_leitos_sus', 2500000, 'leitos', 2025, 'CNES', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed sus_cir lt 20k");
+
+        let rep = sync_lakehouse(&db_path, &stat, None)
+            .await
+            .expect("sync sus_cir");
+        let lk = CapibaLakehouse::open_local(PathBuf::from(&rep.lakehouse_dir));
+        let gold = lk
+            .iceberg
+            .compute_gold_snapshots_sync(None, Some("PE"))
+            .expect("gold sus_cir");
+        let row = gold
+            .iter()
+            .find(|r| r.territory_id == "br-pe-mun-small")
+            .expect("small mun gold row");
+        assert_eq!(
+            row.s_vital_ppm,
+            Some(750_000),
+            "municipality < 20k with pactuated sus_cir hospital network must use CIR beds (750k from mort=10.0) instead of local 0 collapse: {row:?}"
+        );
+        let cue = capiba_core::civic_stoch::Level1Cue::unpack(row.level1_packed_byte).unwrap();
+        assert!(
+            !cue.algedonic,
+            "municipality < 20k covered by sus_cir must not trigger algedonic vital collapse"
+        );
+
+        let row_no_cir = gold
+            .iter()
+            .find(|r| r.territory_id == "br-pe-mun-no-cir")
+            .expect("unpactuated small mun gold row");
+        assert_eq!(
+            row_no_cir.s_vital_ppm,
+            Some(0),
+            "control municipality < 20k WITHOUT sus_cir and 0 local beds must still report s_vital=0: {row_no_cir:?}"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

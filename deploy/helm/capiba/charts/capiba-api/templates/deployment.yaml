@@ -133,6 +133,16 @@ spec:
                   name: {{ $secretName }}
                   key: CAPIBA_CUSTODY_MAC_KEY
                   optional: true
+            - name: CAPIBA_IDENTITY_AT_REST_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: CAPIBA_IDENTITY_AT_REST_KEY
+                  optional: true
+            {{- if or $isPg ($env.identityAtRestEncrypted) }}
+            - name: CAPIBA_IDENTITY_AT_REST_ENCRYPTED
+              value: {{ ($env.identityAtRestEncrypted | default "1") | quote }}
+            {{- end }}
             - name: CAPIBA_NULLIFIER_SECRET
               valueFrom:
                 secretKeyRef:
@@ -177,21 +187,25 @@ spec:
           env:
             - name: CAPIBA_BIND
               value: "0.0.0.0:8000"
+            - name: CAPIBA_REPLICAS
+              value: {{ $replicas | quote }}
+            - name: CAPIBA_ENV
+              value: {{ ($env.capibaEnv | default (ternary "development" "production" (eq (printf "%v" ($env.allowInsecureDevSecrets | default "false")) "true"))) | quote }}
             - name: CAPIBA_OLTP_BACKEND
               value: {{ $dbBackend | quote }}
             {{- if or $isPg ($db.custodyBackend) }}
             - name: CAPIBA_CUSTODY_BACKEND
               value: {{ ($db.custodyBackend | default "postgres") | quote }}
             {{- end }}
-            {{- if or $isPg ($ha.sharedNonceStoreBackend) }}
+            {{- if or $isPg ($ha.sharedNonceStoreBackend) ($env.nonceStoreBackend) }}
             - name: CAPIBA_SHARED_NONCE_STORE
               value: "true"
             - name: CAPIBA_NONCE_STORE_BACKEND
-              value: {{ ($ha.sharedNonceStoreBackend | default "postgres") | quote }}
+              value: {{ ($ha.sharedNonceStoreBackend | default ($env.nonceStoreBackend | default "postgres")) | quote }}
             {{- end }}
-            {{- if or $isPg ($ha.sharedAnchorStoreBackend) }}
+            {{- if or $isPg ($ha.sharedAnchorStoreBackend) ($env.anchorStoreBackend) }}
             - name: CAPIBA_ANCHOR_STORE_BACKEND
-              value: {{ ($ha.sharedAnchorStoreBackend | default "postgres") | quote }}
+              value: {{ ($ha.sharedAnchorStoreBackend | default ($env.anchorStoreBackend | default "postgres")) | quote }}
             {{- end }}
             {{- if or $redis.enabled $redis.url $redis.existingSecret }}
             - name: CAPIBA_REDIS_URL
@@ -280,6 +294,16 @@ spec:
                   name: {{ $secretName }}
                   key: CAPIBA_CUSTODY_MAC_KEY
                   optional: true
+            - name: CAPIBA_IDENTITY_AT_REST_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: CAPIBA_IDENTITY_AT_REST_KEY
+                  optional: true
+            {{- if or $isPg ($env.identityAtRestEncrypted) }}
+            - name: CAPIBA_IDENTITY_AT_REST_ENCRYPTED
+              value: {{ ($env.identityAtRestEncrypted | default "1") | quote }}
+            {{- end }}
             - name: CAPIBA_NULLIFIER_SECRET
               valueFrom:
                 secretKeyRef:
@@ -385,7 +409,10 @@ spec:
           persistentVolumeClaim:
             claimName: {{ include "capiba-api.pvcName" . }}
           {{- else }}
-          emptyDir: {}
+          {{- if gt $replicas 1 }}
+          {{- fail "HA capiba-api deployment (replicas > 1) cannot fall back to emptyDir for /app/data; enable global.persistence.enabled=true with a shared PVC" }}
+          {{- end }}
+          {{- fail "capiba-api requires global.persistence.enabled=true so durable /app/data state never falls back silently to emptyDir" }}
           {{- end }}
         - name: litestream-config
           configMap:

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::{
     CheckpointProofBundle, IncrementalLedgerVerification, LedgerCheckpointOut, LedgerEntryOut,
-    canonical_json, utc_now_iso,
+    MerkleAnchorLogOut, canonical_json, utc_now_iso,
 };
 use crate::ports::{BoxFuture, LedgerStorePort, OutboxSignerContext};
 use crate::pqc::{HybridKeypair, PQC_KEY_EPOCH_EVENT_TYPE, PqcKeyEpoch};
@@ -23,6 +23,7 @@ use crate::pqc::{HybridKeypair, PQC_KEY_EPOCH_EVENT_TYPE, PqcKeyEpoch};
 use super::{PostgresCivicStore, pg_err, vault_notif_fed::pg_emit_outbox_event};
 
 pub(crate) const PG_LEDGER_XACT_LOCK_KEY: i64 = 7_242_001;
+const PG_FROST_NONCE_XACT_LOCK_KEY: i64 = 7_242_002;
 
 pub(crate) async fn pg_append_ledger_event<C: GenericClient + Sync>(
     client: &C,
@@ -153,8 +154,7 @@ pub(crate) async fn pg_create_signed_checkpoint<C: GenericClient + Sync>(
         .await
         .map_err(|e| pg_err("cp_insert", e))?;
     let id: i64 = id_row.get(0);
-
-    Ok(LedgerCheckpointOut {
+    let cp = LedgerCheckpointOut {
         id,
         seq_start: actual_start,
         seq_end: actual_end,
@@ -165,7 +165,46 @@ pub(crate) async fn pg_create_signed_checkpoint<C: GenericClient + Sync>(
         signature_scheme: sig_scheme,
         signature_hex: sig_hex,
         created_at: ts,
+    };
+
+    let anchor_payload = json!({
+        "checkpoint_id": cp.id,
+        "seq_start": cp.seq_start,
+        "seq_end": cp.seq_end,
+        "entry_count": cp.entry_count,
+        "merkle_root": cp.merkle_root,
+        "last_entry_hash": cp.last_entry_hash,
+        "anchor_backend": "postgres",
+        "external_anchor_ref": cp.external_anchor_ref,
     })
+    .to_string();
+    client
+        .execute(
+            "INSERT INTO merkle_anchors_log (
+                checkpoint_id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                anchor_backend, external_anchor_ref, signature_scheme, signature_hex,
+                payload_json, created_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             ON CONFLICT (checkpoint_id) DO NOTHING",
+            &[
+                &cp.id,
+                &cp.seq_start,
+                &cp.seq_end,
+                &cp.entry_count,
+                &cp.merkle_root,
+                &cp.last_entry_hash,
+                &"postgres",
+                &cp.external_anchor_ref,
+                &cp.signature_scheme,
+                &cp.signature_hex,
+                &anchor_payload,
+                &cp.created_at,
+            ],
+        )
+        .await
+        .map_err(|e| pg_err("cp_anchor_insert", e))?;
+
+    Ok(cp)
 }
 
 pub(crate) async fn pg_latest_checkpoint<C: GenericClient + Sync>(
@@ -673,6 +712,225 @@ impl LedgerStorePort for PostgresCivicStore {
             }
             tx.commit().await.map_err(|e| pg_err("cap_commit", e))?;
             Ok(fresh)
+        })
+    }
+
+    fn consume_frost_nonce<'a>(
+        &'a self,
+        nonce_consumption_id_hex: &'a str,
+        ceremony_id_hex: Option<&'a str>,
+        assembly_id_hex: &'a str,
+        ucan_cid_hex: &'a str,
+        attempt: u64,
+        guardian_id: u16,
+    ) -> BoxFuture<'a, StoreResult<bool>> {
+        let cid = nonce_consumption_id_hex.trim().to_owned();
+        let cer_id = ceremony_id_hex
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let aid = assembly_id_hex.trim().to_owned();
+        let ucid = ucan_cid_hex.trim().to_owned();
+        Box::pin(async move {
+            self.ensure_writable()?;
+            if cid.is_empty() || aid.is_empty() || ucid.is_empty() || attempt == 0 {
+                return Err(StoreError::BadRequest(String::from(
+                    "Parâmetros inválidos para consumo atômico de nonce FROST.",
+                )));
+            }
+            let attempt_i64 = i64::try_from(attempt).map_err(|_| {
+                StoreError::BadRequest(String::from("attempt FROST excede i64::MAX."))
+            })?;
+            let guardian_i32 = i32::from(guardian_id);
+            let mut client = self.client().await?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| pg_err("frost_nonce_tx", e))?;
+            tx.query_one(
+                "SELECT pg_advisory_xact_lock($1)",
+                &[&PG_FROST_NONCE_XACT_LOCK_KEY],
+            )
+            .await
+            .map_err(|e| pg_err("frost_nonce_lock", e))?;
+
+            let max_prev: Option<i64> = tx
+                .query_opt(
+                    "SELECT MAX(attempt) FROM frost_consumed_nonces
+                     WHERE assembly_id_hex = $1 AND ucan_cid_hex = $2 AND guardian_id = $3",
+                    &[&aid, &ucid, &guardian_i32],
+                )
+                .await
+                .map_err(|e| pg_err("frost_nonce_max", e))?
+                .and_then(|r| r.get(0));
+            if max_prev.is_some_and(|prev| attempt_i64 <= prev) {
+                return Ok(false);
+            }
+            let now = utc_now_iso();
+            let inserted = tx
+                .execute(
+                    "INSERT INTO frost_consumed_nonces (
+                        nonce_consumption_id_hex, ceremony_id_hex, assembly_id_hex, ucan_cid_hex,
+                        attempt, guardian_id, consumed_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (nonce_consumption_id_hex) DO NOTHING",
+                    &[&cid, &cer_id, &aid, &ucid, &attempt_i64, &guardian_i32, &now],
+                )
+                .await
+                .map_err(|e| pg_err("frost_nonce_insert", e))?;
+            tx.commit()
+                .await
+                .map_err(|e| pg_err("frost_nonce_commit", e))?;
+            Ok(inserted > 0)
+        })
+    }
+
+    fn record_merkle_anchor<'a>(
+        &'a self,
+        checkpoint_id: i64,
+        anchor_backend: &'a str,
+        external_anchor_ref: Option<&'a str>,
+        payload_json: &'a str,
+    ) -> BoxFuture<'a, StoreResult<MerkleAnchorLogOut>> {
+        let backend = anchor_backend.trim().to_owned();
+        let ext_ref = external_anchor_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let payload = if payload_json.trim().is_empty() {
+            String::from("{}")
+        } else {
+            payload_json.trim().to_owned()
+        };
+        Box::pin(async move {
+            self.ensure_writable()?;
+            let mut client = self.client().await?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| pg_err("anchor_tx", e))?;
+            let cp_row = tx
+                .query_opt(
+                    "SELECT seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                            external_anchor_ref, signature_scheme, signature_hex, created_at
+                     FROM ledger_checkpoints WHERE id = $1",
+                    &[&checkpoint_id],
+                )
+                .await
+                .map_err(|e| pg_err("anchor_cp", e))?
+                .ok_or_else(|| {
+                    StoreError::NotFound(format!("Checkpoint #{checkpoint_id} não encontrado."))
+                })?;
+            let seq_start: i64 = cp_row.get(0);
+            let seq_end: i64 = cp_row.get(1);
+            let entry_count: i64 = cp_row.get(2);
+            let merkle_root: String = cp_row.get(3);
+            let last_entry_hash: String = cp_row.get(4);
+            let cp_ext_ref: Option<String> = cp_row.get(5);
+            let signature_scheme: Option<String> = cp_row.get(6);
+            let signature_hex: Option<String> = cp_row.get(7);
+            let created_at: String = cp_row.get(8);
+            let eff_ref = ext_ref.or(cp_ext_ref);
+            let eff_backend = if backend.is_empty() {
+                String::from("postgres")
+            } else {
+                backend
+            };
+
+            tx.execute(
+                "INSERT INTO merkle_anchors_log (
+                    checkpoint_id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                    anchor_backend, external_anchor_ref, signature_scheme, signature_hex,
+                    payload_json, created_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                 ON CONFLICT (checkpoint_id) DO NOTHING",
+                &[
+                    &checkpoint_id,
+                    &seq_start,
+                    &seq_end,
+                    &entry_count,
+                    &merkle_root,
+                    &last_entry_hash,
+                    &eff_backend,
+                    &eff_ref,
+                    &signature_scheme,
+                    &signature_hex,
+                    &payload,
+                    &created_at,
+                ],
+            )
+            .await
+            .map_err(|e| pg_err("anchor_insert", e))?;
+
+            let row = tx
+                .query_one(
+                    "SELECT id, checkpoint_id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                            anchor_backend, external_anchor_ref, signature_scheme, signature_hex,
+                            payload_json, created_at
+                     FROM merkle_anchors_log
+                     WHERE checkpoint_id = $1",
+                    &[&checkpoint_id],
+                )
+                .await
+                .map_err(|e| pg_err("anchor_fetch", e))?;
+            tx.commit()
+                .await
+                .map_err(|e| pg_err("anchor_commit", e))?;
+            Ok(MerkleAnchorLogOut {
+                id: row.get(0),
+                checkpoint_id: row.get(1),
+                seq_start: row.get(2),
+                seq_end: row.get(3),
+                entry_count: row.get(4),
+                merkle_root: row.get(5),
+                last_entry_hash: row.get(6),
+                anchor_backend: row.get(7),
+                external_anchor_ref: row.get(8),
+                signature_scheme: row.get(9),
+                signature_hex: row.get(10),
+                payload_json: row.get(11),
+                created_at: row.get(12),
+            })
+        })
+    }
+
+    fn list_merkle_anchors<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<MerkleAnchorLogOut>>> {
+        let lim = i64::try_from(limit.clamp(1, 5_000)).unwrap_or(5_000);
+        Box::pin(async move {
+            let client = self.client().await?;
+            let rows = client
+                .query(
+                    "SELECT id, checkpoint_id, seq_start, seq_end, entry_count, merkle_root, last_entry_hash,
+                            anchor_backend, external_anchor_ref, signature_scheme, signature_hex,
+                            payload_json, created_at
+                     FROM merkle_anchors_log
+                     ORDER BY id DESC
+                     LIMIT $1",
+                    &[&lim],
+                )
+                .await
+                .map_err(|e| pg_err("list_anchors", e))?;
+            Ok(rows
+                .into_iter()
+                .map(|r| MerkleAnchorLogOut {
+                    id: r.get(0),
+                    checkpoint_id: r.get(1),
+                    seq_start: r.get(2),
+                    seq_end: r.get(3),
+                    entry_count: r.get(4),
+                    merkle_root: r.get(5),
+                    last_entry_hash: r.get(6),
+                    anchor_backend: r.get(7),
+                    external_anchor_ref: r.get(8),
+                    signature_scheme: r.get(9),
+                    signature_hex: r.get(10),
+                    payload_json: r.get(11),
+                    created_at: r.get(12),
+                })
+                .collect())
         })
     }
 }

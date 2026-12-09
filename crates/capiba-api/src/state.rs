@@ -19,12 +19,17 @@ use capiba_federation::{
     GuardianNodeInfo, HyParViewOverlay, LockFreeMetrics, SingleUseNonceStore, SolarWatchdogConfig,
     SolarWatchdogEngine,
 };
+use capiba_federation::frost::{
+    AnchorStoreBackendKind, HaNonceConfig, NonceStoreBackendKind, SharedNonceBackend,
+};
 use capiba_lakehouse::CapibaLakehouse;
 use capiba_lakehouse::vector::{
     DeterministicHashEmbedder, EmbeddingPort, HttpEmbeddingAdapter, HttpEmbeddingDialect,
     resolve_local_embedding_profile,
 };
-use capiba_store::auth_repo::{CitizenAccount, ProfileUpdatePolicy};
+use capiba_store::auth_repo::{
+    CitizenAccount, ProfileUpdatePolicy, derive_identity_at_rest_key,
+};
 #[cfg(feature = "sqlite")]
 use capiba_store::auth_repo::get_citizen_by_token;
 #[cfg(feature = "sqlite")]
@@ -35,7 +40,9 @@ use capiba_store::db::{
 use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::ledger_repo::{
-    list_pqc_key_epochs_db, record_pqc_key_epoch_tx, utc_now_iso,
+    consume_frost_nonce_db, delete_frost_pending_nonce_db, frost_nonce_highest_attempt_db,
+    is_frost_nonce_consumed_db, list_pqc_key_epochs_db, record_pqc_key_epoch_tx,
+    store_frost_pending_nonce_db, take_frost_pending_nonce_db, utc_now_iso,
 };
 use capiba_store::ports::{CivicOltpStore, IdentityVaultStore, OutboxSignerContext};
 #[cfg(feature = "postgres")]
@@ -727,6 +734,130 @@ impl std::ops::DerefMut for AppState {
     }
 }
 
+/// Persistent SQLite/PostgreSQL [`SharedNonceBackend`] backed by `frost_consumed_nonces`
+/// and `frost_pending_nonces` via [`CivicSqlDb`].
+pub struct SqlNonceBackend {
+    db: CivicSqlDb,
+}
+
+impl SqlNonceBackend {
+    pub fn new(db: CivicSqlDb) -> StoreResult<Self> {
+        if !db.is_read_only() && !db.is_postgres() {
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS frost_consumed_nonces (
+                    nonce_consumption_id_hex TEXT PRIMARY KEY,
+                    ceremony_id_hex TEXT,
+                    assembly_id_hex TEXT NOT NULL,
+                    ucan_cid_hex TEXT NOT NULL,
+                    attempt INTEGER NOT NULL CHECK (attempt >= 1),
+                    guardian_id INTEGER NOT NULL DEFAULT 0,
+                    consumed_at TEXT NOT NULL
+                )",
+                &[],
+            )?;
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS frost_pending_nonces (
+                    ceremony_id_hex TEXT NOT NULL,
+                    guardian_id INTEGER NOT NULL,
+                    assembly_id_hex TEXT NOT NULL,
+                    ucan_cid_hex TEXT NOT NULL,
+                    attempt INTEGER NOT NULL CHECK (attempt >= 1),
+                    sealed_nonce_hex TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (ceremony_id_hex, guardian_id)
+                )",
+                &[],
+            )?;
+        }
+        Ok(Self { db })
+    }
+}
+
+impl SharedNonceBackend for SqlNonceBackend {
+    fn consume_frost_nonce(
+        &self,
+        nonce_consumption_id_hex: &str,
+        ceremony_id_hex: Option<&str>,
+        assembly_id_hex: &str,
+        ucan_cid_hex: &str,
+        attempt: u64,
+        guardian_id: u16,
+    ) -> Result<bool, FederationError> {
+        consume_frost_nonce_db(
+            &self.db,
+            nonce_consumption_id_hex,
+            ceremony_id_hex,
+            assembly_id_hex,
+            ucan_cid_hex,
+            attempt,
+            guardian_id,
+        )
+        .map_err(|e| FederationError::FrostProtocol(e.to_string()))
+    }
+
+    fn is_nonce_consumed(&self, nonce_consumption_id_hex: &str) -> Result<bool, FederationError> {
+        is_frost_nonce_consumed_db(&self.db, nonce_consumption_id_hex)
+            .map_err(|e| FederationError::FrostProtocol(e.to_string()))
+    }
+
+    fn highest_consumed_attempt(
+        &self,
+        assembly_id_hex: &str,
+        ucan_cid_hex: &str,
+        guardian_id: u16,
+    ) -> Result<Option<u64>, FederationError> {
+        frost_nonce_highest_attempt_db(&self.db, assembly_id_hex, ucan_cid_hex, guardian_id)
+            .map_err(|e| FederationError::FrostProtocol(e.to_string()))
+    }
+
+    fn store_pending_nonce(
+        &self,
+        ceremony_id_hex: &str,
+        guardian_id: u16,
+        assembly_id_hex: &str,
+        ucan_cid_hex: &str,
+        attempt: u64,
+        sealed_nonce_hex: &str,
+    ) -> Result<(), FederationError> {
+        store_frost_pending_nonce_db(
+            &self.db,
+            ceremony_id_hex,
+            guardian_id,
+            assembly_id_hex,
+            ucan_cid_hex,
+            attempt,
+            sealed_nonce_hex,
+        )
+        .map_err(|e| FederationError::FrostProtocol(e.to_string()))
+    }
+
+    fn take_pending_nonce(
+        &self,
+        ceremony_id_hex: &str,
+        guardian_id: u16,
+    ) -> Result<Option<(String, String, u64, String)>, FederationError> {
+        take_frost_pending_nonce_db(&self.db, ceremony_id_hex, guardian_id)
+            .map_err(|e| FederationError::FrostProtocol(e.to_string()))
+    }
+
+    fn abort_pending_nonce(
+        &self,
+        ceremony_id_hex: &str,
+        guardian_id: u16,
+    ) -> Result<bool, FederationError> {
+        delete_frost_pending_nonce_db(&self.db, ceremony_id_hex, guardian_id)
+            .map_err(|e| FederationError::FrostProtocol(e.to_string()))
+    }
+
+    fn backend_name(&self) -> &'static str {
+        if self.db.is_postgres() {
+            "postgres"
+        } else {
+            "sqlite"
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AppStateInner {
     pub role: NodeRole,
@@ -768,6 +899,8 @@ pub struct AppStateInner {
     pub geojson_bytes_cache: Arc<std::sync::RwLock<HashMap<String, (std::time::SystemTime, axum::body::Bytes)>>>,
     pub hero_fetch_locks: KeyedAsyncLockPool,
     pub wiki_fetch_locks: KeyedAsyncLockPool,
+    pub ha_nonce_config: HaNonceConfig,
+    pub identity_at_rest_encrypted: bool,
     pub draining: Arc<AtomicBool>,
 }
 
@@ -853,6 +986,10 @@ impl AppState {
             .get("CAPIBA_NULLIFIER_SECRET")
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        let identity_at_rest_secret_raw = env
+            .get("CAPIBA_IDENTITY_AT_REST_KEY")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
 
         if custody_mac_secret.as_deref() == Some(signing_seed.trim()) {
             return Err(StoreError::Auth {
@@ -878,8 +1015,38 @@ impl AppState {
                 ),
             });
         }
+        if let Some(ref id_key_raw) = identity_at_rest_secret_raw {
+            if is_weak_or_placeholder_secret(id_key_raw, DEFAULT_DEV_SIGNING_SEED) {
+                return Err(StoreError::Auth {
+                    status: 500,
+                    message: String::from(
+                        "CAPIBA_IDENTITY_AT_REST_KEY deve ter >= 16 caracteres e não pode ser placeholder.",
+                    ),
+                });
+            }
+            if id_key_raw == signing_seed.trim()
+                || Some(id_key_raw) == custody_mac_secret.as_ref()
+                || Some(id_key_raw) == nullifier_secret_raw.as_ref()
+            {
+                return Err(StoreError::Auth {
+                    status: 500,
+                    message: String::from(
+                        "CAPIBA_IDENTITY_AT_REST_KEY deve ser segregada de CAPIBA_SIGNING_SEED, CAPIBA_CUSTODY_MAC_KEY e CAPIBA_NULLIFIER_SECRET.",
+                    ),
+                });
+            }
+        }
+        let identity_at_rest_key = identity_at_rest_secret_raw
+            .as_deref()
+            .map(derive_identity_at_rest_key);
 
         let allow_insecure_dev = env.get_bool("CAPIBA_ALLOW_INSECURE_DEV_SECRETS", false);
+        let is_prod_env = env.get("CAPIBA_ENV").is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "prod" | "production"
+            )
+        });
         let strict_prod_explicit = env.get("CAPIBA_ALLOW_INSECURE_DEV_SECRETS").is_some_and(|v| {
             matches!(
                 v.trim().to_ascii_lowercase().as_str(),
@@ -969,6 +1136,96 @@ impl AppState {
             )));
         }
 
+        let pg_id_url_raw = env
+            .get("CAPIBA_IDENTITY_DATABASE_URL")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let identity_at_rest_attested = env.get_bool("CAPIBA_IDENTITY_AT_REST_ENCRYPTED", false);
+        let pg_tls_attested = pg_id_url_raw.as_deref().is_some_and(|u| {
+            let low = u.to_ascii_lowercase();
+            low.contains("sslmode=require")
+                || low.contains("sslmode=verify-ca")
+                || low.contains("sslmode=verify-full")
+        }) || env.get("CAPIBA_PG_SSLMODE").is_some_and(|m| {
+            matches!(
+                m.trim().to_ascii_lowercase().as_str(),
+                "require" | "verify-ca" | "verify-full"
+            )
+        });
+        let identity_at_rest_encrypted = identity_at_rest_key.is_some()
+            || identity_at_rest_attested
+            || (use_postgres && pg_tls_attested);
+        if role.has_identity_db() && is_prod_env && !allow_insecure_dev && !identity_at_rest_encrypted {
+            return Err(StoreError::Auth {
+                status: 500,
+                message: String::from(
+                    "Custódia em repouso (CAPIBA_ENV=production): configure CAPIBA_IDENTITY_AT_REST_KEY (>= 16 caracteres) ou CAPIBA_IDENTITY_AT_REST_ENCRYPTED=1 / PostgreSQL TLS (sslmode=require|verify-ca|verify-full) para proteger capiba_identity.",
+                ),
+            });
+        }
+
+        let ha_nonce_config = HaNonceConfig::from_env_vars(
+            env.get("CAPIBA_SHARED_NONCE_STORE").as_deref(),
+            env.get("CAPIBA_NONCE_STORE_BACKEND").as_deref(),
+            env.get("CAPIBA_ANCHOR_STORE_BACKEND").as_deref(),
+            env.get("CAPIBA_REPLICAS").as_deref(),
+            use_postgres,
+        )
+        .map_err(|e| StoreError::BadRequest(e.to_string()))?;
+
+        let is_memory_sqlite = !use_postgres && db_path.to_str() == Some(":memory:");
+        let wants_shared_nonce = ha_nonce_config.shared_nonce_store
+            || ha_nonce_config.nonce_store_backend.is_persistent_db()
+            || ha_nonce_config.replicas > 1;
+        let preflight_has_shared_nonce = if wants_shared_nonce && ha_nonce_config.nonce_store_backend.is_persistent_db() {
+            match ha_nonce_config.nonce_store_backend {
+                NonceStoreBackendKind::Postgres if !use_postgres => {
+                    return Err(StoreError::BadRequest(String::from(
+                        "CAPIBA_NONCE_STORE_BACKEND=postgres exige CAPIBA_OLTP_BACKEND=postgres.",
+                    )));
+                }
+                NonceStoreBackendKind::Sqlite if use_postgres => {
+                    return Err(StoreError::BadRequest(String::from(
+                        "CAPIBA_NONCE_STORE_BACKEND=sqlite incompatível com CAPIBA_OLTP_BACKEND=postgres.",
+                    )));
+                }
+                NonceStoreBackendKind::Sqlite if is_memory_sqlite => false,
+                NonceStoreBackendKind::Postgres | NonceStoreBackendKind::Sqlite => true,
+                NonceStoreBackendKind::Memory => false,
+            }
+        } else {
+            false
+        };
+        let has_persisted_anchor_backend = match ha_nonce_config.anchor_store_backend {
+            AnchorStoreBackendKind::Postgres => {
+                if !use_postgres {
+                    return Err(StoreError::BadRequest(String::from(
+                        "CAPIBA_ANCHOR_STORE_BACKEND=postgres exige CAPIBA_OLTP_BACKEND=postgres.",
+                    )));
+                }
+                true
+            }
+            AnchorStoreBackendKind::Sqlite => {
+                if use_postgres {
+                    return Err(StoreError::BadRequest(String::from(
+                        "CAPIBA_ANCHOR_STORE_BACKEND=sqlite incompatível com CAPIBA_OLTP_BACKEND=postgres.",
+                    )));
+                }
+                !is_memory_sqlite
+            }
+            AnchorStoreBackendKind::Jsonl => {
+                env.get_bool("CAPIBA_ANCHOR_PERSISTED_PVC", false)
+                    || (!is_prod_env && ha_nonce_config.replicas == 1 && !is_memory_sqlite)
+            }
+        };
+        ha_nonce_config
+            .validate_ha_invariants(
+                preflight_has_shared_nonce,
+                has_persisted_anchor_backend,
+                is_prod_env && !allow_insecure_dev,
+            )
+            .map_err(|e| StoreError::BadRequest(e.to_string()))?;
+
         #[cfg(feature = "postgres")]
         let (pg_civic_pre, pg_identity_pre) = if use_postgres {
             let pg_url = env
@@ -982,16 +1239,16 @@ impl AppState {
                 })?;
             let pg_civic = PostgresCivicStore::connect(&pg_url, role.is_read_replica())?;
             let pg_identity = if role.has_identity_db() {
-                let pg_id_url = env
-                    .get("CAPIBA_IDENTITY_DATABASE_URL")
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        StoreError::BadRequest(String::from(
-                            "CAPIBA_IDENTITY_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres em nó com banco de identidade.",
-                        ))
-                    })?;
-                Some(PostgresIdentityStore::connect(&pg_id_url, pg_civic.clone())?)
+                let pg_id_url = pg_id_url_raw.clone().ok_or_else(|| {
+                    StoreError::BadRequest(String::from(
+                        "CAPIBA_IDENTITY_DATABASE_URL é obrigatória quando CAPIBA_OLTP_BACKEND=postgres em nó com banco de identidade.",
+                    ))
+                })?;
+                Some(PostgresIdentityStore::connect_with_at_rest_key(
+                    &pg_id_url,
+                    pg_civic.clone(),
+                    identity_at_rest_key,
+                )?)
             } else {
                 None
             };
@@ -1045,6 +1302,7 @@ impl AppState {
             identity_pepper,
             &signing_seed,
             custody_mac_secret.as_deref(),
+            identity_at_rest_key,
             role,
             !use_postgres,
             custody_override,
@@ -1056,6 +1314,37 @@ impl AppState {
         {
             state.pg_identity = pg_identity_pre;
             state.pg_civic = pg_civic_pre;
+        }
+
+        let mut has_shared_nonce_backend = false;
+        if preflight_has_shared_nonce {
+            let sql_db = state.civic_sql_db()?;
+            let nonce_backend = Arc::new(SqlNonceBackend::new(sql_db)?);
+            let pending_seal_key = hmac_sha256(
+                custody_mac_secret
+                    .as_deref()
+                    .unwrap_or(&signing_seed)
+                    .as_bytes(),
+                b"capiba:frost-pending-nonce-key:v1",
+            );
+            let mut rt = state.federation.lock().map_err(|_| {
+                StoreError::Crypto(String::from("Mutex da federação corrompido."))
+            })?;
+            rt.nonce_store
+                .attach_shared_backend(nonce_backend, pending_seal_key);
+            has_shared_nonce_backend = true;
+        }
+        ha_nonce_config
+            .validate_ha_invariants(
+                has_shared_nonce_backend,
+                has_persisted_anchor_backend,
+                is_prod_env && !allow_insecure_dev,
+            )
+            .map_err(|e| StoreError::BadRequest(e.to_string()))?;
+        {
+            let inner = Arc::make_mut(&mut state.0);
+            inner.ha_nonce_config = ha_nonce_config;
+            inner.identity_at_rest_encrypted = identity_at_rest_encrypted;
         }
         let lk_dir = env
             .get("CAPIBA_LAKEHOUSE_DIR")
@@ -1245,6 +1534,7 @@ impl AppState {
             identity_pepper,
             signing_seed,
             None,
+            None,
             role,
             true,
             None,
@@ -1265,6 +1555,7 @@ impl AppState {
         identity_pepper: String,
         signing_seed: &str,
         custody_mac_secret: Option<&str>,
+        identity_at_rest_key: Option<[u8; 32]>,
         role: NodeRole,
         open_sqlite: bool,
         custody_override: Option<Arc<dyn CustodyKvBackend>>,
@@ -1367,9 +1658,10 @@ impl AppState {
             } else if role.has_identity_db() {
                 #[cfg(feature = "sqlite")]
                 {
-                    Some(Arc::new(SqliteIdentityStore::new(
+                    Some(Arc::new(SqliteIdentityStore::new_with_at_rest_key(
                         identity_db_path.clone(),
                         db_path.clone(),
+                        identity_at_rest_key,
                     )) as Arc<dyn IdentityVaultStore>)
                 }
                 #[cfg(not(feature = "sqlite"))]
@@ -1426,6 +1718,13 @@ impl AppState {
             geojson_bytes_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
             hero_fetch_locks: KeyedAsyncLockPool::default(),
             wiki_fetch_locks: KeyedAsyncLockPool::default(),
+            ha_nonce_config: HaNonceConfig {
+                shared_nonce_store: false,
+                nonce_store_backend: NonceStoreBackendKind::Memory,
+                anchor_store_backend: AnchorStoreBackendKind::Jsonl,
+                replicas: 1,
+            },
+            identity_at_rest_encrypted: identity_at_rest_key.is_some(),
             draining: Arc::new(AtomicBool::new(false)),
         })))
     }
@@ -1973,6 +2272,102 @@ mod tests {
         );
 
         drop(state_v2);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn f1_and_f6_ha_nonce_store_and_identity_at_rest_key_enforce_fail_closed_and_persist() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_state_ha_f1_f6_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+        let db_path = tmp.join("civic.db");
+        let static_dir = tmp.join("static");
+        let web_dir = tmp.join("web");
+        std::fs::create_dir_all(&static_dir).expect("static");
+        std::fs::create_dir_all(&web_dir).expect("web");
+
+        // 1. CAPIBA_REPLICAS=2 with RAM nonce store fails closed
+        let ha_ram_env = EnvSource::parse(&format!(
+            "CAPIBA_DB_PATH={}\nCAPIBA_STATIC_DATA_DIR={}\nCAPIBA_WEB_DIR={}\nCAPIBA_REPLICAS=2\nCAPIBA_NONCE_STORE_BACKEND=memory\nCAPIBA_ANCHOR_STORE_BACKEND=sqlite\n",
+            db_path.display(),
+            static_dir.display(),
+            web_dir.display(),
+        ));
+        assert!(
+            AppState::from_env_source(&ha_ram_env).is_err(),
+            "replicas > 1 with memory nonce store must fail closed"
+        );
+
+        // 2. CAPIBA_ENV=production without CAPIBA_IDENTITY_AT_REST_KEY / CAPIBA_IDENTITY_AT_REST_ENCRYPTED=1 fails closed
+        let prod_no_id_key_env = EnvSource::parse(&format!(
+            "CAPIBA_DB_PATH={}\nCAPIBA_STATIC_DATA_DIR={}\nCAPIBA_WEB_DIR={}\nCAPIBA_ENV=production\nCAPIBA_ALLOW_INSECURE_DEV_SECRETS=false\nCAPIBA_SALT=prod-salt-0123456789\nCAPIBA_IDENTITY_PEPPER=prod-pepper-0123456789\nCAPIBA_SIGNING_SEED=prod-signing-seed-v1-alpha\nCAPIBA_CUSTODY_MAC_KEY=prod-custody-mac-independent-v1\nCAPIBA_NULLIFIER_SECRET=prod-nullifier-secret-independent-v1\n",
+            db_path.display(),
+            static_dir.display(),
+            web_dir.display(),
+        ));
+        assert!(
+            AppState::from_env_source(&prod_no_id_key_env).is_err(),
+            "CAPIBA_ENV=production without identity at-rest key/encryption must fail closed"
+        );
+
+        // 3. Valid production HA SQLite config connects SqlNonceBackend and encrypts identity at rest
+        let ok_env = EnvSource::parse(&format!(
+            "CAPIBA_DB_PATH={}\nCAPIBA_STATIC_DATA_DIR={}\nCAPIBA_WEB_DIR={}\nCAPIBA_ENV=production\nCAPIBA_ALLOW_INSECURE_DEV_SECRETS=false\nCAPIBA_SALT=prod-salt-0123456789\nCAPIBA_IDENTITY_PEPPER=prod-pepper-0123456789\nCAPIBA_SIGNING_SEED=prod-signing-seed-v1-alpha\nCAPIBA_CUSTODY_MAC_KEY=prod-custody-mac-independent-v1\nCAPIBA_NULLIFIER_SECRET=prod-nullifier-secret-independent-v1\nCAPIBA_IDENTITY_AT_REST_KEY=prod-identity-at-rest-key-0123456789\nCAPIBA_SHARED_NONCE_STORE=true\nCAPIBA_NONCE_STORE_BACKEND=sqlite\nCAPIBA_ANCHOR_STORE_BACKEND=sqlite\nCAPIBA_REPLICAS=2\n",
+            db_path.display(),
+            static_dir.display(),
+            web_dir.display(),
+        ));
+        let state = AppState::from_env_source(&ok_env).expect("valid HA + at-rest state");
+        assert!(state.identity_at_rest_encrypted);
+        assert!(state.ha_nonce_config.shared_nonce_store);
+        assert_eq!(state.ha_nonce_config.replicas, 2);
+        {
+            let mut rt = state.federation.lock().expect("fed lock");
+            assert!(rt.nonce_store.has_shared_backend());
+            assert_eq!(rt.nonce_store.shared_backend_name(), Some("sqlite"));
+            let ck = capiba_federation::CeremonyKey {
+                assembly_id: [0x11_u8; 32],
+                ucan_cid: [0x22_u8; 32],
+                attempt: 1,
+            };
+            rt.nonce_store
+                .consume_ceremony_nonce(ck, 1)
+                .expect("first consume");
+        }
+        drop(state);
+
+        // 4. Reopening state on same DB rejects replay of attempt=1 from frost_consumed_nonces
+        let state2 = AppState::from_env_source(&ok_env).expect("reopen HA state");
+        let fresh = state2
+            .oltp
+            .consume_frost_nonce(
+                &hex::encode(
+                    capiba_federation::CeremonyKey {
+                        assembly_id: [0x11_u8; 32],
+                        ucan_cid: [0x22_u8; 32],
+                        attempt: 1,
+                    }
+                    .nonce_consumption_id(1_u16.try_into().unwrap()),
+                ),
+                None,
+                &hex::encode([0x11_u8; 32]),
+                &hex::encode([0x22_u8; 32]),
+                1,
+                1,
+            )
+            .await
+            .expect("consume check");
+        assert!(
+            !fresh,
+            "persisted frost_consumed_nonces must reject replay across AppState restarts"
+        );
+
+        drop(state2);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

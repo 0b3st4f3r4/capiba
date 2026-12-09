@@ -1096,40 +1096,66 @@ pub async fn register_official_channel_handler(
         ))));
     }
 
-    let use_operator_only = !state.role.has_identity_db() && has_operator_headers(&headers);
     let nonce = header_str(&headers, "x-capiba-nonce");
     let msg = format!(
         "capiba:official-channel:v1|{authority_id}|{channel_type}|{channel_value}|{}",
         nonce.as_deref().unwrap_or("")
     );
-    if use_operator_only {
-        if verify_operator_headers_async(
+    let has_osc_sig_headers = header_str(&headers, "x-capiba-org-pubkey").is_some()
+        || header_str(&headers, "x-capiba-pubkey").is_some()
+        || header_str(&headers, "x-capiba-org-signature").is_some()
+        || header_str(&headers, "x-capiba-signature").is_some();
+
+    if verify_operator_headers_async(
+        &state,
+        &headers,
+        nonce.as_deref(),
+        None,
+        "official-channels",
+        msg.as_bytes(),
+    )
+    .await?
+    .is_some()
+    {
+        // Operator Ed25519 signature verified.
+    } else if has_osc_sig_headers {
+        let (profile, _pk_norm) = super::signals::verify_mediated_entity_ed25519(
             &state,
             &headers,
-            nonce.as_deref(),
-            None,
-            "official-channels",
-            msg.as_bytes(),
-        )
-        .await?
-        .is_none()
-        {
-            return Err(ApiError(StoreError::Auth {
-                status: 401,
-                message: String::from("Assinatura de operador obrigatória neste papel de nó."),
-            }));
-        }
-    } else {
-        authorize_operator_or_citizen_async(
-            &state,
-            &headers,
-            !state.operator_public_keys_hex.is_empty(),
-            nonce.as_deref(),
-            None,
-            "official-channels",
-            msg.as_bytes(),
+            super::signals::MediatedAuthChallenge {
+                entity_id: &body.community_org_id,
+                body_pk: None,
+                nonce: nonce.as_deref(),
+                sig_hex: None,
+                cap_prefix: "official-channel",
+                canonical_msg: msg.as_bytes(),
+            },
         )
         .await?;
+        if !profile.is_community_org {
+            return Err(ApiError(StoreError::Auth {
+                status: 403,
+                message: String::from(
+                    "Apenas organizações comunitárias verificadas podem registrar canais oficiais.",
+                ),
+            }));
+        }
+    } else if !state.role.has_identity_db() {
+        return Err(ApiError(StoreError::Auth {
+            status: 401,
+            message: String::from(
+                "Assinatura Ed25519 de operador ou da OSC verificada obrigatória neste papel de nó.",
+            ),
+        }));
+    } else {
+        let token = extract_session_token(&headers);
+        let _citizen = require_citizen_async(&state, token.as_deref()).await?;
+        return Err(ApiError(StoreError::Auth {
+            status: 403,
+            message: String::from(
+                "Sessão cidadã avulsa não pode registrar canal oficial; exige assinatura Ed25519 de operador autorizado ou da OSC verificada.",
+            ),
+        }));
     }
 
     let outbox_ctx = state.outbox_ctx();
@@ -1768,6 +1794,152 @@ mod tests {
         assert_eq!(eq["quilombola_sanitation"]["status"], "not_askable");
         assert_eq!(eq["indigena_sanitation"]["status"], "not_askable");
         assert_eq!(eq["equity_gap"]["status"], "inapplicable");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn register_official_channel_rejects_citizen_fallback_and_requires_operator_or_osc_ed25519() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt;
+
+        let (state, tmp) = make_territories_test_state("official_channel_auth");
+        let osc_sk = SigningKey::from_bytes(&[17u8; 32]);
+        let osc_pk_hex = hex::encode(osc_sk.verifying_key().to_bytes());
+        let other_sk = SigningKey::from_bytes(&[18u8; 32]);
+        let other_pk_hex = hex::encode(other_sk.verifying_key().to_bytes());
+        let op_sk = SigningKey::from_bytes(&[19u8; 32]);
+        let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+
+        {
+            let conn = capiba_store::db::open_connection(&state.db_path).expect("open db");
+            conn.execute_batch(
+                "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+                    ('recife', NULL, 'municipality', 'Recife', '2026-01-01T00:00:00Z');
+                 INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, official_channels_json, active, created_at) VALUES
+                    ('sec-edu', 'Secretaria Educacao', 'executive', 'secretariat_or_ministry', 'municipal', 1, 15, '{}', 1, '2026-01-01T00:00:00Z');",
+            )
+            .expect("seed terr & auth");
+            conn.execute(
+                "INSERT INTO community_orgs (id, name, territory_id, org_type, verification_status, public_key_pem, contact_public_json, created_at)
+                 VALUES ('org-verified', 'OSC Verificada', 'recife', 'associacao_comunitaria', 'verified', ?1, '{}', '2026-01-01T00:00:00Z')",
+                rusqlite::params![osc_pk_hex],
+            )
+            .expect("seed org");
+        }
+
+        // Empty operator_public_keys_hex: citizen fallback MUST still be rejected (403)!
+        let app_no_op = crate::create_router(state.clone());
+        let reg_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/register")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "cpf": "11144477735",
+                    "password": "SenhaForte!2026",
+                    "display_name": "Cidada Comum",
+                    "housing_status": "fixed_residence",
+                    "cep": "51220-000",
+                    "address_street": "Rua Teste, 10",
+                    "address_neighborhood": "Recife",
+                    "territory_id": "recife"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let reg_resp = app_no_op.clone().oneshot(reg_req).await.unwrap();
+        assert_eq!(reg_resp.status(), StatusCode::CREATED);
+        let reg_bytes = axum::body::to_bytes(reg_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let reg_val: Value = serde_json::from_slice(&reg_bytes).unwrap();
+        let citizen_tok = reg_val["access_token"].as_str().unwrap().to_owned();
+
+        let body_json = json!({
+            "community_org_id": "org-verified",
+            "channel_type": "ouvidoria",
+            "channel_value": "https://ouvidoria.recife.pe.gov.br/",
+            "justification": "Canal oficial"
+        });
+
+        // 1. Citizen token without OSC/operator signature -> 403 even with empty operator_public_keys_hex
+        let cit_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/authorities/sec-edu/official-channels")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {citizen_tok}"))
+            .body(Body::from(body_json.to_string()))
+            .unwrap();
+        let cit_resp = app_no_op.clone().oneshot(cit_req).await.unwrap();
+        assert_eq!(cit_resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Wrong OSC pubkey -> 403
+        let bad_nonce = "osc-bad-1";
+        let bad_msg = format!(
+            "capiba:official-channel:v1|sec-edu|ouvidoria|https://ouvidoria.recife.pe.gov.br/|{bad_nonce}"
+        );
+        let bad_sig = hex::encode(other_sk.sign(bad_msg.as_bytes()).to_bytes());
+        let bad_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/authorities/sec-edu/official-channels")
+            .header("content-type", "application/json")
+            .header("x-capiba-org-pubkey", &other_pk_hex)
+            .header("x-capiba-org-signature", &bad_sig)
+            .header("x-capiba-nonce", bad_nonce)
+            .body(Body::from(body_json.to_string()))
+            .unwrap();
+        let bad_resp = app_no_op.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. Valid OSC Ed25519 signature -> 201 CREATED
+        let osc_nonce = "osc-ok-1";
+        let osc_msg = format!(
+            "capiba:official-channel:v1|sec-edu|ouvidoria|https://ouvidoria.recife.pe.gov.br/|{osc_nonce}"
+        );
+        let osc_sig = hex::encode(osc_sk.sign(osc_msg.as_bytes()).to_bytes());
+        let ok_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/authorities/sec-edu/official-channels")
+            .header("content-type", "application/json")
+            .header("x-capiba-org-pubkey", &osc_pk_hex)
+            .header("x-capiba-org-signature", &osc_sig)
+            .header("x-capiba-nonce", osc_nonce)
+            .body(Body::from(body_json.to_string()))
+            .unwrap();
+        let ok_resp = app_no_op.clone().oneshot(ok_req).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::CREATED);
+
+        // 4. Valid operator Ed25519 signature -> 201 CREATED
+        let mut state_with_op = state;
+        state_with_op.operator_public_keys_hex = vec![op_pk_hex.clone()];
+        let app_with_op = crate::create_router(state_with_op);
+        let op_nonce = "op-ok-1";
+        let op_msg = format!(
+            "capiba:official-channel:v1|sec-edu|esic|https://esic.recife.pe.gov.br/|{op_nonce}"
+        );
+        let op_sig = hex::encode(op_sk.sign(op_msg.as_bytes()).to_bytes());
+        let op_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/authorities/sec-edu/official-channels")
+            .header("content-type", "application/json")
+            .header("x-capiba-operator-pubkey", &op_pk_hex)
+            .header("x-capiba-operator-sig", &op_sig)
+            .header("x-capiba-nonce", op_nonce)
+            .body(Body::from(
+                json!({
+                    "community_org_id": "org-verified",
+                    "channel_type": "esic",
+                    "channel_value": "https://esic.recife.pe.gov.br/",
+                    "justification": "Canal e-SIC validado"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let op_resp = app_with_op.oneshot(op_req).await.unwrap();
+        assert_eq!(op_resp.status(), StatusCode::CREATED);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -8,7 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
+use capiba_core::sha256::ct_eq;
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey as DalekVerifyingKey};
 use fips204::ml_dsa_65;
 use fips204::traits::SerDes;
@@ -18,6 +20,8 @@ use frost_ed25519::rand_core::{CryptoRng, RngCore};
 use frost_ed25519::round1::{self, SigningCommitments, SigningNonces};
 use frost_ed25519::round2::{self, SignatureShare};
 use frost_ed25519::{Identifier, Signature, SigningPackage, aggregate};
+use rand_chacha::ChaCha20Rng;
+use rand_chacha::rand_core::SeedableRng;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -60,8 +64,434 @@ impl CeremonyKey {
     }
 }
 
+/// Configured backend kind for [`SingleUseNonceStore`] replay protection.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NonceStoreBackendKind {
+    /// Ephemeral RAM-only nonce store (valid ONLY for single-replica dev/test).
+    Memory,
+    /// Persistent SQLite WAL table (`frost_consumed_nonces` / `frost_pending_nonces`).
+    Sqlite,
+    /// Shared PostgreSQL MVCC table (`frost_consumed_nonces` / `frost_pending_nonces`).
+    Postgres,
+}
+
+impl NonceStoreBackendKind {
+    /// Parses `CAPIBA_NONCE_STORE_BACKEND`.
+    pub fn parse(raw: &str) -> Result<Self, FederationError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "memory" | "ram" | "in_memory" => Ok(Self::Memory),
+            "sqlite" | "sqlite_wal" => Ok(Self::Sqlite),
+            "postgres" | "postgresql" | "postgres_mvcc" | "sql" => Ok(Self::Postgres),
+            "redis" => Err(FederationError::InvalidConfiguration(
+                "CAPIBA_NONCE_STORE_BACKEND=redis indisponível sem driver Redis; configure 'postgres' ou 'sqlite'.",
+            )),
+            _ => Err(FederationError::InvalidConfiguration(
+                "CAPIBA_NONCE_STORE_BACKEND inválido; use 'postgres', 'sqlite' ou 'memory'.",
+            )),
+        }
+    }
+
+    /// Returns the canonical backend identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+        }
+    }
+
+    /// Returns `true` when backed by a persistent database (`sqlite` or `postgres`).
+    #[must_use]
+    pub const fn is_persistent_db(self) -> bool {
+        matches!(self, Self::Sqlite | Self::Postgres)
+    }
+}
+
+/// Configured backend kind for Merkle checkpoint anchor persistence.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AnchorStoreBackendKind {
+    /// Local JSONL append-only file (`merkle_anchors.jsonl`; requires PVC when `replicas > 1` or DB anchor).
+    Jsonl,
+    /// Persistent SQLite WAL (`ledger_checkpoints` + `merkle_anchors_log`).
+    Sqlite,
+    /// Shared PostgreSQL MVCC (`ledger_checkpoints` + `merkle_anchors_log`).
+    Postgres,
+}
+
+impl AnchorStoreBackendKind {
+    /// Parses `CAPIBA_ANCHOR_STORE_BACKEND`.
+    pub fn parse(raw: &str) -> Result<Self, FederationError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "jsonl" | "file" | "local" => Ok(Self::Jsonl),
+            "sqlite" | "sqlite_wal" => Ok(Self::Sqlite),
+            "postgres" | "postgresql" | "postgres_mvcc" | "sql" => Ok(Self::Postgres),
+            _ => Err(FederationError::InvalidConfiguration(
+                "CAPIBA_ANCHOR_STORE_BACKEND inválido; use 'postgres', 'sqlite' ou 'jsonl'.",
+            )),
+        }
+    }
+
+    /// Returns the canonical anchor backend identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Jsonl => "jsonl",
+            Self::Sqlite => "sqlite",
+            Self::Postgres => "postgres",
+        }
+    }
+
+    /// Returns `true` when anchors are persisted in a transactional database.
+    #[must_use]
+    pub const fn is_persistent_db(self) -> bool {
+        matches!(self, Self::Sqlite | Self::Postgres)
+    }
+}
+
+/// High-availability configuration parsed from `CAPIBA_SHARED_NONCE_STORE`,
+/// `CAPIBA_NONCE_STORE_BACKEND`, `CAPIBA_ANCHOR_STORE_BACKEND`, and `CAPIBA_REPLICAS`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HaNonceConfig {
+    /// Whether shared persistent FROST nonce enforcement is requested (`CAPIBA_SHARED_NONCE_STORE`).
+    pub shared_nonce_store: bool,
+    /// Selected FROST nonce store backend (`CAPIBA_NONCE_STORE_BACKEND`).
+    pub nonce_store_backend: NonceStoreBackendKind,
+    /// Selected Merkle anchor backend (`CAPIBA_ANCHOR_STORE_BACKEND`).
+    pub anchor_store_backend: AnchorStoreBackendKind,
+    /// Configured API replica count (`CAPIBA_REPLICAS`, defaults to `1`).
+    pub replicas: u32,
+}
+
+impl HaNonceConfig {
+    /// Parses HA nonce/anchor configuration from explicit environment strings.
+    pub fn from_env_vars(
+        shared_nonce_store_raw: Option<&str>,
+        nonce_store_backend_raw: Option<&str>,
+        anchor_store_backend_raw: Option<&str>,
+        replicas_raw: Option<&str>,
+        default_oltp_is_postgres: bool,
+    ) -> Result<Self, FederationError> {
+        let replicas = match replicas_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => {
+                let parsed = r.parse::<u32>().map_err(|_| {
+                    FederationError::InvalidConfiguration(
+                        "CAPIBA_REPLICAS inválido: informe inteiro positivo (>= 1).",
+                    )
+                })?;
+                if parsed == 0 {
+                    return Err(FederationError::InvalidConfiguration(
+                        "CAPIBA_REPLICAS deve ser >= 1.",
+                    ));
+                }
+                parsed
+            }
+            None => 1,
+        };
+
+        let explicit_shared = shared_nonce_store_raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|v| match v.to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Ok(true),
+                "0" | "false" | "no" | "off" => Ok(false),
+                _ => Err(FederationError::InvalidConfiguration(
+                    "CAPIBA_SHARED_NONCE_STORE inválido; use true/false.",
+                )),
+            })
+            .transpose()?;
+
+        let nonce_store_backend = match nonce_store_backend_raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => NonceStoreBackendKind::parse(raw)?,
+            None => {
+                if explicit_shared == Some(true) {
+                    if default_oltp_is_postgres {
+                        NonceStoreBackendKind::Postgres
+                    } else {
+                        NonceStoreBackendKind::Sqlite
+                    }
+                } else if explicit_shared == Some(false) {
+                    NonceStoreBackendKind::Memory
+                } else if default_oltp_is_postgres && replicas > 1 {
+                    NonceStoreBackendKind::Postgres
+                } else {
+                    NonceStoreBackendKind::Memory
+                }
+            }
+        };
+
+        let shared_nonce_store = match explicit_shared {
+            Some(b) => b,
+            None => nonce_store_backend.is_persistent_db() || replicas > 1,
+        };
+
+        let anchor_store_backend = match anchor_store_backend_raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => AnchorStoreBackendKind::parse(raw)?,
+            None => {
+                if default_oltp_is_postgres {
+                    AnchorStoreBackendKind::Postgres
+                } else {
+                    AnchorStoreBackendKind::Jsonl
+                }
+            }
+        };
+
+        Ok(Self {
+            shared_nonce_store,
+            nonce_store_backend,
+            anchor_store_backend,
+            replicas,
+        })
+    }
+
+    /// Reads HA configuration directly from process environment variables.
+    pub fn from_process_env(default_oltp_is_postgres: bool) -> Result<Self, FederationError> {
+        let shared = std::env::var("CAPIBA_SHARED_NONCE_STORE").ok();
+        let nonce_be = std::env::var("CAPIBA_NONCE_STORE_BACKEND").ok();
+        let anchor_be = std::env::var("CAPIBA_ANCHOR_STORE_BACKEND").ok();
+        let replicas = std::env::var("CAPIBA_REPLICAS").ok();
+        Self::from_env_vars(
+            shared.as_deref(),
+            nonce_be.as_deref(),
+            anchor_be.as_deref(),
+            replicas.as_deref(),
+            default_oltp_is_postgres,
+        )
+    }
+
+    /// Validates fail-closed HA invariants:
+    /// - `CAPIBA_SHARED_NONCE_STORE=true` cannot resolve to RAM-only (`memory`) or lack a backend.
+    /// - `replicas > 1` (or `production_mode && replicas > 1`) MUST NOT run with RAM nonces or
+    ///   without a durable DB/PVC anchor backend.
+    pub fn validate_ha_invariants(
+        &self,
+        has_shared_nonce_backend: bool,
+        has_persisted_anchor_backend: bool,
+        production_mode: bool,
+    ) -> Result<(), FederationError> {
+        if self.shared_nonce_store {
+            if !self.nonce_store_backend.is_persistent_db() {
+                return Err(FederationError::InvalidConfiguration(
+                    "CAPIBA_SHARED_NONCE_STORE=true incompatível com CAPIBA_NONCE_STORE_BACKEND=memory; configure 'postgres' ou 'sqlite'.",
+                ));
+            }
+            if !has_shared_nonce_backend {
+                return Err(FederationError::InvalidConfiguration(
+                    "CAPIBA_SHARED_NONCE_STORE=true exigido, mas nenhum backend persistente de nonce FROST foi conectado.",
+                ));
+            }
+        }
+
+        if self.replicas > 1 {
+            if !self.shared_nonce_store
+                || !self.nonce_store_backend.is_persistent_db()
+                || !has_shared_nonce_backend
+            {
+                return Err(FederationError::InvalidConfiguration(
+                    "HA fail-closed: CAPIBA_REPLICAS > 1 proíbe nonce FROST apenas em RAM; habilite CAPIBA_SHARED_NONCE_STORE=true e CAPIBA_NONCE_STORE_BACKEND=postgres|sqlite.",
+                ));
+            }
+            if !has_persisted_anchor_backend {
+                return Err(FederationError::InvalidConfiguration(
+                    "HA fail-closed: CAPIBA_REPLICAS > 1 exige âncora Merkle persistida em DB (CAPIBA_ANCHOR_STORE_BACKEND=postgres|sqlite) ou PVC compartilhado.",
+                ));
+            }
+        }
+
+        if production_mode
+            && self.anchor_store_backend == AnchorStoreBackendKind::Jsonl
+            && !has_persisted_anchor_backend
+        {
+            return Err(FederationError::InvalidConfiguration(
+                "Produção fail-closed: âncora Merkle sem persistência durável em DB ou PVC.",
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+/// Persistent shared backend for single-use FROST signing nonces in multi-replica HA deployments.
+pub trait SharedNonceBackend: Send + Sync {
+    /// Atomically consumes a FROST nonce (`INSERT ... ON CONFLICT DO NOTHING` + monotonic attempt).
+    /// Returns `Ok(true)` if newly consumed, or `Ok(false)` if already consumed (replay).
+    fn consume_frost_nonce(
+        &self,
+        nonce_consumption_id_hex: &str,
+        ceremony_id_hex: Option<&str>,
+        assembly_id_hex: &str,
+        ucan_cid_hex: &str,
+        attempt: u64,
+        guardian_id: u16,
+    ) -> Result<bool, FederationError>;
+
+    /// Checks whether `nonce_consumption_id_hex` was already consumed.
+    fn is_nonce_consumed(&self, nonce_consumption_id_hex: &str) -> Result<bool, FederationError>;
+
+    /// Returns the highest consumed attempt recorded for `(assembly_id_hex, ucan_cid_hex, guardian_id)`.
+    fn highest_consumed_attempt(
+        &self,
+        assembly_id_hex: &str,
+        ucan_cid_hex: &str,
+        guardian_id: u16,
+    ) -> Result<Option<u64>, FederationError>;
+
+    /// Persists an authenticated-encrypted pending Round-1 nonce for cross-replica Round-1 -> Round-2 handoff.
+    fn store_pending_nonce(
+        &self,
+        ceremony_id_hex: &str,
+        guardian_id: u16,
+        assembly_id_hex: &str,
+        ucan_cid_hex: &str,
+        attempt: u64,
+        sealed_nonce_hex: &str,
+    ) -> Result<(), FederationError> {
+        let _ = (
+            ceremony_id_hex,
+            guardian_id,
+            assembly_id_hex,
+            ucan_cid_hex,
+            attempt,
+            sealed_nonce_hex,
+        );
+        Ok(())
+    }
+
+    /// Atomically pops and returns a sealed pending Round-1 nonce (`assembly_id_hex, ucan_cid_hex, attempt, sealed_nonce_hex`).
+    fn take_pending_nonce(
+        &self,
+        ceremony_id_hex: &str,
+        guardian_id: u16,
+    ) -> Result<Option<(String, String, u64, String)>, FederationError> {
+        let _ = (ceremony_id_hex, guardian_id);
+        Ok(None)
+    }
+
+    /// Aborts and removes a pending Round-1 nonce without burning `SPENT_UCANS` or `frost_consumed_nonces`.
+    fn abort_pending_nonce(
+        &self,
+        ceremony_id_hex: &str,
+        guardian_id: u16,
+    ) -> Result<bool, FederationError> {
+        let _ = (ceremony_id_hex, guardian_id);
+        Ok(false)
+    }
+
+    /// Identifies the persistence backend (`"sqlite"`, `"postgres"`, etc.).
+    fn backend_name(&self) -> &'static str;
+}
+
+const PENDING_NONCE_SEAL_CONTEXT: &[u8] = b"capiba:frost-pending-nonce:v1";
+
+fn seal_pending_nonce_bytes(
+    key: &[u8; 32],
+    ceremony_id: &[u8; 32],
+    guardian_id: u16,
+    plaintext: &[u8],
+) -> String {
+    let mut nonce = [0_u8; 24];
+    ChaCha20Rng::from_entropy().fill_bytes(&mut nonce);
+
+    let mut ciphertext = Vec::with_capacity(plaintext.len());
+    let mut counter: u32 = 0;
+    for chunk in plaintext.chunks(32) {
+        let mut ks_in = Vec::with_capacity(24 + 32 + 2 + 4);
+        ks_in.extend_from_slice(&nonce);
+        ks_in.extend_from_slice(ceremony_id);
+        ks_in.extend_from_slice(&guardian_id.to_le_bytes());
+        ks_in.extend_from_slice(&counter.to_le_bytes());
+        let mut mask = *blake3::keyed_hash(key, &ks_in).as_bytes();
+        for (i, b) in chunk.iter().enumerate() {
+            ciphertext.push(*b ^ mask[i]);
+        }
+        mask.zeroize();
+        counter = counter.saturating_add(1);
+    }
+
+    let mut mac_in = Vec::with_capacity(
+        PENDING_NONCE_SEAL_CONTEXT.len() + 32 + 2 + 24 + ciphertext.len(),
+    );
+    mac_in.extend_from_slice(PENDING_NONCE_SEAL_CONTEXT);
+    mac_in.extend_from_slice(ceremony_id);
+    mac_in.extend_from_slice(&guardian_id.to_le_bytes());
+    mac_in.extend_from_slice(&nonce);
+    mac_in.extend_from_slice(&ciphertext);
+    let tag = *blake3::keyed_hash(key, &mac_in).as_bytes();
+
+    let mut blob = Vec::with_capacity(24 + ciphertext.len() + 32);
+    blob.extend_from_slice(&nonce);
+    blob.extend_from_slice(&ciphertext);
+    blob.extend_from_slice(&tag);
+    let out = hex::encode(&blob);
+    blob.zeroize();
+    ciphertext.zeroize();
+    nonce.zeroize();
+    out
+}
+
+fn unseal_pending_nonce_bytes(
+    key: &[u8; 32],
+    ceremony_id: &[u8; 32],
+    guardian_id: u16,
+    sealed_hex: &str,
+) -> Result<Vec<u8>, FederationError> {
+    let mut blob = hex::decode(sealed_hex.trim())
+        .map_err(|e| FederationError::InvalidEncoding(format!("sealed_nonce_hex: {e}")))?;
+    if blob.len() < 24 + 32 + 1 {
+        blob.zeroize();
+        return Err(FederationError::FrostProtocol(
+            "truncated sealed pending FROST nonce".to_string(),
+        ));
+    }
+    let ct_end = blob.len() - 32;
+    let nonce = &blob[..24];
+    let ciphertext = &blob[24..ct_end];
+    let tag = &blob[ct_end..];
+
+    let mut mac_in = Vec::with_capacity(
+        PENDING_NONCE_SEAL_CONTEXT.len() + 32 + 2 + 24 + ciphertext.len(),
+    );
+    mac_in.extend_from_slice(PENDING_NONCE_SEAL_CONTEXT);
+    mac_in.extend_from_slice(ceremony_id);
+    mac_in.extend_from_slice(&guardian_id.to_le_bytes());
+    mac_in.extend_from_slice(nonce);
+    mac_in.extend_from_slice(ciphertext);
+    let expected_tag = *blake3::keyed_hash(key, &mac_in).as_bytes();
+    if !ct_eq(tag, &expected_tag) {
+        blob.zeroize();
+        return Err(FederationError::PqcVerification(
+            "invalid MAC on sealed pending FROST nonce",
+        ));
+    }
+
+    let mut plaintext = Vec::with_capacity(ciphertext.len());
+    let mut counter: u32 = 0;
+    for chunk in ciphertext.chunks(32) {
+        let mut ks_in = Vec::with_capacity(24 + 32 + 2 + 4);
+        ks_in.extend_from_slice(nonce);
+        ks_in.extend_from_slice(ceremony_id);
+        ks_in.extend_from_slice(&guardian_id.to_le_bytes());
+        ks_in.extend_from_slice(&counter.to_le_bytes());
+        let mut mask = *blake3::keyed_hash(key, &ks_in).as_bytes();
+        for (i, b) in chunk.iter().enumerate() {
+            plaintext.push(*b ^ mask[i]);
+        }
+        mask.zeroize();
+        counter = counter.saturating_add(1);
+    }
+    blob.zeroize();
+    Ok(plaintext)
+}
+
 /// Strictly single-use signing-nonce store preventing two-signature key extraction under
-/// retries or power-loss flash rollbacks (`R0`).
+/// retries or power-loss flash rollbacks (`R0`), with optional persistent [`SharedNonceBackend`]
+/// for multi-replica HA deployments.
 #[derive(Default)]
 pub struct SingleUseNonceStore {
     nonces: BTreeMap<CeremonyKey, SigningNonces>,
@@ -72,13 +502,48 @@ pub struct SingleUseNonceStore {
     distributed_order: VecDeque<([u8; 32], u16)>,
     distributed_highest_attempt: BTreeMap<([u8; 32], [u8; 32], u16), u64>,
     distributed_highest_attempt_order: VecDeque<([u8; 32], [u8; 32], u16)>,
+    shared_backend: Option<Arc<dyn SharedNonceBackend>>,
+    pending_seal_key: Option<[u8; 32]>,
 }
 
 impl SingleUseNonceStore {
-    /// Creates an empty nonce store.
+    /// Creates an empty RAM-only nonce store.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a nonce store wired to a persistent [`SharedNonceBackend`].
+    #[must_use]
+    pub fn new_with_shared_backend(
+        backend: Arc<dyn SharedNonceBackend>,
+        pending_seal_key: [u8; 32],
+    ) -> Self {
+        let mut store = Self::default();
+        store.attach_shared_backend(backend, pending_seal_key);
+        store
+    }
+
+    /// Attaches a persistent [`SharedNonceBackend`] and encryption key to this nonce store.
+    pub fn attach_shared_backend(
+        &mut self,
+        backend: Arc<dyn SharedNonceBackend>,
+        pending_seal_key: [u8; 32],
+    ) {
+        self.shared_backend = Some(backend);
+        self.pending_seal_key = Some(pending_seal_key);
+    }
+
+    /// Returns `true` when a persistent shared nonce backend is attached.
+    #[must_use]
+    pub fn has_shared_backend(&self) -> bool {
+        self.shared_backend.is_some()
+    }
+
+    /// Returns the attached shared nonce backend name, if any.
+    #[must_use]
+    pub fn shared_backend_name(&self) -> Option<&'static str> {
+        self.shared_backend.as_ref().map(|b| b.backend_name())
     }
 
     /// Total pending Round-1 nonces currently resident in memory.
@@ -212,6 +677,24 @@ impl SingleUseNonceStore {
             return Err(FederationError::NonceReplayRejected(ceremony));
         }
         let cid = ceremony.nonce_consumption_id(*key_package.identifier());
+        let cid_hex = hex::encode(cid);
+        let aid_hex = hex::encode(ceremony.assembly_id);
+        let ucid_hex = hex::encode(ceremony.ucan_cid);
+        let guardian_id = u16::from_le_bytes([
+            key_package.identifier().serialize()[0],
+            key_package.identifier().serialize()[1],
+        ]);
+        if let Some(ref backend) = self.shared_backend {
+            if let Some(prev_db) =
+                backend.highest_consumed_attempt(&aid_hex, &ucid_hex, guardian_id)?
+                && ceremony.attempt <= prev_db
+            {
+                return Err(FederationError::NonceReplayRejected(ceremony));
+            }
+            if backend.is_nonce_consumed(&cid_hex)? {
+                return Err(FederationError::NonceReplayRejected(ceremony));
+            }
+        }
         if ledger.is_ucan_spent(&ceremony.ucan_cid)? || ledger.is_ucan_spent(&cid)? {
             return Err(FederationError::NonceReplayRejected(ceremony));
         }
@@ -225,7 +708,7 @@ impl SingleUseNonceStore {
 
     /// Atomically removes the nonce from RAM, checks `r2_refuse`, produces the round-two
     /// signature share, commits its durable consumption token to `ledger` (`Durability::Immediate`)
-    /// ONLY if signing succeeds, and zeroizes the consumed nonce buffer.
+    /// and any attached [`SharedNonceBackend`] ONLY if signing succeeds, and zeroizes the consumed nonce buffer.
     pub fn consume_and_sign_round2(
         &mut self,
         ceremony: CeremonyKey,
@@ -249,7 +732,16 @@ impl SingleUseNonceStore {
             nonces.zeroize();
             return Err(FederationError::NonceReplayRejected(ceremony));
         }
-        Self::burn_ucan_and_sign(ceremony, nonces, signing_package, key_package, ledger)
+        Self::burn_ucan_and_sign(
+            ceremony,
+            None,
+            None,
+            nonces,
+            signing_package,
+            key_package,
+            ledger,
+            self.shared_backend.as_deref(),
+        )
     }
 
     /// Aborts a pending local Round-1 nonce in RAM (zeroizing it) without touching `SPENT_UCANS`.
@@ -299,10 +791,43 @@ impl SingleUseNonceStore {
             return Err(FederationError::NonceReplayRejected(ceremony));
         }
         let nonce_cid = ceremony.nonce_consumption_id(*key_package.identifier());
+        let nonce_cid_hex = hex::encode(nonce_cid);
+        let aid_hex = hex::encode(ceremony.assembly_id);
+        let ucid_hex = hex::encode(ceremony.ucan_cid);
+        let cer_hex = hex::encode(ceremony_id);
+        if let Some(ref backend) = self.shared_backend {
+            if let Some(prev_db) =
+                backend.highest_consumed_attempt(&aid_hex, &ucid_hex, guardian_id)?
+                && ceremony.attempt <= prev_db
+            {
+                return Err(FederationError::NonceReplayRejected(ceremony));
+            }
+            if backend.is_nonce_consumed(&nonce_cid_hex)? {
+                return Err(FederationError::NonceReplayRejected(ceremony));
+            }
+        }
         if ledger.is_ucan_spent(&ceremony.ucan_cid)? || ledger.is_ucan_spent(&nonce_cid)? {
             return Err(FederationError::NonceReplayRejected(ceremony));
         }
         let (nonces, commitments) = round1::commit(key_package.signing_share(), rng);
+        if let (Some(backend), Some(seal_key)) = (&self.shared_backend, &self.pending_seal_key) {
+            let mut raw_nonces = nonces
+                .serialize()
+                .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+            let mut sealed_hex =
+                seal_pending_nonce_bytes(seal_key, &ceremony_id, guardian_id, &raw_nonces);
+            raw_nonces.zeroize();
+            let store_res = backend.store_pending_nonce(
+                &cer_hex,
+                guardian_id,
+                &aid_hex,
+                &ucid_hex,
+                ceremony.attempt,
+                &sealed_hex,
+            );
+            sealed_hex.zeroize();
+            store_res?;
+        }
         self.evict_distributed_fifo_if_full();
         self.record_distributed_attempt(attempt_key, ceremony.attempt);
         self.distributed_nonces
@@ -311,10 +836,10 @@ impl SingleUseNonceStore {
         Ok(commitments)
     }
 
-    /// Networked Round-2 signing: atomically consumes `(ceremony_id, guardian_id)` from RAM,
-    /// verifies `r2_refuse` separation and the bound [`CeremonyKey`], computes the Round-2 share,
-    /// burns its linear nonce marker in `SPENT_UCANS` (`Durability::Immediate`) ONLY if signing
-    /// succeeds (never on abort/failure/refusal), and zeroizes the nonce buffer.
+    /// Networked Round-2 signing: atomically consumes `(ceremony_id, guardian_id)` from the
+    /// shared backend (if configured) and RAM, verifies `r2_refuse` separation and the bound
+    /// [`CeremonyKey`], computes the Round-2 share, burns its linear nonce marker in `SPENT_UCANS`
+    /// and `frost_consumed_nonces` ONLY if signing succeeds, and zeroizes the nonce buffer.
     pub fn consume_and_sign_distributed_round2(
         &mut self,
         ceremony_id: [u8; 32],
@@ -324,10 +849,57 @@ impl SingleUseNonceStore {
         key_package: &KeyPackage,
         ledger: &CustodyLedger,
     ) -> Result<SignatureShare, FederationError> {
-        let (bound_ceremony, mut nonces) = self
-            .distributed_nonces
-            .remove(&(ceremony_id, guardian_id))
-            .ok_or(FederationError::NonceReplayRejected(ceremony))?;
+        let local_entry = self.distributed_nonces.remove(&(ceremony_id, guardian_id));
+        let (bound_ceremony, mut nonces) = match (&self.shared_backend, &self.pending_seal_key) {
+            (Some(backend), Some(seal_key)) => {
+                let cer_hex = hex::encode(ceremony_id);
+                let taken = backend.take_pending_nonce(&cer_hex, guardian_id)?;
+                if let Some((_b_aid, _b_ucid, _b_att, mut sealed_hex)) = taken {
+                    if let Some((loc_ceremony, mut loc_nonces)) = local_entry {
+                        loc_nonces.zeroize();
+                        let _ = loc_ceremony;
+                    }
+                    let unsealed = unseal_pending_nonce_bytes(
+                        seal_key,
+                        &ceremony_id,
+                        guardian_id,
+                        &sealed_hex,
+                    );
+                    sealed_hex.zeroize();
+                    let mut raw = unsealed?;
+                    let deser = SigningNonces::deserialize(&raw)
+                        .map_err(|e| FederationError::FrostProtocol(e.to_string()));
+                    raw.zeroize();
+                    let db_nonces = deser?;
+                    let aid_bytes = hex::decode(&_b_aid).map_err(|e| {
+                        FederationError::InvalidEncoding(format!("assembly_id_hex: {e}"))
+                    })?;
+                    let ucid_bytes = hex::decode(&_b_ucid).map_err(|e| {
+                        FederationError::InvalidEncoding(format!("ucan_cid_hex: {e}"))
+                    })?;
+                    let aid_arr: [u8; 32] = aid_bytes
+                        .try_into()
+                        .map_err(|_| FederationError::FrostProtocol("invalid assembly_id len".to_string()))?;
+                    let ucid_arr: [u8; 32] = ucid_bytes
+                        .try_into()
+                        .map_err(|_| FederationError::FrostProtocol("invalid ucan_cid len".to_string()))?;
+                    (
+                        CeremonyKey {
+                            assembly_id: aid_arr,
+                            ucan_cid: ucid_arr,
+                            attempt: _b_att,
+                        },
+                        db_nonces,
+                    )
+                } else {
+                    if let Some((_c, mut loc_nonces)) = local_entry {
+                        loc_nonces.zeroize();
+                    }
+                    return Err(FederationError::NonceReplayRejected(ceremony));
+                }
+            }
+            _ => local_entry.ok_or(FederationError::NonceReplayRejected(ceremony))?,
+        };
         if bound_ceremony != ceremony {
             nonces.zeroize();
             return Err(FederationError::NonceReplayRejected(ceremony));
@@ -345,30 +917,108 @@ impl SingleUseNonceStore {
             nonces.zeroize();
             return Err(FederationError::NonceReplayRejected(ceremony));
         }
-        Self::burn_ucan_and_sign(ceremony, nonces, signing_package, key_package, ledger)
+        Self::burn_ucan_and_sign(
+            ceremony,
+            Some(ceremony_id),
+            Some(guardian_id),
+            nonces,
+            signing_package,
+            key_package,
+            ledger,
+            self.shared_backend.as_deref(),
+        )
     }
 
-    /// Aborts a pending distributed Round-1 nonce in RAM (zeroizing it) without touching `SPENT_UCANS`.
+    /// Aborts a pending distributed Round-1 nonce in RAM and any shared backend (zeroizing it)
+    /// without touching `SPENT_UCANS` or `frost_consumed_nonces`.
     pub fn abort_distributed_round2(&mut self, ceremony_id: [u8; 32], guardian_id: u16) -> bool {
+        let mut removed = false;
         if let Some((_, mut nonces)) = self.distributed_nonces.remove(&(ceremony_id, guardian_id)) {
             nonces.zeroize();
-            true
-        } else {
-            false
+            removed = true;
         }
+        if let Some(ref backend) = self.shared_backend
+            && backend
+                .abort_pending_nonce(&hex::encode(ceremony_id), guardian_id)
+                .unwrap_or(false)
+        {
+            removed = true;
+        }
+        removed
     }
 
+    /// Atomically burns a ceremony-level nonce in the attached [`SharedNonceBackend`] (if any)
+    /// for local quorum ceremonies that run `seal_and_sign_*` across HA replicas.
+    pub fn consume_ceremony_nonce(
+        &mut self,
+        ceremony: CeremonyKey,
+        signer_id: u16,
+    ) -> Result<(), FederationError> {
+        let pair = (ceremony.assembly_id, ceremony.ucan_cid);
+        if let Some(&prev) = self.highest_attempt.get(&pair)
+            && ceremony.attempt <= prev
+        {
+            return Err(FederationError::NonceReplayRejected(ceremony));
+        }
+        let id = Identifier::try_from(signer_id)
+            .map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+        let cid = ceremony.nonce_consumption_id(id);
+        let cid_hex = hex::encode(cid);
+        let aid_hex = hex::encode(ceremony.assembly_id);
+        let ucid_hex = hex::encode(ceremony.ucan_cid);
+        if let Some(ref backend) = self.shared_backend {
+            let consumed = backend.consume_frost_nonce(
+                &cid_hex,
+                None,
+                &aid_hex,
+                &ucid_hex,
+                ceremony.attempt,
+                signer_id,
+            )?;
+            if !consumed {
+                return Err(FederationError::NonceReplayRejected(ceremony));
+            }
+        }
+        self.record_local_attempt(pair, ceremony.attempt);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn burn_ucan_and_sign(
         ceremony: CeremonyKey,
+        ceremony_id: Option<[u8; 32]>,
+        guardian_id_override: Option<u16>,
         mut nonces: SigningNonces,
         signing_package: &SigningPackage,
         key_package: &KeyPackage,
         ledger: &CustodyLedger,
+        shared_backend: Option<&dyn SharedNonceBackend>,
     ) -> Result<SignatureShare, FederationError> {
         let cid = ceremony.nonce_consumption_id(*key_package.identifier());
         let share_res = round2::sign(signing_package, &nonces, key_package);
         nonces.zeroize();
         let share = share_res.map_err(|e| FederationError::FrostProtocol(e.to_string()))?;
+        if let Some(backend) = shared_backend {
+            let cid_hex = hex::encode(cid);
+            let cer_hex = ceremony_id.map(hex::encode);
+            let aid_hex = hex::encode(ceremony.assembly_id);
+            let ucid_hex = hex::encode(ceremony.ucan_cid);
+            let gid = guardian_id_override.unwrap_or_else(|| {
+                let s = key_package.identifier().serialize();
+                u16::from_le_bytes([s[0], s[1]])
+            });
+            let fresh = backend.consume_frost_nonce(
+                &cid_hex,
+                cer_hex.as_deref(),
+                &aid_hex,
+                &ucid_hex,
+                ceremony.attempt,
+                gid,
+            )?;
+            if !fresh {
+                return Err(FederationError::NonceReplayRejected(ceremony));
+            }
+        }
         // Durable commit MUST succeed before emitting any round-two signature share,
         // and NEVER burns SPENT_UCANS when round2::sign fails/aborts.
         ledger.consume_ucan(&cid)?;
@@ -388,6 +1038,9 @@ impl Drop for SingleUseNonceStore {
         self.highest_attempt_order.clear();
         self.distributed_order.clear();
         self.distributed_highest_attempt_order.clear();
+        if let Some(ref mut key) = self.pending_seal_key {
+            key.zeroize();
+        }
     }
 }
 
@@ -904,6 +1557,219 @@ mod tests {
                 .expect("spent check 3")
         );
         assert!(!ledger.is_ucan_spent(&ceremony.ucan_cid).expect("ucan unspent"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ha_nonce_config_validates_fail_closed_invariants() {
+        let ha_ok = HaNonceConfig::from_env_vars(
+            Some("true"),
+            Some("postgres"),
+            Some("postgres"),
+            Some("2"),
+            true,
+        )
+        .expect("parse ok");
+        assert!(ha_ok.shared_nonce_store);
+        assert_eq!(ha_ok.nonce_store_backend, NonceStoreBackendKind::Postgres);
+        assert_eq!(ha_ok.anchor_store_backend, AnchorStoreBackendKind::Postgres);
+        assert_eq!(ha_ok.replicas, 2);
+        assert!(ha_ok.validate_ha_invariants(true, true, true).is_ok());
+
+        // replicas > 1 with RAM nonce or missing anchor fails closed
+        let ha_ram = HaNonceConfig::from_env_vars(
+            Some("false"),
+            Some("memory"),
+            Some("postgres"),
+            Some("2"),
+            true,
+        )
+        .expect("parse ram");
+        assert!(ha_ram.validate_ha_invariants(false, true, true).is_err());
+        assert!(ha_ok.validate_ha_invariants(false, true, true).is_err());
+        assert!(ha_ok.validate_ha_invariants(true, false, true).is_err());
+        // Redis without driver fails closed
+        assert!(
+            HaNonceConfig::from_env_vars(Some("true"), Some("redis"), Some("postgres"), Some("2"), true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn shared_nonce_backend_prevents_cross_replica_replay_and_supports_round1_to_round2_handoff() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct MemSharedBackend {
+            consumed: Mutex<BTreeSet<String>>,
+            highest: Mutex<BTreeMap<(String, String, u16), u64>>,
+            pending: Mutex<BTreeMap<(String, u16), (String, String, u64, String)>>,
+        }
+
+        impl SharedNonceBackend for MemSharedBackend {
+            fn consume_frost_nonce(
+                &self,
+                nonce_consumption_id_hex: &str,
+                _ceremony_id_hex: Option<&str>,
+                assembly_id_hex: &str,
+                ucan_cid_hex: &str,
+                attempt: u64,
+                guardian_id: u16,
+            ) -> Result<bool, FederationError> {
+                let mut h = self.highest.lock().unwrap();
+                let key = (
+                    assembly_id_hex.to_owned(),
+                    ucan_cid_hex.to_owned(),
+                    guardian_id,
+                );
+                if h.get(&key).is_some_and(|&prev| attempt <= prev) {
+                    return Ok(false);
+                }
+                let mut c = self.consumed.lock().unwrap();
+                if !c.insert(nonce_consumption_id_hex.to_owned()) {
+                    return Ok(false);
+                }
+                h.insert(key, attempt);
+                Ok(true)
+            }
+
+            fn is_nonce_consumed(
+                &self,
+                nonce_consumption_id_hex: &str,
+            ) -> Result<bool, FederationError> {
+                Ok(self.consumed.lock().unwrap().contains(nonce_consumption_id_hex))
+            }
+
+            fn highest_consumed_attempt(
+                &self,
+                assembly_id_hex: &str,
+                ucan_cid_hex: &str,
+                guardian_id: u16,
+            ) -> Result<Option<u64>, FederationError> {
+                Ok(self
+                    .highest
+                    .lock()
+                    .unwrap()
+                    .get(&(
+                        assembly_id_hex.to_owned(),
+                        ucan_cid_hex.to_owned(),
+                        guardian_id,
+                    ))
+                    .copied())
+            }
+
+            fn store_pending_nonce(
+                &self,
+                ceremony_id_hex: &str,
+                guardian_id: u16,
+                assembly_id_hex: &str,
+                ucan_cid_hex: &str,
+                attempt: u64,
+                sealed_nonce_hex: &str,
+            ) -> Result<(), FederationError> {
+                self.pending.lock().unwrap().insert(
+                    (ceremony_id_hex.to_owned(), guardian_id),
+                    (
+                        assembly_id_hex.to_owned(),
+                        ucan_cid_hex.to_owned(),
+                        attempt,
+                        sealed_nonce_hex.to_owned(),
+                    ),
+                );
+                Ok(())
+            }
+
+            fn take_pending_nonce(
+                &self,
+                ceremony_id_hex: &str,
+                guardian_id: u16,
+            ) -> Result<Option<(String, String, u64, String)>, FederationError> {
+                Ok(self
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .remove(&(ceremony_id_hex.to_owned(), guardian_id)))
+            }
+
+            fn abort_pending_nonce(
+                &self,
+                ceremony_id_hex: &str,
+                guardian_id: u16,
+            ) -> Result<bool, FederationError> {
+                Ok(self
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .remove(&(ceremony_id_hex.to_owned(), guardian_id))
+                    .is_some())
+            }
+
+            fn backend_name(&self) -> &'static str {
+                "mem_shared_test"
+            }
+        }
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        let dir = std::env::temp_dir().join(format!("capiba_frost_ha_shared_{unique}"));
+        let ledger = CustodyLedger::open_with_key(&dir, [0x44_u8; 32]).expect("open custody");
+        let mut rng = ChaCha20Rng::from_seed([0x33_u8; 32]);
+        let dkg = run_dkg_3_rounds(2, 3, &mut rng).expect("dkg");
+        let id1 = Identifier::try_from(1_u16).expect("id1");
+        let id2 = Identifier::try_from(2_u16).expect("id2");
+        let kp1 = dkg.key_packages.get(&id1).expect("kp1");
+        let kp2 = dkg.key_packages.get(&id2).expect("kp2");
+
+        let shared = Arc::new(MemSharedBackend::default());
+        let seal_key = [0x99_u8; 32];
+        let mut pod_a_store = SingleUseNonceStore::new_with_shared_backend(shared.clone(), seal_key);
+        let mut pod_b_store = SingleUseNonceStore::new_with_shared_backend(shared.clone(), seal_key);
+        let mut g2_store = SingleUseNonceStore::new();
+
+        let ceremony_id = [0xD1_u8; 32];
+        let ceremony = CeremonyKey {
+            assembly_id: [0xE2_u8; 32],
+            ucan_cid: [0xF3_u8; 32],
+            attempt: 1,
+        };
+        // Pod A handles Round 1 for guardian 1
+        let c1 = pod_a_store
+            .commit_distributed_round1(ceremony_id, ceremony, 1, kp1, &ledger, &mut rng)
+            .expect("pod A round1");
+        let c2 = g2_store
+            .commit_distributed_round1(ceremony_id, ceremony, 2, kp2, &ledger, &mut rng)
+            .expect("g2 round1");
+
+        let mut pkg_map = BTreeMap::new();
+        pkg_map.insert(id1, c1);
+        pkg_map.insert(id2, c2);
+        let signing_pkg = SigningPackage::new(pkg_map, b"ha-checkpoint");
+
+        // Pod B handles Round 2 for guardian 1 seamlessly!
+        let _share1 = pod_b_store
+            .consume_and_sign_distributed_round2(
+                ceremony_id,
+                ceremony,
+                1,
+                &signing_pkg,
+                kp1,
+                &ledger,
+            )
+            .expect("pod B round2 handoff");
+
+        // Replay on Pod A with same attempt or even after local RAM check fails closed!
+        let replay = pod_a_store.commit_distributed_round1(
+            [0xD2_u8; 32],
+            ceremony,
+            1,
+            kp1,
+            &ledger,
+            &mut rng,
+        );
+        assert!(matches!(replay, Err(FederationError::NonceReplayRejected(_))));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

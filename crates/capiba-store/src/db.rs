@@ -412,6 +412,16 @@ pub fn init_schema(conn: &Connection) -> StoreResult<()> {
             ON temporal_vault_seals(sealing_pubkey_hex);
         CREATE INDEX IF NOT EXISTS idx_vault_seals_evidence
             ON temporal_vault_seals(evidence_sha256);
+        CREATE TRIGGER IF NOT EXISTS trg_temporal_vault_seals_no_update
+        BEFORE UPDATE ON temporal_vault_seals
+        BEGIN
+            SELECT RAISE(ABORT, 'temporal_vault_seals is append-only (WORM): UPDATE is forbidden');
+        END;
+        CREATE TRIGGER IF NOT EXISTS trg_temporal_vault_seals_no_delete
+        BEFORE DELETE ON temporal_vault_seals
+        BEGIN
+            SELECT RAISE(ABORT, 'temporal_vault_seals is append-only (WORM): DELETE is forbidden');
+        END;
         PRAGMA foreign_keys = ON;",
     )?;
     ensure_idempotent_columns(conn)?;
@@ -1636,6 +1646,27 @@ mod tests {
         assert!(
             conn.execute("DELETE FROM equivocation_certificates WHERE id = 'eq-1'", [])
                 .is_err()
+        );
+
+        // 5. temporal_vault_seals: append-only WORM (UPDATE e DELETE proibidos)
+        conn.execute(
+            "INSERT INTO temporal_vault_seals (id, evidence_sha256, territory_id, category, sealing_pubkey_hex, sealing_signature_hex, receipt_json, receipt_sha256, ledger_seq, created_at)
+             VALUES ('vs-1', 'ev-sha', 't1', 'saude', 'pk', 'sig', '{}', 'rsha', 1, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert vault seal");
+        assert!(
+            conn.execute(
+                "UPDATE temporal_vault_seals SET receipt_sha256 = 'forged' WHERE id = 'vs-1'",
+                []
+            )
+            .is_err(),
+            "WORM trigger must block UPDATE on temporal_vault_seals"
+        );
+        assert!(
+            conn.execute("DELETE FROM temporal_vault_seals WHERE id = 'vs-1'", [])
+                .is_err(),
+            "WORM trigger must block DELETE on temporal_vault_seals"
         );
     }
 

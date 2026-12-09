@@ -1534,8 +1534,27 @@ fn temporal_vault_seal_verify_tamper_detection_and_nonce_replay() {
     .unwrap_err();
     assert!(matches!(replay_err, StoreError::Auth { status: 401, .. }));
 
-    // 5. Tamper detection
+    // 5. WORM trigger enforcement + physical corruption tamper detection
     let saved_receipt_sha = receipt.receipt_sha256.clone();
+    assert!(
+        conn.execute(
+            "UPDATE temporal_vault_seals SET receipt_sha256 = ?1 WHERE id = ?2",
+            params![sha256_hex(b"tampered"), receipt.seal_id],
+        )
+        .is_err(),
+        "WORM trigger must block UPDATE on temporal_vault_seals"
+    );
+    assert!(
+        conn.execute(
+            "DELETE FROM temporal_vault_seals WHERE id = ?1",
+            params![receipt.seal_id],
+        )
+        .is_err(),
+        "WORM trigger must block DELETE on temporal_vault_seals"
+    );
+    conn.execute_batch("DROP TRIGGER IF EXISTS trg_temporal_vault_seals_no_update;")
+        .expect("drop trigger in isolated test to simulate physical file corruption");
+
     conn.execute(
         "UPDATE temporal_vault_seals SET receipt_sha256 = ?1 WHERE id = ?2",
         params![sha256_hex(b"tampered"), receipt.seal_id],
