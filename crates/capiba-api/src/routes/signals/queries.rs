@@ -14,8 +14,8 @@ use capiba_core::algedonia::{
 use capiba_store::algedonia_repo::{CorroborationCountsOut, SignalDetailOut, SignalSummaryOut};
 use capiba_store::capital_repo::{FiscalEdgeKind, FiscalFlowEdgeOut};
 use capiba_store::error::{StoreError, StoreResult};
-use capiba_store::ledger_repo::utc_now_iso;
-use capiba_store::pqc::{HybridPublicKeyInfo, HybridSignatureEnvelope};
+use capiba_store::ledger_repo::{canonical_json, utc_now_iso};
+use capiba_store::pqc::{HybridPublicKeyInfo, HybridSignatureEnvelope, verify_with_public_key};
 use capiba_store::reputation_repo::{SimilarSignalOut, StructuralLoadOut};
 use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 use capiba_store::territory_repo::TopMandateOut;
@@ -655,9 +655,10 @@ pub(super) fn build_legal_packs(
     judicial_names: &[String],
     ledger_seq: i64,
     ledger_hash: &str,
-    digest_hex: &str,
+    checkpoint_id: Option<i64>,
+    checkpoint_merkle_root: Option<&str>,
+    oficio_sha256: &str,
     pk_info: &HybridPublicKeyInfo,
-    sig_env: &HybridSignatureEnvelope,
 ) -> Value {
     let territory_label = detail
         .signal
@@ -684,14 +685,17 @@ pub(super) fn build_legal_packs(
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let cp_line = match (checkpoint_id, checkpoint_merkle_root) {
+        (Some(id), Some(root)) => format!("checkpoint `{id}` | `merkle_root` = `{root}`"),
+        _ => String::from("checkpoint pendente de selagem"),
+    };
     let attestation_block = format!(
         "## Lastro Criptográfico e Corroboração Comunitária (Zero PII)\n\
          - **Protocolo / Sinal**: `{}` (`{}`)  \n\
          - **Corroborações**: {} total ({} cidadãos independentes, {} organizações comunitárias)  \n\
-         - **Audit Ledger SHA-256**: seq `{}` | `entry_hash` = `{}`  \n\
+         - **Audit Ledger SHA-256**: seq `{}` | `entry_hash` = `{}` ({cp_line})  \n\
          - **Resumo SHA-256 do Ofício**: `{}`  \n\
-         - **Assinatura PQC Híbrida (`{}`)**: `fingerprint` = `{}`  \n\
-         - **Envelope Combinado**: `{}`",
+         - **Assinatura PQC Híbrida (`{}`)**: `fingerprint` = `{}` (cobre envelope canônico integral `capiba:dispatch-pack:v2`: ofício, `legal_packs`, carga estrutural, destinatários e `contextual_evidence_pack`)",
         detail.signal.protocol_code,
         detail.signal.id,
         detail.corroborations.total,
@@ -699,10 +703,9 @@ pub(super) fn build_legal_packs(
         detail.corroborations.community_orgs,
         ledger_seq,
         ledger_hash,
-        digest_hex,
+        oficio_sha256,
         pk_info.signature_scheme,
         pk_info.key_fingerprint_sha256,
-        sig_env.combined_signature_hex,
     );
 
     let falabr_lai_markdown = format!(
@@ -798,6 +801,16 @@ pub async fn signal_dispatch_pack_handler(
     AxumPath(signal_id): AxumPath<String>,
 ) -> ApiResult<Json<Value>> {
     let ctx = state.oltp.get_signal_dispatch_context(&signal_id).await?;
+    if matches!(
+        ctx.detail.signal.trust_tier.as_str(),
+        "retracted" | "flagged_anomaly"
+    ) {
+        return Err(StoreError::Conflict(format!(
+            "Ofício bloqueado: sinal '{}' encontra-se em estado '{}'.",
+            ctx.detail.signal.id, ctx.detail.signal.trust_tier
+        ))
+        .into());
+    }
     let supp_ctx = load_suppression_context(&state, &ctx.detail.signal.territory_id).await?;
     let small_cell_redacted = should_redact_signal(&supp_ctx, &ctx.detail.signal.embargo_status);
     let sumula_suppressed = is_signal_sumula227_suppressed(&state, &ctx.detail.signal).await?;
@@ -1063,9 +1076,11 @@ pub async fn signal_dispatch_pack_handler(
             .join("\n"),
     );
 
-    let digest_hex = hex::encode(capiba_core::sha256::sha256(notice_markdown.as_bytes()));
-    let sig_env = state.keypair.sign(digest_hex.as_bytes())?;
+    let oficio_sha256 = hex::encode(capiba_core::sha256::sha256(notice_markdown.as_bytes()));
     let pk_info = state.keypair.public_key_info();
+    let latest_cp = state.oltp.latest_checkpoint().await.ok().flatten();
+    let checkpoint_id = latest_cp.as_ref().map(|c| c.id);
+    let checkpoint_merkle_root = latest_cp.as_ref().map(|c| c.merkle_root.clone());
     let legal_packs = build_legal_packs(
         &detail,
         &structural_load,
@@ -1074,20 +1089,56 @@ pub async fn signal_dispatch_pack_handler(
         &judicial_names,
         ctx.ledger_seq,
         &ctx.ledger_hash,
-        &digest_hex,
+        checkpoint_id,
+        checkpoint_merkle_root.as_deref(),
+        &oficio_sha256,
         &pk_info,
-        &sig_env,
     );
+    let generated_at = utc_now_iso();
+    let canonical_envelope = build_dispatch_pack_canonical_envelope(
+        &detail.signal.id,
+        &detail.signal.territory_id,
+        detail.signal.territory_name.as_deref(),
+        ctx.ledger_seq,
+        &ctx.ledger_hash,
+        checkpoint_id,
+        checkpoint_merkle_root.as_deref(),
+        &json!(direct_targets),
+        &json!(judicial_refs),
+        &notice_markdown,
+        &oficio_sha256,
+        &json!(structural_load),
+        &json!(top_legislators),
+        &legal_packs,
+        &contextual_evidence_pack,
+        &generated_at,
+    );
+    let canonical_envelope_json = canonical_json(&canonical_envelope);
+    let digest_hex = hex::encode(capiba_core::sha256::sha256(
+        canonical_envelope_json.as_bytes(),
+    ));
+    let signing_message = format!(
+        "capiba:dispatch-pack-envelope:v2|{}|{}",
+        detail.signal.id, digest_hex
+    );
+    let sig_env = state.keypair.sign(signing_message.as_bytes())?;
 
     Ok(Json(json!({
         "signal_id": detail.signal.id,
         "territory_id": detail.signal.territory_id,
         "territory_name": detail.signal.territory_name,
         "falabr_url": "https://falabr.cgu.gov.br/",
+        "ledger_seq": ctx.ledger_seq,
+        "ledger_entry_hash": ctx.ledger_hash,
+        "checkpoint_id": checkpoint_id,
+        "checkpoint_merkle_root": checkpoint_merkle_root,
         "direct_dispatch_targets": direct_targets,
         "reference_only_judicial_targets": judicial_refs,
         "oficio_markdown": notice_markdown,
+        "oficio_sha256": oficio_sha256,
         "payload_sha256": digest_hex,
+        "canonical_envelope_schema": "capiba:dispatch-pack:v2",
+        "signing_message": signing_message,
         "signature_scheme": pk_info.signature_scheme,
         "public_key_fingerprint": pk_info.key_fingerprint_sha256,
         "signature_hex": sig_env.combined_signature_hex,
@@ -1096,6 +1147,239 @@ pub async fn signal_dispatch_pack_handler(
         "top_legislators": top_legislators,
         "legal_packs": legal_packs,
         "contextual_evidence_pack": contextual_evidence_pack,
-        "generated_at": utc_now_iso(),
+        "generated_at": generated_at,
     })))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dispatch_pack_canonical_envelope(
+    signal_id: &str,
+    territory_id: &str,
+    territory_name: Option<&str>,
+    ledger_seq: i64,
+    ledger_entry_hash: &str,
+    checkpoint_id: Option<i64>,
+    checkpoint_merkle_root: Option<&str>,
+    direct_dispatch_targets: &Value,
+    reference_only_judicial_targets: &Value,
+    oficio_markdown: &str,
+    oficio_sha256: &str,
+    structural_load: &Value,
+    top_legislators: &Value,
+    legal_packs: &Value,
+    contextual_evidence_pack: &Value,
+    generated_at: &str,
+) -> Value {
+    json!({
+        "schema": "capiba:dispatch-pack:v2",
+        "signal_id": signal_id,
+        "territory_id": territory_id,
+        "territory_name": territory_name,
+        "falabr_url": "https://falabr.cgu.gov.br/",
+        "ledger_seq": ledger_seq,
+        "ledger_entry_hash": ledger_entry_hash,
+        "checkpoint_id": checkpoint_id,
+        "checkpoint_merkle_root": checkpoint_merkle_root,
+        "direct_dispatch_targets": direct_dispatch_targets,
+        "reference_only_judicial_targets": reference_only_judicial_targets,
+        "oficio_markdown": oficio_markdown,
+        "oficio_sha256": oficio_sha256,
+        "structural_load": structural_load,
+        "top_legislators": top_legislators,
+        "legal_packs": legal_packs,
+        "contextual_evidence_pack": contextual_evidence_pack,
+        "generated_at": generated_at,
+    })
+}
+
+/// Independently verifies the full-envelope PQC/Ed25519 signature of a `dispatch-pack`,
+/// rejecting partial tampering in `oficio_markdown`, `legal_packs`, `contextual_evidence_pack`,
+/// `structural_load`, `top_legislators`, dispatch targets, or metadata.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn verify_dispatch_pack_envelope(pack: &Value, pk_info: &HybridPublicKeyInfo) -> bool {
+    let Some(signal_id) = pack.get("signal_id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(territory_id) = pack.get("territory_id").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(ledger_seq) = pack.get("ledger_seq").and_then(Value::as_i64) else {
+        return false;
+    };
+    let Some(ledger_entry_hash) = pack.get("ledger_entry_hash").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(oficio_markdown) = pack.get("oficio_markdown").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(oficio_sha256) = pack.get("oficio_sha256").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(payload_sha256) = pack.get("payload_sha256").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(generated_at) = pack.get("generated_at").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(signing_message) = pack.get("signing_message").and_then(Value::as_str) else {
+        return false;
+    };
+    let expected_oficio_sha = hex::encode(capiba_core::sha256::sha256(oficio_markdown.as_bytes()));
+    if expected_oficio_sha != oficio_sha256 {
+        return false;
+    }
+
+    let reconstructed = build_dispatch_pack_canonical_envelope(
+        signal_id,
+        territory_id,
+        pack.get("territory_name").and_then(Value::as_str),
+        ledger_seq,
+        ledger_entry_hash,
+        pack.get("checkpoint_id").and_then(Value::as_i64),
+        pack.get("checkpoint_merkle_root").and_then(Value::as_str),
+        pack.get("direct_dispatch_targets").unwrap_or(&Value::Null),
+        pack.get("reference_only_judicial_targets")
+            .unwrap_or(&Value::Null),
+        oficio_markdown,
+        oficio_sha256,
+        pack.get("structural_load").unwrap_or(&Value::Null),
+        pack.get("top_legislators").unwrap_or(&Value::Null),
+        pack.get("legal_packs").unwrap_or(&Value::Null),
+        pack.get("contextual_evidence_pack").unwrap_or(&Value::Null),
+        generated_at,
+    );
+    let canon = canonical_json(&reconstructed);
+    let recomputed_digest = hex::encode(capiba_core::sha256::sha256(canon.as_bytes()));
+    if recomputed_digest != payload_sha256 {
+        return false;
+    }
+    let expected_signing_msg =
+        format!("capiba:dispatch-pack-envelope:v2|{signal_id}|{recomputed_digest}");
+    if signing_message != expected_signing_msg {
+        return false;
+    }
+    let Ok(sig_env) = serde_json::from_value::<HybridSignatureEnvelope>(
+        pack.get("signature_envelope").cloned().unwrap_or(Value::Null),
+    ) else {
+        return false;
+    };
+    verify_with_public_key(pk_info, signing_message.as_bytes(), &sig_env)
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod dispatch_pack_tests {
+    use super::*;
+    use capiba_store::db::{init_schema, open_connection};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn dispatch_pack_pqc_envelope_covers_all_sections_and_rejects_partial_tampering() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_dispatch_pack_env_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let db_path = tmp.join("dp.db");
+        let static_dir = tmp.join("static");
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        std::fs::create_dir_all(&static_dir).expect("static");
+
+        {
+            let conn = open_connection(&db_path).expect("open");
+            init_schema(&conn).expect("init");
+            conn.execute_batch(
+                "INSERT OR IGNORE INTO policy_domains (code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description) VALUES
+                    ('saude', 'Saúde', '10', '301', 1, 'Saúde');
+                 INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+                    ('br-pe-recife', NULL, 'municipality', 'Recife', '2026-01-01T00:00:00Z');
+                 INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, active, can_receive_direct_dispatch, sla_days, created_at) VALUES
+                    ('au-recife', 'Prefeitura do Recife', 'executive', 'executive_head', 'municipal', 1, 1, 15, '2026-01-01T00:00:00Z');
+                 INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at) VALUES
+                    ('br-pe-recife', 'populacao_total', 15000000000, 'hab', 2025, 'IBGE', '2026-01-01T00:00:00Z');
+                 INSERT INTO algedonic_signals (id, protocol_code, territory_id, policy_domain_code, demand_nature, federative_sphere, primary_authority_unit_id, current_escalation_stage, severity, summary, reporter_pseudonym_hash, trust_tier, created_at, updated_at) VALUES
+                    ('sig-dp-1', 'CAP-DP-001', 'br-pe-recife', 'saude', 'service_or_infrastructure_gap', 'municipal', 'au-recife', 1, 4, 'Falta insumo básico na UBS.', 'pseudo-hash-dp-1', 'corroborated', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                 INSERT INTO algedonic_signals (id, protocol_code, territory_id, policy_domain_code, demand_nature, federative_sphere, primary_authority_unit_id, current_escalation_stage, severity, summary, reporter_pseudonym_hash, trust_tier, created_at, updated_at) VALUES
+                    ('sig-dp-ret', 'CAP-DP-RET', 'br-pe-recife', 'saude', 'service_or_infrastructure_gap', 'municipal', 'au-recife', 1, 4, 'Sinal retratado.', 'pseudo-hash-dp-ret', 'retracted', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )
+            .expect("seed");
+        }
+
+        let op_sk = SigningKey::from_bytes(&[73_u8; 32]);
+        let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+        let mut state = AppState::new_with_paths(
+            db_path,
+            tmp.join("id.db"),
+            tmp.join("custody.redb"),
+            static_dir,
+            web_dir,
+            String::from("dp-salt"),
+            String::from("dp-pepper"),
+            "dp-signing-seed-v1",
+        )
+        .expect("AppState");
+        state.operator_public_keys_hex = vec![op_pk_hex.clone()];
+        let _ = state
+            .oltp
+            .append_event("signal_created", "sig-dp-1", &json!({"id": "sig-dp-1"}), None)
+            .await
+            .expect("append");
+        let _ = state
+            .oltp
+            .create_signed_checkpoint(None, Some(Arc::clone(&state.keypair)), None)
+            .await
+            .expect("cp");
+
+        // Retracted signal must be rejected
+        let ret_res = signal_dispatch_pack_handler(
+            State(state.clone()),
+            HeaderMap::new(),
+            AxumPath(String::from("sig-dp-ret")),
+        )
+        .await;
+        assert!(ret_res.is_err(), "retracted signal must not emit dispatch-pack");
+
+        let dp_nonce = "dp-unit-nonce-1";
+        let dp_msg = format!("capiba:dispatch-pack:v1|sig-dp-1|{dp_nonce}");
+        let dp_sig = hex::encode(op_sk.sign(dp_msg.as_bytes()).to_bytes());
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-capiba-operator-pubkey", op_pk_hex.parse().unwrap());
+        hdrs.insert("x-capiba-operator-sig", dp_sig.parse().unwrap());
+        hdrs.insert("x-capiba-nonce", dp_nonce.parse().unwrap());
+
+        let Json(pack) = signal_dispatch_pack_handler(
+            State(state.clone()),
+            hdrs,
+            AxumPath(String::from("sig-dp-1")),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("dispatch pack");
+        let pk_info = state.keypair.public_key_info();
+        assert!(verify_dispatch_pack_envelope(&pack, &pk_info));
+
+        // Partial tampering on ANY component must fail envelope verification
+        let mut t1 = pack.clone();
+        t1["oficio_markdown"] = Value::String(String::from("tampered oficio"));
+        assert!(!verify_dispatch_pack_envelope(&t1, &pk_info));
+
+        let mut t2 = pack.clone();
+        t2["legal_packs"]["falabr_lai_markdown"] = Value::String(String::from("tampered lai"));
+        assert!(!verify_dispatch_pack_envelope(&t2, &pk_info));
+
+        let mut t3 = pack.clone();
+        t3["contextual_evidence_pack"]["deterministic_key_total_cents"] = json!(999_999);
+        assert!(!verify_dispatch_pack_envelope(&t3, &pk_info));
+
+        let mut t4 = pack.clone();
+        t4["structural_load"]["framing"] = Value::String(String::from("tampered_framing"));
+        assert!(!verify_dispatch_pack_envelope(&t4, &pk_info));
+
+        let mut t5 = pack.clone();
+        t5["generated_at"] = Value::String(String::from("2099-01-01T00:00:00+00:00"));
+        assert!(!verify_dispatch_pack_envelope(&t5, &pk_info));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

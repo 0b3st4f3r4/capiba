@@ -15,7 +15,6 @@ data:
             retention: {{ .Values.global.litestream.retention | default "168h" }}
             retention-check-interval: {{ .Values.global.litestream.retentionCheckInterval | default "1h" }}
             validation-interval: {{ .Values.global.litestream.validationInterval | default "12h" }}
-      {{- if or .Values.global.secrets.litestreamIdentityReplicaUrl .Values.global.litestream.replicateIdentity }}
       - path: ${CAPIBA_IDENTITY_DB_PATH}
         replicas:
           - url: ${CAPIBA_LITESTREAM_IDENTITY_REPLICA_URL}
@@ -24,4 +23,14 @@ data:
             retention: {{ .Values.global.litestream.retention | default "168h" }}
             retention-check-interval: {{ .Values.global.litestream.retentionCheckInterval | default "1h" }}
             validation-interval: {{ .Values.global.litestream.validationInterval | default "12h" }}
-      {{- end }}
+  worm-backup.yml: |
+    worm_version: 1
+    object_lock_mode: COMPLIANCE
+    retention_days: 365
+    artifacts:
+      - path: ${CAPIBA_CUSTODY_PATH}
+        filename: capiba_custody.redb
+      - path: ${CAPIBA_MERKLE_ANCHOR_PATH}
+        filename: merkle_anchors.jsonl
+      - path: ${CAPIBA_IDENTITY_DB_PATH}
+        filename: capiba_identity.db

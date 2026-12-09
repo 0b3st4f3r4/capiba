@@ -8,10 +8,14 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use capiba_store::error::StoreError;
-use capiba_store::vault_repo::SealVaultInput;
+use capiba_store::ledger_repo::verify_checkpoint_hybrid_sig_with_epochs;
+use capiba_store::sql_db::SqlParam;
+use capiba_store::vault_repo::{
+    SealVaultInput, is_valid_external_anchor_ref, verify_stored_vault_author_signature,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -108,17 +112,103 @@ pub async fn seal_vault_handler(
     Ok((StatusCode::CREATED, Json(out)))
 }
 
+#[derive(Deserialize, Default)]
+pub struct VaultVerifyQuery {
+    pub territory_id: Option<String>,
+    pub seal_salt_hex: Option<String>,
+}
+
 /// `GET /api/vault/verify/{seal_id}`: verifies the temporal vault receipt integrity,
-/// hybrid PQC signature (`ed25519+ml-dsa-65`), `audit_ledger` anchor, and `CustodyLedger` mirror.
+/// author `sealing_signature_hex`, hybrid PQC signature (`ed25519+ml-dsa-65`),
+/// `audit_ledger` anchor, real external anchor, and `CustodyLedger` mirror.
 pub async fn verify_vault_handler(
     State(state): State<AppState>,
     AxumPath(seal_id): AxumPath<String>,
+    Query(q): Query<VaultVerifyQuery>,
 ) -> ApiResult<Json<Value>> {
     let kp = Arc::clone(&state.keypair);
-    let verification = state
+    let mut verification = state
         .oltp
-        .verify_temporal_vault_seal(kp, &seal_id)
+        .verify_temporal_vault_seal(Arc::clone(&kp), &seal_id)
         .await?;
+
+    let unblind_pair = match (
+        q.territory_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        q.seal_salt_hex.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(tid), Some(salt)) => Some((tid.to_owned(), salt.to_owned())),
+        _ => None,
+    };
+
+    let db = state.civic_sql_db()?;
+    let seal_id_for_db = verification.seal_id.clone();
+    let ev_sha_for_db = verification.evidence_sha256.clone();
+    let terr_for_db = verification.territory_id.clone();
+    let cat_for_db = verification.category.clone();
+    let pk_for_db = verification.sealing_pubkey_hex.clone();
+    let unblind_for_db = unblind_pair.clone();
+    let author_signature_valid = tokio::task::spawn_blocking(move || -> Result<bool, StoreError> {
+        let row_opt = db.query_opt(
+            "SELECT sealing_signature_hex, receipt_json FROM temporal_vault_seals WHERE id = ?1",
+            &[SqlParam::from(seal_id_for_db.as_str())],
+        )?;
+        let Some(row) = row_opt else {
+            return Ok(false);
+        };
+        let sig_hex = row.get_string(0)?;
+        let receipt_json = row.get_string(1)?;
+        let parsed: Value = serde_json::from_str(&receipt_json).unwrap_or(Value::Null);
+        let Some(payload) = parsed.get("payload") else {
+            return Ok(false);
+        };
+        let unblind_ref = unblind_for_db
+            .as_ref()
+            .map(|(t, s)| (t.as_str(), s.as_str()));
+        Ok(verify_stored_vault_author_signature(
+            payload,
+            &ev_sha_for_db,
+            terr_for_db.as_deref(),
+            &cat_for_db,
+            &pk_for_db,
+            &sig_hex,
+            unblind_ref,
+        ))
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::Crypto(format!("Falha ao verificar assinatura do cofre: {e}"))))??;
+
+    if !author_signature_valid {
+        verification.valid = false;
+        verification.reason = format!(
+            "{} Assinatura Ed25519 do autor (sealing_signature_hex) inválida ou divergente.",
+            verification.reason
+        );
+    }
+
+    let checkpoints = state.oltp.list_checkpoints(5_000).await.unwrap_or_default();
+    let pqc_epochs = state.oltp.list_pqc_key_epochs().await.unwrap_or_default();
+    let kp_anchor = Arc::clone(&kp);
+    let target_seq = verification.ledger_seq;
+    let verified_external_anchors: Vec<String> = tokio::task::spawn_blocking(move || {
+        checkpoints
+            .into_iter()
+            .filter(|cp| target_seq >= cp.seq_start && target_seq <= cp.seq_end)
+            .filter_map(|cp| {
+                let anchor_ref = cp.external_anchor_ref.clone()?;
+                if is_valid_external_anchor_ref(&anchor_ref)
+                    && verify_checkpoint_hybrid_sig_with_epochs(&cp, &kp_anchor, &pqc_epochs)
+                        == Some(true)
+                {
+                    Some(anchor_ref)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| ApiError(StoreError::Crypto(format!("Falha ao validar âncora externa: {e}"))))?;
+    verification.externally_anchored = !verified_external_anchors.is_empty();
 
     let expected_payload = format!(
         "capiba:vault-custody:v1|seal_id={}|evidence_sha256={}|receipt_sha256={}|ledger_seq={}",
@@ -207,6 +297,18 @@ pub async fn verify_vault_handler(
     let mut out = serde_json::to_value(&verification)
         .map_err(|e| ApiError(StoreError::BadRequest(format!("Erro ao serializar verificação: {e}"))))?;
     if let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            String::from("author_signature_valid"),
+            Value::from(author_signature_valid),
+        );
+        obj.insert(
+            String::from("external_anchor_verified"),
+            Value::from(verification.externally_anchored),
+        );
+        obj.insert(
+            String::from("external_anchor_refs"),
+            Value::from(verified_external_anchors),
+        );
         match custody_check {
             CustodyCheck::Mirrored(seq, vts, tts, reopen_seqs) => {
                 obj.insert(String::from("custody_mirrored"), Value::from(true));
@@ -293,11 +395,14 @@ mod tests {
             .seal_temporal_vault_evidence(Arc::clone(&state.keypair), &mk_seal("a", "n1"))
             .await
             .expect("legacy seal");
-        let Json(legacy_ver) =
-            verify_vault_handler(State(state.clone()), AxumPath(legacy_rec.seal_id.clone()))
-                .await
-                .map_err(|e| e.0)
-                .expect("verify legacy");
+        let Json(legacy_ver) = verify_vault_handler(
+            State(state.clone()),
+            AxumPath(legacy_rec.seal_id.clone()),
+            Query(VaultVerifyQuery::default()),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("verify legacy");
         assert_eq!(legacy_ver["valid"], true);
         assert_eq!(legacy_ver["custody_mirrored"], false);
         assert_eq!(legacy_ver["custody_tampered"], false);
@@ -340,10 +445,14 @@ mod tests {
             .custody_ledger
             .append_control_indexed_vault_seal(&seal_id, 200, 200, b"tampered-payload")
             .expect("overwrite mismatch");
-        let Json(tampered_ver) = verify_vault_handler(State(state), AxumPath(seal_id))
-            .await
-            .map_err(|e| e.0)
-            .expect("verify tampered");
+        let Json(tampered_ver) = verify_vault_handler(
+            State(state),
+            AxumPath(seal_id),
+            Query(VaultVerifyQuery::default()),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("verify tampered");
         assert_eq!(tampered_ver["valid"], false);
         assert_eq!(tampered_ver["custody_mirrored"], false);
         assert_eq!(tampered_ver["custody_tampered"], true);
@@ -440,13 +549,47 @@ mod tests {
         assert_eq!(salt_hex.len(), 64);
 
         let seal_id = v2_res["seal_id"].as_str().expect("seal_id").to_owned();
-        let Json(ver_res) = verify_vault_handler(State(state), AxumPath(seal_id))
-            .await
-            .map_err(|e| e.0)
-            .expect("verify v2");
+        let Json(ver_res) = verify_vault_handler(
+            State(state.clone()),
+            AxumPath(seal_id.clone()),
+            Query(VaultVerifyQuery::default()),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("verify v2");
         assert_eq!(ver_res["valid"], true);
+        assert_eq!(ver_res["author_signature_valid"], true);
         assert!(ver_res.get("seal_salt_hex").is_none());
         assert!(ver_res["territory_id"].is_null());
+
+        // Unblinding verification with valid territory_id + seal_salt_hex succeeds; wrong salt fails!
+        let Json(unblind_ok) = verify_vault_handler(
+            State(state.clone()),
+            AxumPath(seal_id.clone()),
+            Query(VaultVerifyQuery {
+                territory_id: Some(String::from("br-pe-recife")),
+                seal_salt_hex: Some(salt_hex.to_owned()),
+            }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("verify unblind ok");
+        assert_eq!(unblind_ok["valid"], true);
+        assert_eq!(unblind_ok["author_signature_valid"], true);
+
+        let Json(unblind_bad) = verify_vault_handler(
+            State(state),
+            AxumPath(seal_id),
+            Query(VaultVerifyQuery {
+                territory_id: Some(String::from("br-pe-recife")),
+                seal_salt_hex: Some("00".repeat(32)),
+            }),
+        )
+        .await
+        .map_err(|e| e.0)
+        .expect("verify unblind bad");
+        assert_eq!(unblind_bad["valid"], false);
+        assert_eq!(unblind_bad["author_signature_valid"], false);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

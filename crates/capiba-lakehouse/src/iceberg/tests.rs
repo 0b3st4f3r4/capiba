@@ -379,10 +379,14 @@ async fn gold_argmin_binding_axis_and_dec040a_no_retrospective_algedonic_halt() 
     assert!(!c_retro.algedonic, "DEC-040(a): retrospective vital collapse must not trigger AlgedonicHalt");
 
     let g_abs = gold.iter().find(|g| g.territory_id == "br-pe-absorbed").unwrap();
+    assert!(g_abs.trajectory_absorbed, "retrospective diagnose still records absorption");
     let c_abs = Level1Cue::unpack(g_abs.level1_packed_byte).unwrap();
     assert_eq!(c_abs.binding_axis, BindingAxisTag::Vital);
-    assert_eq!(c_abs.regime, RegimeTag::AlgedonicHalt);
-    assert!(c_abs.algedonic);
+    assert_eq!(c_abs.regime, RegimeTag::InwardAction);
+    assert!(
+        !c_abs.algedonic,
+        "core::step must stay separated from retrospective diagnose::trajectory_absorbed"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1148,6 +1152,32 @@ async fn gold_lpa2v_uses_only_latest_year_window() {
     assert_eq!(gold.len(), 1);
     assert!(!gold[0].lpa_overdetermined);
     assert_eq!(gold[0].lpa_contradiction_ppm, -100_000);
+
+    // Adding an opposing event in 2025 must aggregate without `(max, max)` artificial saturation
+    cat.append_silver_rows(
+        SilverTable::CivicEventsPublic,
+        "PE",
+        2025,
+        &[SilverRow::CivicEventPublic {
+            event_id: String::from("ev-2025-adverse"),
+            territory_id: String::from("br-pe-lpa-yr"),
+            uf: String::from("PE"),
+            valid_year: 2025,
+            recorded_at: String::from("2025-12-31T00:00:00Z"),
+            favorable_ppm: 150_000,
+            unfavorable_ppm: 850_000,
+            field_delivery_ppm: Some(150_000),
+            source_payload_sha256: String::from("h-ev-2025-2"),
+        }],
+        "prov-lpa-4",
+    )
+    .await
+    .unwrap();
+    let gold_multi = cat.compute_gold_snapshots(None, Some("PE")).await.unwrap();
+    assert_eq!(gold_multi[0].lpa_mu_ppm, 500_000);
+    assert_eq!(gold_multi[0].lpa_lambda_ppm, 450_000);
+    assert!(!gold_multi[0].lpa_overdetermined);
+    assert_eq!(gold_multi[0].lpa_contradiction_ppm, -50_000);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1332,6 +1362,12 @@ async fn consortium_contracts_and_rollups_isolate_to_consortium_scope_and_inters
     assert_eq!(cons_rollup.consortium_contract_total_cents, 3_000_000);
     assert_eq!(cons_rollup.consortium_contract_paid_cents, 1_800_000);
     assert_eq!(cons_rollup.consortium_contracts_count, 2);
+    assert_eq!(cons_rollup.lpa2v_mu, 740_000);
+    assert_eq!(cons_rollup.lpa2v_lambda, 150_000);
+    assert_ne!(cons_rollup.level1_packed_byte, 0);
+    let cons_cue = Level1Cue::unpack(cons_rollup.level1_packed_byte).unwrap();
+    assert_eq!(cons_cue.regime, RegimeTag::ReversibleFractionalProbe);
+    assert_eq!(cons_cue.binding_axis, BindingAxisTag::Vital);
 
     let reg_rollup = rollups
         .iter()
@@ -1339,6 +1375,10 @@ async fn consortium_contracts_and_rollups_isolate_to_consortium_scope_and_inters
         .unwrap();
     assert_eq!(reg_rollup.territory_scope, TERRITORY_SCOPE_REGION);
     assert_eq!(reg_rollup.consortium_contracts_count, 0);
+    assert_eq!(reg_rollup.lpa2v_lambda, 150_000);
+    let reg_cue = Level1Cue::unpack(reg_rollup.level1_packed_byte).unwrap();
+    assert_eq!(reg_cue.regime, RegimeTag::ReversibleFractionalProbe);
+    assert_eq!(reg_cue.binding_axis, BindingAxisTag::Vital);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

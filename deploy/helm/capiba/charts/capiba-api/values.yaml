@@ -14,6 +14,7 @@ service:
   type: ClusterIP
   port: 80
   targetPort: 8000
+  federationPort: 8443
   nodePort: null
 
 ingress:

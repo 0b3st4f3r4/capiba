@@ -179,6 +179,57 @@ fn default_three_question_filter(bundle: &EvidenceBundle) -> ThreeQuestionFilter
     }
 }
 
+fn is_sys_ref_id(ref_id: &str) -> bool {
+    let up = ref_id.trim().to_ascii_uppercase();
+    let canon_up = canonical_evidence_ref_id(ref_id).to_ascii_uppercase();
+    up.starts_with("SYS:") || canon_up.starts_with("SYS:")
+}
+
+fn is_vec_s3_ref_id(ref_id: &str) -> bool {
+    let up = ref_id.trim().to_ascii_uppercase();
+    up.starts_with("VEC:S3") || up.starts_with("S3STAR:")
+}
+
+fn find_unverified_inline_refs(text: &str, valid_ref_ids: &HashSet<String>) -> usize {
+    const PREFIXES: &[&str] = &[
+        "DOSSIER:",
+        "PROV:",
+        "CONTRACT:",
+        "CTR:",
+        "SIG:",
+        "S3STAR:",
+        "QSA:",
+        "REP:",
+        "OI:",
+        "BLINDSPOT:",
+        "EQUIV:",
+        "VEC:",
+        "SYS:",
+        "DIAG:",
+        "ECA:",
+    ];
+    let mut blocked = 0usize;
+    for raw_tok in text.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '[' | ']' | '(' | ')' | '{' | '}' | ',' | '.' | ';' | '"' | '\'' | '`'
+            )
+        });
+        if tok.is_empty() {
+            continue;
+        }
+        let up = tok.to_ascii_uppercase();
+        if let Some(prefix) = PREFIXES.iter().find(|&&p| up.starts_with(p))
+            && tok.len() > prefix.len()
+            && !valid_ref_ids.contains(tok)
+        {
+            blocked += 1;
+        }
+    }
+    blocked
+}
+
 /// Verifies LLM output against the real evidence bundle, runs `accept` + `observe_turn`,
 /// and returns `(cleaned_answer, HarnessReport)`.
 pub fn verify_llm_output(
@@ -199,6 +250,10 @@ pub fn verify_llm_output(
 
     let answer_text = if let Some(structured) = parsed_json {
         let cleaned_answer = structured.answer.trim().to_owned();
+        if !cleaned_answer.is_empty() {
+            unverified_citations_blocked +=
+                find_unverified_inline_refs(&cleaned_answer, &bundle.valid_ref_ids);
+        }
         if structured.claims.is_empty() {
             unverified_citations_blocked += 1;
             evidential_claims.push(EvidentialClaim {
@@ -217,6 +272,10 @@ pub fn verify_llm_output(
             let mut kept_refs = Vec::new();
             let mut claim_seen_refs: HashSet<String> = HashSet::new();
             let mut had_invalid_ref = false;
+            if c.text.trim().is_empty() {
+                verified = false;
+                unverified_citations_blocked += 1;
+            }
             for r in c.source_refs {
                 let r_trim = r.trim().to_owned();
                 if r_trim.is_empty() {
@@ -237,7 +296,7 @@ pub fn verify_llm_output(
                 unverified_citations_blocked += 1;
             }
             let mut evid = match c.evidentiality.as_deref() {
-                Some("web_external") => {
+                Some("web_external" | "unverified") => {
                     verified = false;
                     unverified_citations_blocked += 1;
                     String::from("unverified")
@@ -249,7 +308,12 @@ pub fn verify_llm_output(
                     | "archive_gap"
                     | "deduction",
                 ) => c.evidentiality.unwrap_or_else(|| String::from("deduction")),
-                _ => String::from("deduction"),
+                None => String::from("deduction"),
+                Some(_) => {
+                    verified = false;
+                    unverified_citations_blocked += 1;
+                    String::from("unverified")
+                }
             };
             if verified && matches!(evid.as_str(), "official_record" | "community_signal") {
                 let mut has_conflict_or_false = false;
@@ -265,30 +329,52 @@ pub fn verify_llm_output(
                 }
                 if has_conflict_or_false {
                     evid = String::from("contested_both");
-                } else if evid == "official_record" && !kept_refs.is_empty() {
-                    if kept_refs
+                } else if !kept_refs.is_empty() {
+                    let cited_sources: Vec<&EvidenceSourceRef> = kept_refs
                         .iter()
-                        .all(|r| canonical_evidence_ref_id(r).starts_with("SIG:"))
+                        .filter_map(|r| {
+                            let canon = canonical_evidence_ref_id(r);
+                            bundle
+                                .sources_consulted
+                                .iter()
+                                .find(|s| canonical_evidence_ref_id(&s.ref_id) == canon)
+                        })
+                        .collect();
+                    let all_cited_neither = !cited_sources.is_empty()
+                        && cited_sources
+                            .iter()
+                            .all(|s| s.fde == FdeState::Neither.as_str());
+                    let has_sys_ref = kept_refs.iter().any(|r| is_sys_ref_id(r));
+                    let has_unverified_vec_s3 = kept_refs.iter().any(|r| {
+                        if !is_vec_s3_ref_id(r) {
+                            return false;
+                        }
+                        let canon = canonical_evidence_ref_id(r);
+                        !bundle.sources_consulted.iter().any(|s| {
+                            canonical_evidence_ref_id(&s.ref_id) == canon
+                                && s.fde == FdeState::True.as_str()
+                        })
+                    });
+
+                    if all_cited_neither {
+                        evid = String::from("archive_gap");
+                    } else if evid == "official_record" && has_sys_ref {
+                        let all_methodology = kept_refs
+                            .iter()
+                            .all(|r| r.trim() == "SYS:capiba-methodology");
+                        evid = if all_methodology {
+                            String::from("deduction")
+                        } else {
+                            String::from("archive_gap")
+                        };
+                    } else if evid == "official_record" && has_unverified_vec_s3 {
+                        evid = String::from("archive_gap");
+                    } else if evid == "official_record"
+                        && kept_refs
+                            .iter()
+                            .all(|r| canonical_evidence_ref_id(r).starts_with("SIG:"))
                     {
                         evid = String::from("community_signal");
-                    } else {
-                        let cited_sources: Vec<&EvidenceSourceRef> = kept_refs
-                            .iter()
-                            .filter_map(|r| {
-                                let canon = canonical_evidence_ref_id(r);
-                                bundle
-                                    .sources_consulted
-                                    .iter()
-                                    .find(|s| canonical_evidence_ref_id(&s.ref_id) == canon)
-                            })
-                            .collect();
-                        if !cited_sources.is_empty()
-                            && cited_sources
-                                .iter()
-                                .all(|s| s.fde == FdeState::Neither.as_str())
-                        {
-                            evid = String::from("archive_gap");
-                        }
                     }
                 }
             }
@@ -332,7 +418,10 @@ pub fn verify_llm_output(
 
     let has_verified_claim = evidential_claims
         .iter()
-        .any(|c| c.verified && !c.source_refs.is_empty());
+        .any(|c| c.verified && !c.source_refs.is_empty() && !c.text.trim().is_empty());
+    if !answer_text.is_empty() && !has_verified_claim && unverified_citations_blocked == 0 {
+        unverified_citations_blocked += 1;
+    }
     let skeleton_ok =
         !answer_text.is_empty() && (has_verified_claim || unverified_citations_blocked > 0);
 

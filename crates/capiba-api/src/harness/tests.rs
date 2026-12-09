@@ -528,9 +528,30 @@ fn canonical_refs_dedup_aliases_and_enforce_evidentiality_ceiling() {
     assert_eq!(rep.distinct_verified_refs_count, 2, "CONTRACT:c-10 == VEC:CTR:c-10");
     assert_eq!(rep.echo_claims_count, 2, "VEC:CTR:c-10 and duplicate SIG:CAP-001 are echoes");
     assert_eq!(rep.evidential_claims[0].evidentiality, "contested_both");
-    assert_eq!(rep.evidential_claims[2].evidentiality, "community_signal");
+    assert_eq!(rep.evidential_claims[2].evidentiality, "archive_gap");
     assert_eq!(rep.evidential_claims[3].evidentiality, "archive_gap");
     assert!(!rep.fde_conflict_omission_appended);
+
+    // Corroborated `SIG:` (`FdeState::True`) promotes to `community_signal`, whereas
+    // `community_signal` tied to `FdeState::Neither` downgrades to `archive_gap`.
+    let mut sig_bundle = bundle.clone();
+    sig_bundle.valid_ref_ids.insert(String::from("SIG:CAP-002"));
+    sig_bundle.sources_consulted.push(EvidenceSourceRef {
+        ref_id: String::from("SIG:CAP-002"),
+        label: String::from("Sinal corroborado"),
+        fde: String::from("true"),
+        sha256: None,
+    });
+    let sig_json = r#"{
+        "answer":"Sinais analisados.",
+        "claims":[
+            {"text":"Sinal não corroborado rotulado como community_signal.","evidentiality":"community_signal","source_refs":["SIG:CAP-001"]},
+            {"text":"Sinal corroborado.","evidentiality":"official_record","source_refs":["SIG:CAP-002"]}
+        ]
+    }"#;
+    let (_ans_s, rep_s) = verify_llm_output("Pergunta", sig_json, 10, &sig_bundle);
+    assert_eq!(rep_s.evidential_claims[0].evidentiality, "archive_gap");
+    assert_eq!(rep_s.evidential_claims[1].evidentiality, "community_signal");
 
     // `web_external` must be blocked as unverified!
     let bad_web_json = r#"{
@@ -1406,6 +1427,169 @@ async fn multi_region_unimesh_closure_rejects_cross_mesh_and_labels_public_docum
             .context_lines
             .iter()
             .any(|l| l.contains("contexto administrativo oficial não-causal"))
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn verify_llm_output_enforces_answer_grounding_and_blocks_unverified_vec_s3_and_sys_official() {
+    let mut bundle = EvidenceBundle {
+        territory_id: Some(String::from("br-pe-recife")),
+        territory_label: String::from("Recife"),
+        regional_scope: None,
+        context_lines: vec![
+            String::from("[DOSSIER:br-pe-recife] Recife"),
+            String::from("[SYS:capiba-methodology] Metodologia"),
+            String::from("[VEC:S3STAR:lead-9] Pista sem verificação oficial"),
+        ],
+        valid_ref_ids: HashSet::from([
+            String::from("DOSSIER:br-pe-recife"),
+            String::from("SYS:capiba-methodology"),
+            String::from("VEC:S3STAR:lead-9"),
+            String::from("VEC:S3:unlisted"),
+        ]),
+        sources_consulted: vec![
+            EvidenceSourceRef {
+                ref_id: String::from("DOSSIER:br-pe-recife"),
+                label: String::from("Dossiê Recife"),
+                fde: String::from(FdeState::True.as_str()),
+                sha256: None,
+            },
+            EvidenceSourceRef {
+                ref_id: String::from("VEC:S3STAR:lead-9"),
+                label: String::from("Lead S3*"),
+                fde: String::from(FdeState::Neither.as_str()),
+                sha256: None,
+            },
+        ],
+        fde_summary: FdeSummary {
+            true_count: 1,
+            false_count: 0,
+            neither_gaps: 1,
+            both_conflicts: 0,
+        },
+        fde_conflicts: Vec::new(),
+        archive_gaps: Vec::new(),
+        site_scores: [
+            Score::Missing,
+            Score::Missing,
+            Score::Present(700_000),
+            Score::Missing,
+            Score::Present(700_000),
+            Score::Present(700_000),
+            Score::Missing,
+        ],
+        instrument: Instrument::Incomplete(GuardSite::T1Framing),
+        bounds: Bounds {
+            lower_ppm: 700_000,
+            upper_ppm: 700_000,
+            capacity_ppm: DEFAULT_ACCEPT_PPM,
+        },
+        gov_channel_ok: true,
+        tools_used: 1,
+        max_tools: DEFAULT_MAX_TOOLS,
+        evidence_hashes: Vec::new(),
+        tts_seconds: 100,
+        ttr_seconds: Some(20),
+        vital_halt_triggered: false,
+        survival_clock: SurvivalClockAssessment::default(),
+        epistemic_blind_spot: None,
+        equivocation_certificates: Vec::new(),
+        seal_error: None,
+        regime: Regime::Quarantine(GuardSite::T1Framing),
+    };
+    seal_evidence_bundle(&mut bundle, false);
+
+    // 1. Empty claim text cannot ground `structured.answer`
+    let empty_claim_text = serde_json::json!({
+        "answer": "Afirmação fabricada sem lastro real.",
+        "claims": [{"text": "   ", "evidentiality": "official_record", "source_refs": ["DOSSIER:br-pe-recife"]}]
+    })
+    .to_string();
+    let (ans_empty, rep_empty) = verify_llm_output("Pergunta", &empty_claim_text, 10, &bundle);
+    assert!(rep_empty.unverified_citations_blocked >= 1);
+    assert!(!ans_empty.contains("Afirmação fabricada"));
+
+    // 2. Unverified inline ref inside `structured.answer` is blocked even if `claims` is valid
+    let inline_fake = serde_json::json!({
+        "answer": "Conforme [CONTRACT:FAKE-999], houve irregularidade.",
+        "claims": [{"text": "Dossiê consultado.", "evidentiality": "official_record", "source_refs": ["DOSSIER:br-pe-recife"]}]
+    })
+    .to_string();
+    let (ans_fake, rep_fake) = verify_llm_output("Pergunta", &inline_fake, 10, &bundle);
+    assert!(rep_fake.unverified_citations_blocked >= 1);
+    assert!(!ans_fake.contains("CONTRACT:FAKE-999"));
+
+    // 3. `SYS:` and unverified `VEC:S3*` prefixes cannot pass as `official_record`
+    let prefix_test = serde_json::json!({
+        "answer": "Síntese com ressalvas.",
+        "claims": [
+            {"text": "Nota metodológica.", "evidentiality": "official_record", "source_refs": ["SYS:capiba-methodology"]},
+            {"text": "Lead S3* sem auditoria.", "evidentiality": "official_record", "source_refs": ["VEC:S3STAR:lead-9"]},
+            {"text": "VEC:S3 sem fonte consultada.", "evidentiality": "official_record", "source_refs": ["VEC:S3:unlisted"]}
+        ]
+    })
+    .to_string();
+    let (_ans_p, rep_p) = verify_llm_output("Pergunta", &prefix_test, 10, &bundle);
+    assert_eq!(rep_p.evidential_claims[0].evidentiality, "deduction");
+    assert_eq!(rep_p.evidential_claims[1].evidentiality, "archive_gap");
+    assert_eq!(rep_p.evidential_claims[2].evidentiality, "archive_gap");
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn build_bundle_no_cross_axis_t5_fallback_and_exact_integer_t3_provenance() {
+    use capiba_store::sql_db::{CivicSqlDb, SqlParam};
+
+    let tmp = std::env::temp_dir().join(format!("capiba_harness_no_comp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).expect("mkdir");
+    let db_path = tmp.join("capiba.db");
+
+    let db = CivicSqlDb::open_sqlite(&db_path).expect("open db");
+    db.init_schema().expect("init schema");
+    let now = "2026-12-08T00:00:00Z";
+    db.in_transaction(|tx| {
+        tx.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at) VALUES
+             ('br-pe-nocomp', NULL, 'municipality', 'Sem Vital', '2699999', ?1)",
+            &[SqlParam::from(now)],
+        )?;
+        // 3 ingested + 1 verified omission -> exact provenance coverage = 3/4 = 750_000 ppm, no educational or vital indicators
+        tx.execute(
+            "INSERT INTO territory_data_provenance (territory_id, axis_code, source_code, source_label, status, records_count, is_truncated, is_provisional, detail, checked_at) VALUES
+             ('br-pe-nocomp', 'A', 'src_a', 'Src A', 'ingested', 1, 0, 0, 'ok', ?1),
+             ('br-pe-nocomp', 'B', 'src_b', 'Src B', 'ingested', 1, 0, 0, 'ok', ?1),
+             ('br-pe-nocomp', 'C', 'src_c', 'Src C', 'measured_zero', 0, 0, 0, 'ok', ?1),
+             ('br-pe-nocomp', 'D', 'src_d', 'Src D', 'entity_omission_verified', 0, 0, 0, 'omit', ?1)",
+            &[SqlParam::from(now)],
+        )?;
+        // LOA present so `s_gov_ppm` and `leontief_floor_ppm` exist even though `s_vital_ppm` is Missing
+        tx.execute(
+            "INSERT INTO budget_execution_loa (territory_id, policy_domain_code, fiscal_year, loa_function_code, authorized_cents, committed_cents, liquidated_cents, paid_cents, source_name, is_provisional, updated_at) VALUES
+             ('br-pe-nocomp', 'saude', 2025, '10', 1000, 900, 800, 800, 'SICONFI', 0, ?1)",
+            &[SqlParam::from(now)],
+        )?;
+        Ok(())
+    })
+    .expect("seed");
+    drop(db);
+
+    let store = capiba_store::sqlite_adapter::SqliteCivicStore::new(db_path, true);
+    let bundle = build_territory_evidence_bundle(&store, Some("br-pe-nocomp"), None, None, None)
+        .await
+        .expect("bundle");
+
+    assert_eq!(
+        bundle.site_scores[2],
+        Score::Present(750_000),
+        "T3 provenance coverage must be exact integer 750_000 ppm"
+    );
+    assert_eq!(
+        bundle.site_scores[4],
+        Score::Missing,
+        "T5 (s_vital_ppm) must stay Missing rather than falling back to rep_leontief_floor"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

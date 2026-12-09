@@ -116,7 +116,13 @@ pub async fn fork_manifest_handler(
     }
 
     let ver = state.oltp.verify_incremental_from_checkpoint().await?;
+    if apply_refusal && !state.role.is_read_replica() {
+        let _ = state
+            .ensure_active_pqc_key_epoch(None, Some("fork_manifest_refusal"))
+            .await?;
+    }
     let cp = state.oltp.latest_checkpoint().await?;
+    let pqc_key_epochs = state.oltp.list_pqc_key_epochs().await.unwrap_or_default();
     let checkpoint_merkle_root = cp
         .as_ref()
         .map(|c| c.merkle_root.clone())
@@ -183,6 +189,7 @@ pub async fn fork_manifest_handler(
             "control_total_sealed": heads.control_total_sealed,
         },
         "public_keys": public_keys,
+        "pqc_key_epochs": pqc_key_epochs,
     })))
 }
 

@@ -3,7 +3,7 @@
 //! S2 synchronization layer between Capiba nodes: signed emission to dual-SQL outbox (SQLite/Postgres),
 //! periodic pull (`GET /api/federation/events`), and urgent push via `StoreCarryQueue` (DTN).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(feature = "sqlite")]
 use std::path::Path;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use capiba_store::db::Connection;
 use capiba_store::error::{StoreError, StoreResult};
 #[cfg(feature = "sqlite")]
 use capiba_store::federation_sync_repo::{
-    advance_peer_cursor, apply_federated_event, build_signal_sync_payload, enqueue_outbox_event,
+    apply_federated_event, build_signal_sync_payload, enqueue_outbox_event,
     trusted_peer_keys_from_db,
 };
 use capiba_store::federation_sync_repo::{
@@ -366,20 +366,179 @@ pub fn compute_peer_host_concentration_alert(
     }
 }
 
-const URGENT_OUTBOX_CURSOR_KEY: &str = "__local_dtn_urgent_outbox__";
+const MAX_PULL_POISON_RETRIES: u32 = 3;
+const MAX_PULL_PAGES_PER_CYCLE: usize = 4;
 
-/// Loads trusted peers and pending fast-path DTN batch (`urgent = 1`).
-/// Non-urgent events are delivered to peers by the incremental pull cycle
-/// (`GET /api/federation/events?since_seq=...` via `federation_peer_cursors`),
-/// keeping `StoreCarryQueue` dedicated to urgent algedonic priority.
+async fn ensure_s2_durable_tables(db: &CivicSqlDb) -> StoreResult<()> {
+    db.execute_async(
+        "CREATE TABLE IF NOT EXISTS federation_urgent_deliveries (
+            seq BIGINT NOT NULL,
+            peer_node_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            next_retry_epoch BIGINT NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (seq, peer_node_id)
+        )",
+        &[],
+    )
+    .await?;
+    db.execute_async(
+        "CREATE TABLE IF NOT EXISTS federation_pull_quarantine (
+            peer_node_id TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            seq BIGINT NOT NULL,
+            failure_count INTEGER NOT NULL DEFAULT 0,
+            quarantined INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (peer_node_id, event_id)
+        )",
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+async fn get_urgent_delivery_status_db(
+    db: &CivicSqlDb,
+    seq: i64,
+    peer_node_id: &str,
+) -> StoreResult<Option<(String, u32, u64)>> {
+    let row = db
+        .query_opt_async(
+            "SELECT status, retry_count, next_retry_epoch
+             FROM federation_urgent_deliveries
+             WHERE seq = ?1 AND peer_node_id = ?2",
+            &[SqlParam::Int(seq), SqlParam::Text(peer_node_id.to_owned())],
+        )
+        .await?;
+    match row {
+        Some(r) => Ok(Some((
+            r.get_string(0)?,
+            u32::try_from(r.get_i64(1)?.max(0)).unwrap_or(0),
+            u64::try_from(r.get_i64(2)?.max(0)).unwrap_or(0),
+        ))),
+        None => Ok(None),
+    }
+}
+
+async fn upsert_urgent_delivery_db(
+    db: &CivicSqlDb,
+    seq: i64,
+    peer_node_id: &str,
+    status: &str,
+    retry_count: u32,
+    next_retry_epoch: u64,
+) -> StoreResult<()> {
+    let now_str = utc_now_iso();
+    let retry_i64 = i64::from(retry_count);
+    let next_i64 = i64::try_from(next_retry_epoch).unwrap_or(i64::MAX);
+    db.execute_async(
+        "INSERT INTO federation_urgent_deliveries (seq, peer_node_id, status, retry_count, next_retry_epoch, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(seq, peer_node_id) DO UPDATE SET
+            status = CASE
+                WHEN federation_urgent_deliveries.status IN ('delivered', 'shed')
+                THEN federation_urgent_deliveries.status
+                ELSE excluded.status
+            END,
+            retry_count = excluded.retry_count,
+            next_retry_epoch = excluded.next_retry_epoch,
+            updated_at = excluded.updated_at",
+        &[
+            SqlParam::Int(seq),
+            SqlParam::Text(peer_node_id.to_owned()),
+            SqlParam::Text(status.to_owned()),
+            SqlParam::Int(retry_i64),
+            SqlParam::Int(next_i64),
+            SqlParam::Text(now_str),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn load_quarantined_pull_event_ids(
+    db: &CivicSqlDb,
+    peer_node_id: &str,
+) -> StoreResult<HashSet<String>> {
+    let rows = db
+        .query_rows_async(
+            "SELECT event_id FROM federation_pull_quarantine WHERE peer_node_id = ?1 AND quarantined = 1",
+            &[SqlParam::Text(peer_node_id.to_owned())],
+        )
+        .await?;
+    let mut set = HashSet::with_capacity(rows.len());
+    for r in rows {
+        set.insert(r.get_string(0)?);
+    }
+    Ok(set)
+}
+
+async fn record_pull_poison_failure(
+    db: &CivicSqlDb,
+    peer_node_id: &str,
+    event_id: &str,
+    seq: i64,
+    err_msg: &str,
+) -> StoreResult<bool> {
+    let existing_count: u32 = db
+        .query_opt_async(
+            "SELECT failure_count FROM federation_pull_quarantine WHERE peer_node_id = ?1 AND event_id = ?2",
+            &[
+                SqlParam::Text(peer_node_id.to_owned()),
+                SqlParam::Text(event_id.to_owned()),
+            ],
+        )
+        .await?
+        .map(|r| r.get_i64(0))
+        .transpose()?
+        .and_then(|v| u32::try_from(v.max(0)).ok())
+        .unwrap_or(0);
+    let new_count = existing_count.saturating_add(1);
+    let quarantined = new_count >= MAX_PULL_POISON_RETRIES;
+    let now_str = utc_now_iso();
+    let truncated_err: String = err_msg.chars().take(512).collect();
+    db.execute_async(
+        "INSERT INTO federation_pull_quarantine (peer_node_id, event_id, seq, failure_count, quarantined, last_error, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(peer_node_id, event_id) DO UPDATE SET
+            seq = excluded.seq,
+            failure_count = excluded.failure_count,
+            quarantined = CASE
+                WHEN federation_pull_quarantine.quarantined = 1 THEN 1
+                ELSE excluded.quarantined
+            END,
+            last_error = excluded.last_error,
+            updated_at = excluded.updated_at",
+        &[
+            SqlParam::Text(peer_node_id.to_owned()),
+            SqlParam::Text(event_id.to_owned()),
+            SqlParam::Int(seq),
+            SqlParam::Int(i64::from(new_count)),
+            SqlParam::Int(i64::from(quarantined)),
+            SqlParam::Text(truncated_err),
+            SqlParam::Text(now_str),
+        ],
+    )
+    .await?;
+    Ok(quarantined)
+}
+
+/// Loads trusted peers and pending fast-path DTN batch (`urgent = 1`) tracked durably per
+/// `(seq, peer_node_id)` in `federation_urgent_deliveries` so deferred events survive restarts.
 async fn load_peers_and_outbox(
     db: &CivicSqlDb,
-    urgent_since_seq: i64,
+    local_node_id: &str,
 ) -> StoreResult<(
     Vec<FederationPeerRow>,
     Vec<TrustedPeerKey>,
     Vec<FederationOutboxEvent>,
+    HashMap<(i64, String), (String, u32, u64)>,
 )> {
+    ensure_s2_durable_tables(db).await?;
     let peer_rows = db
         .query_rows_async(
             "SELECT node_id, base_url, role, ed25519_pubkey_hex, mtls_fingerprint, status, last_seen_at
@@ -390,8 +549,10 @@ async fn load_peers_and_outbox(
         .await?;
     let mut peers = Vec::with_capacity(peer_rows.len());
     let mut trusted = Vec::new();
+    let mut active_peer_ids = Vec::new();
     for r in &peer_rows {
         let node_id = r.get_string(0)?;
+        let base_url = r.get_string(1)?;
         let ed25519_pubkey_hex = r.get_string(3)?;
         let status = r.get_string(5)?;
         if status != "revoked" {
@@ -400,9 +561,16 @@ async fn load_peers_and_outbox(
                 ed25519_pubkey_hex: ed25519_pubkey_hex.clone(),
             });
         }
+        if node_id != local_node_id
+            && status == "active"
+            && !base_url.trim().is_empty()
+            && (base_url.starts_with("http://") || base_url.starts_with("https://"))
+        {
+            active_peer_ids.push(node_id.clone());
+        }
         peers.push(FederationPeerRow {
             node_id,
-            base_url: r.get_string(1)?,
+            base_url,
             role: r.get_string(2)?,
             ed25519_pubkey_hex,
             mtls_fingerprint: r.get_opt_string(4)?,
@@ -411,35 +579,64 @@ async fn load_peers_and_outbox(
         });
     }
 
-    let outbox_rows = db
+    let mut outbox_by_seq: BTreeMap<i64, FederationOutboxEvent> = BTreeMap::new();
+    for peer_id in &active_peer_ids {
+        let outbox_rows = db
+            .query_rows_async(
+                "SELECT o.seq, o.origin_node_id, o.origin_seq, o.event_id, o.event_type, o.entity_id,
+                        o.natural_key, o.payload_json, o.actor_proof_json, o.urgent, o.created_at, o.node_sig_hex
+                 FROM federation_outbox_events o
+                 WHERE o.urgent = 1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM federation_urgent_deliveries d
+                       WHERE d.seq = o.seq
+                         AND d.peer_node_id = ?1
+                         AND d.status IN ('delivered', 'shed')
+                   )
+                 ORDER BY o.seq ASC
+                 LIMIT ?2",
+                &[SqlParam::Text(peer_id.clone()), SqlParam::Int(128)],
+            )
+            .await?;
+        for r in &outbox_rows {
+            let seq = r.get_i64(0)?;
+            outbox_by_seq.entry(seq).or_insert_with(|| FederationOutboxEvent {
+                seq,
+                origin_node_id: r.get_string(1).unwrap_or_default(),
+                origin_seq: r.get_i64(2).unwrap_or(0),
+                event_id: r.get_string(3).unwrap_or_default(),
+                event_type: r.get_string(4).unwrap_or_default(),
+                entity_id: r.get_string(5).unwrap_or_default(),
+                natural_key: r.get_string(6).unwrap_or_default(),
+                payload_json: r.get_string(7).unwrap_or_default(),
+                actor_proof_json: r.get_string(8).unwrap_or_default(),
+                urgent: r.get_bool(9).unwrap_or(true),
+                created_at: r.get_string(10).unwrap_or_default(),
+                node_sig_hex: r.get_string(11).unwrap_or_default(),
+            });
+        }
+    }
+
+    let delivery_rows = db
         .query_rows_async(
-            "SELECT seq, origin_node_id, origin_seq, event_id, event_type, entity_id,
-                    natural_key, payload_json, actor_proof_json, urgent, created_at, node_sig_hex
-             FROM federation_outbox_events
-             WHERE urgent = 1 AND seq > ?1
-             ORDER BY seq ASC
-             LIMIT ?2",
-            &[SqlParam::Int(urgent_since_seq.max(0)), SqlParam::Int(128)],
+            "SELECT seq, peer_node_id, status, retry_count, next_retry_epoch
+             FROM federation_urgent_deliveries",
+            &[],
         )
         .await?;
-    let mut outbox = Vec::with_capacity(outbox_rows.len());
-    for r in &outbox_rows {
-        outbox.push(FederationOutboxEvent {
-            seq: r.get_i64(0)?,
-            origin_node_id: r.get_string(1)?,
-            origin_seq: r.get_i64(2)?,
-            event_id: r.get_string(3)?,
-            event_type: r.get_string(4)?,
-            entity_id: r.get_string(5)?,
-            natural_key: r.get_string(6)?,
-            payload_json: r.get_string(7)?,
-            actor_proof_json: r.get_string(8)?,
-            urgent: r.get_bool(9)?,
-            created_at: r.get_string(10)?,
-            node_sig_hex: r.get_string(11)?,
-        });
+    let mut delivery_state: HashMap<(i64, String), (String, u32, u64)> =
+        HashMap::with_capacity(delivery_rows.len());
+    for r in &delivery_rows {
+        let seq = r.get_i64(0)?;
+        let peer_id = r.get_string(1)?;
+        let st = r.get_string(2)?;
+        let rc = u32::try_from(r.get_i64(3)?.max(0)).unwrap_or(0);
+        let next_ep = u64::try_from(r.get_i64(4)?.max(0)).unwrap_or(0);
+        delivery_state.insert((seq, peer_id), (st, rc, next_ep));
     }
-    Ok((peers, trusted, outbox))
+
+    let outbox: Vec<FederationOutboxEvent> = outbox_by_seq.into_values().take(128).collect();
+    Ok((peers, trusted, outbox, delivery_state))
 }
 
 async fn get_peer_cursor_db(db: &CivicSqlDb, peer_node_id: &str) -> StoreResult<i64> {
@@ -518,9 +715,9 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
     dtn_queue: &mut StoreCarryQueue<FederationOutboxEvent>,
     mut retry_tracker: Option<&mut DtnRetryTracker>,
 ) -> StoreResult<S2SyncCycleStats> {
-    let urgent_since_seq = get_peer_cursor_db(db, URGENT_OUTBOX_CURSOR_KEY).await?;
     #[cfg_attr(not(feature = "sqlite"), allow(unused_variables))]
-    let (peers, trusted_keys, outbox_events) = load_peers_and_outbox(db, urgent_since_seq).await?;
+    let (peers, trusted_keys, outbox_events, mut delivery_state) =
+        load_peers_and_outbox(db, node_id).await?;
 
     let _ = ed_seed; // reserved for future handshake signatures
     let active_peers: Vec<_> = peers
@@ -588,128 +785,179 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
     let pull_limit: usize = if conserve_solar { 50 } else { 200 };
     let push_batch_cap: usize = if throttled_by_solar { 8 } else { 32 };
 
-    // 1. Incremental pull from each active peer (paused during solar PreLvdShutdown to save power)
+    // 1. Paginated incremental pull per active peer with poison-pill quarantine
     if !pre_lvd_shutdown {
-        let mut pull_targets: Vec<(usize, String)> = Vec::with_capacity(active_peers.len());
-        for (peer_idx, peer) in active_peers.iter().enumerate() {
-            let since_seq = get_peer_cursor_db(db, &peer.node_id).await?;
-            let url = format!(
-                "{}/api/federation/events?since_seq={}&limit={}",
-                peer.base_url.trim_end_matches('/'),
-                since_seq,
-                pull_limit
-            );
-            pull_targets.push((peer_idx, url));
-        }
-
         let sem = Arc::new(tokio::sync::Semaphore::new(8));
-        let mut join_set: tokio::task::JoinSet<(usize, bool, Option<RemoteEventsPullResp>)> =
+        let mut pull_join_set: tokio::task::JoinSet<(usize, bool, Vec<FederationOutboxEvent>)> =
             tokio::task::JoinSet::new();
-        for (peer_idx, url) in pull_targets {
+
+        for (peer_idx, peer) in active_peers.iter().enumerate() {
             let sem_c = Arc::clone(&sem);
             let client_c = client.clone();
-            join_set.spawn(async move {
+            let base_url = peer.base_url.trim_end_matches('/').to_owned();
+            let initial_since = get_peer_cursor_db(db, &peer.node_id).await?;
+            pull_join_set.spawn(async move {
                 let Ok(_permit) = sem_c.acquire().await else {
-                    return (peer_idx, false, None);
+                    return (peer_idx, false, Vec::new());
                 };
-                let Ok(resp) = client_c.get(&url).send().await else {
-                    return (peer_idx, false, None);
-                };
-                if !resp.status().is_success() {
-                    return (peer_idx, false, None);
+                let mut since = initial_since;
+                let mut all_events = Vec::new();
+                let mut healthy = false;
+                for _page in 0..MAX_PULL_PAGES_PER_CYCLE {
+                    let url = format!(
+                        "{}/api/federation/events?since_seq={}&limit={}",
+                        base_url, since, pull_limit
+                    );
+                    let Ok(resp) = client_c.get(&url).send().await else {
+                        return (peer_idx, healthy, all_events);
+                    };
+                    if !resp.status().is_success() {
+                        return (peer_idx, healthy, all_events);
+                    }
+                    healthy = true;
+                    let Ok(body) = resp.json::<RemoteEventsPullResp>().await else {
+                        return (peer_idx, healthy, all_events);
+                    };
+                    if body.events.is_empty() {
+                        break;
+                    }
+                    let batch_len = body.events.len();
+                    let max_seq = body.events.iter().map(|e| e.seq).max().unwrap_or(since);
+                    all_events.extend(body.events);
+                    if batch_len < pull_limit || max_seq <= since {
+                        break;
+                    }
+                    since = max_seq;
                 }
-                let body = resp.json::<RemoteEventsPullResp>().await.ok();
-                (peer_idx, true, body)
+                (peer_idx, healthy, all_events)
             });
         }
 
-        let mut pull_results: Vec<(usize, bool, Option<RemoteEventsPullResp>)> =
+        let mut pull_results: Vec<(usize, bool, Vec<FederationOutboxEvent>)> =
             Vec::with_capacity(active_peers.len());
-        while let Some(res) = join_set.join_next().await {
+        while let Some(res) = pull_join_set.join_next().await {
             if let Ok(item) = res {
                 pull_results.push(item);
             }
         }
         pull_results.sort_by_key(|(idx, _, _)| *idx);
 
-        for (peer_idx, is_healthy, body_opt) in pull_results {
+        for (peer_idx, is_healthy, mut events) in pull_results {
             if !is_healthy {
                 continue;
             }
             healthy_count = healthy_count.saturating_add(1);
-            let Some(body) = body_opt else {
-                continue;
-            };
-            if body.events.is_empty() {
+            if events.is_empty() {
                 continue;
             }
             let peer = &active_peers[peer_idx];
+            events.sort_by_key(|e| e.seq);
+            let quarantined_ids = load_quarantined_pull_event_ids(db, &peer.node_id).await?;
+            let current_cursor = get_peer_cursor_db(db, &peer.node_id).await?;
+            let mut contiguous_cursor = current_cursor;
+            let mut blocked_by_unquarantined_error = false;
 
-            let max_pulled_seq = body.events.iter().map(|e| e.seq).max().unwrap_or(0);
-            let (applied, eqs) = if let Some(store) = oltp {
-                let batch = store.apply_federated_events_batch(&body.events).await?;
-                advance_peer_cursor_db(db, &peer.node_id, max_pulled_seq).await?;
-                (batch.applied_count, batch.equivocations_detected)
-            } else if db.is_postgres() {
-                #[cfg(feature = "postgres")]
-                {
-                    let pool = db.pg_pool().ok_or_else(|| {
-                        StoreError::BadRequest(String::from("Pool Postgres ausente em CivicSqlDb"))
-                    })?;
-                    let pg_store = capiba_store::postgres_adapter::PostgresCivicStore::from_pool(
-                        pool.clone(),
-                        db.is_read_only(),
-                    );
-                    let batch = pg_store.apply_federated_events_batch(&body.events).await?;
-                    advance_peer_cursor_db(db, &peer.node_id, max_pulled_seq).await?;
-                    (batch.applied_count, batch.equivocations_detected)
+            for ev in events {
+                if quarantined_ids.contains(&ev.event_id) {
+                    if !blocked_by_unquarantined_error {
+                        contiguous_cursor = contiguous_cursor.max(ev.seq);
+                    }
+                    continue;
                 }
-                #[cfg(not(feature = "postgres"))]
-                {
-                    unreachable!("is_postgres() só é verdadeiro com feature postgres habilitada")
-                }
-            } else {
-                #[cfg(feature = "sqlite")]
-                {
-                    let db_apply = db.clone();
-                    let trusted_clone = trusted_keys.clone();
-                    let peer_id_apply = peer.node_id.clone();
-                    let events = body.events;
-                    tokio::task::spawn_blocking(move || -> StoreResult<(usize, usize)> {
-                        db_apply.with_sqlite_conn(|conn| {
-                            let trusted_fresh = if trusted_clone.is_empty() {
-                                trusted_peer_keys_from_db(conn)?
-                            } else {
-                                trusted_clone
-                            };
-                            let mut applied_cnt = 0usize;
-                            let mut eq_cnt = 0usize;
-                            for ev in &events {
-                                let outcome = apply_federated_event(conn, ev, &trusted_fresh)?;
-                                if outcome.applied {
-                                    applied_cnt += 1;
-                                }
-                                if outcome.equivocation_detected {
-                                    eq_cnt += 1;
-                                }
-                                let _ = advance_peer_cursor(conn, &peer_id_apply, ev.seq)?;
-                            }
-                            Ok((applied_cnt, eq_cnt))
+
+                let apply_res: StoreResult<(usize, usize)> = if let Some(store) = oltp {
+                    store
+                        .apply_federated_events_batch(std::slice::from_ref(&ev))
+                        .await
+                        .map(|b| (b.applied_count, b.equivocations_detected))
+                } else if db.is_postgres() {
+                    #[cfg(feature = "postgres")]
+                    {
+                        let pool = db.pg_pool().ok_or_else(|| {
+                            StoreError::BadRequest(String::from("Pool Postgres ausente em CivicSqlDb"))
+                        })?;
+                        let pg_store = capiba_store::postgres_adapter::PostgresCivicStore::from_pool(
+                            pool.clone(),
+                            db.is_read_only(),
+                        );
+                        pg_store
+                            .apply_federated_events_batch(std::slice::from_ref(&ev))
+                            .await
+                            .map(|b| (b.applied_count, b.equivocations_detected))
+                    }
+                    #[cfg(not(feature = "postgres"))]
+                    {
+                        unreachable!("is_postgres() só é verdadeiro com feature postgres habilitada")
+                    }
+                } else {
+                    #[cfg(feature = "sqlite")]
+                    {
+                        let db_apply = db.clone();
+                        let trusted_clone = trusted_keys.clone();
+                        let ev_clone = ev.clone();
+                        tokio::task::spawn_blocking(move || -> StoreResult<(usize, usize)> {
+                            db_apply.with_sqlite_conn(|conn| {
+                                let trusted_fresh = if trusted_clone.is_empty() {
+                                    trusted_peer_keys_from_db(conn)?
+                                } else {
+                                    trusted_clone
+                                };
+                                let outcome = apply_federated_event(conn, &ev_clone, &trusted_fresh)?;
+                                Ok((
+                                    usize::from(outcome.applied),
+                                    usize::from(outcome.equivocation_detected),
+                                ))
+                            })
                         })
-                    })
-                    .await
-                    .map_err(|e| StoreError::BadRequest(format!("Erro aplicação S2: {e}")))??
-                }
-                #[cfg(not(feature = "sqlite"))]
-                {
-                    return Err(StoreError::BadRequest(String::from(
-                        "Backend SQLite indisponível sem a feature 'sqlite'.",
-                    )));
-                }
-            };
+                        .await
+                        .map_err(|e| StoreError::BadRequest(format!("Erro aplicação S2: {e}")))?
+                    }
+                    #[cfg(not(feature = "sqlite"))]
+                    {
+                        return Err(StoreError::BadRequest(String::from(
+                            "Backend SQLite indisponível sem a feature 'sqlite'.",
+                        )));
+                    }
+                };
 
-            stats.pulled_events += applied;
-            stats.equivocations_detected += eqs;
+                match apply_res {
+                    Ok((applied_cnt, eq_cnt)) => {
+                        stats.pulled_events += applied_cnt;
+                        stats.equivocations_detected += eq_cnt;
+                        if !blocked_by_unquarantined_error {
+                            contiguous_cursor = contiguous_cursor.max(ev.seq);
+                        }
+                    }
+                    Err(err) => {
+                        let newly_quarantined = record_pull_poison_failure(
+                            db,
+                            &peer.node_id,
+                            &ev.event_id,
+                            ev.seq,
+                            &err.to_string(),
+                        )
+                        .await?;
+                        if newly_quarantined {
+                            tracing::warn!(
+                                peer = %peer.node_id,
+                                event_id = %ev.event_id,
+                                seq = ev.seq,
+                                "S2 pull poison pill isolado em quarentena após {} falhas; canal desbloqueado.",
+                                MAX_PULL_POISON_RETRIES
+                            );
+                            if !blocked_by_unquarantined_error {
+                                contiguous_cursor = contiguous_cursor.max(ev.seq);
+                            }
+                        } else {
+                            blocked_by_unquarantined_error = true;
+                        }
+                    }
+                }
+            }
+
+            if contiguous_cursor > current_cursor {
+                advance_peer_cursor_db(db, &peer.node_id, contiguous_cursor).await?;
+            }
         }
 
         // Only update peer reachability telemetry when pull probing actually ran
@@ -728,8 +976,7 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
         }
     }
 
-    // 2. Urgent push from DTN StoreCarryQueue (reduced batch under solar constraint,
-    // respecting backoff window and retry budget)
+    // 2. Urgent push from DTN StoreCarryQueue tracked durably per (seq, peer_node_id)
     let mut popped_bundles = Vec::new();
     let mut deferred_bundles = Vec::new();
     let max_scan = dtn_queue.len();
@@ -740,9 +987,17 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
         let Some(bundle) = dtn_queue.pop_ready(now_epoch) else {
             break;
         };
-        let ready = retry_tracker
-            .as_deref()
-            .is_none_or(|rt| rt.is_ready(bundle.payload.seq, now_epoch));
+        let seq = bundle.payload.seq;
+        let ready = if let Some(rt) = retry_tracker.as_deref() {
+            rt.is_ready(seq, now_epoch)
+        } else {
+            active_peers.iter().any(|peer| {
+                match delivery_state.get(&(seq, peer.node_id.clone())) {
+                    None => true,
+                    Some((status, _, next_ep)) => status == "pending" && now_epoch >= *next_ep,
+                }
+            })
+        };
         if ready {
             popped_bundles.push(bundle);
         } else {
@@ -759,78 +1014,157 @@ pub async fn run_s2_sync_cycle_with_client_and_retries(
         }
     }
     if !popped_bundles.is_empty() {
-        let batch: Vec<FederationOutboxEvent> =
-            popped_bundles.iter().map(|b| b.payload.clone()).collect();
-        let batch_len = batch.len();
-        let req_payload = RemoteEventsPushReq { events: batch };
-        let mut delivered_to_any_peer = false;
+        let mut peer_batches: Vec<(String, String, Vec<FederationOutboxEvent>)> = Vec::new();
         for peer in &active_peers {
-            let url = format!(
-                "{}/api/federation/events/push",
-                peer.base_url.trim_end_matches('/')
-            );
-            if let Ok(resp) = client.post(&url).json(&req_payload).send().await
-                && resp.status().is_success()
-            {
-                delivered_to_any_peer = true;
-                stats.pushed_events += batch_len;
-            }
-        }
-        // Advance urgent push cursor as soon as at least one active peer confirms receipt:
-        // an isolated/unreachable peer does not block the urgent queue for healthy peers, and disconnected
-        // peers recover all events via incremental pull on reconnect.
-        if delivered_to_any_peer {
-            let mut max_delivered_seq = 0_i64;
-            for b in &popped_bundles {
-                max_delivered_seq = max_delivered_seq.max(b.payload.seq);
-                if let Some(rt) = retry_tracker.as_deref_mut() {
-                    rt.entries.remove(&b.payload.seq);
-                }
-            }
-            advance_peer_cursor_db(db, URGENT_OUTBOX_CURSOR_KEY, max_delivered_seq).await?;
-        } else {
-            let mut max_shed_seq: Option<i64> = None;
-            for bundle in popped_bundles {
-                let seq = bundle.payload.seq;
-                if now_epoch >= bundle.expiry_epoch {
-                    if let Some(rt) = retry_tracker.as_deref_mut() {
-                        rt.entries.remove(&seq);
-                    }
-                    metrics
-                        .dtn_shed_total
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    max_shed_seq = Some(max_shed_seq.map_or(seq, |m| m.max(seq)));
-                    continue;
-                }
-                let exhausted = if let Some(rt) = retry_tracker.as_deref_mut() {
-                    let count = rt.entries.get(&seq).map(|(c, _)| *c).unwrap_or(0) + 1;
-                    if count >= MAX_DTN_PUSH_RETRIES {
-                        rt.entries.remove(&seq);
+            let pending_for_peer: Vec<FederationOutboxEvent> = popped_bundles
+                .iter()
+                .filter(|b| {
+                    let seq = b.payload.seq;
+                    let not_final = !matches!(
+                        delivery_state.get(&(seq, peer.node_id.clone())).map(|(s, _, _)| s.as_str()),
+                        Some("delivered" | "shed")
+                    );
+                    let peer_ready = if retry_tracker.is_some() {
                         true
                     } else {
-                        let shift = count.saturating_sub(1).min(5);
-                        let backoff_secs = (15_u64 << shift).min(MAX_DTN_BACKOFF_SECS);
-                        rt.entries.insert(seq, (count, now_epoch.saturating_add(backoff_secs)));
-                        false
-                    }
-                } else {
-                    false
+                        match delivery_state.get(&(seq, peer.node_id.clone())) {
+                            None => true,
+                            Some((status, _, next_ep)) => status == "pending" && now_epoch >= *next_ep,
+                        }
+                    };
+                    not_final && peer_ready
+                })
+                .map(|b| b.payload.clone())
+                .collect();
+            if !pending_for_peer.is_empty() {
+                let url = format!(
+                    "{}/api/federation/events/push",
+                    peer.base_url.trim_end_matches('/')
+                );
+                peer_batches.push((peer.node_id.clone(), url, pending_for_peer));
+            }
+        }
+
+        let push_sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut push_join_set: tokio::task::JoinSet<(String, Vec<i64>, bool)> =
+            tokio::task::JoinSet::new();
+        for (peer_id, url, batch) in peer_batches {
+            let sem_c = Arc::clone(&push_sem);
+            let client_c = client.clone();
+            let seqs: Vec<i64> = batch.iter().map(|e| e.seq).collect();
+            let req_payload = RemoteEventsPushReq { events: batch };
+            push_join_set.spawn(async move {
+                let Ok(_permit) = sem_c.acquire().await else {
+                    return (peer_id, seqs, false);
                 };
-                if exhausted {
-                    metrics
-                        .dtn_shed_total
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    max_shed_seq = Some(max_shed_seq.map_or(seq, |m| m.max(seq)));
-                } else if let Err(err) = dtn_queue.enqueue(bundle, now_epoch)
+                let ok = match client_c.post(&url).json(&req_payload).send().await {
+                    Ok(resp) => resp.status().is_success(),
+                    Err(_) => false,
+                };
+                (peer_id, seqs, ok)
+            });
+        }
+
+        let mut push_outcomes: Vec<(String, Vec<i64>, bool)> = Vec::new();
+        while let Some(res) = push_join_set.join_next().await {
+            if let Ok(item) = res {
+                push_outcomes.push(item);
+            }
+        }
+
+        for (peer_id, seqs, ok) in &push_outcomes {
+            if *ok {
+                stats.pushed_events += seqs.len();
+                for &seq in seqs {
+                    upsert_urgent_delivery_db(db, seq, peer_id, "delivered", 0, 0).await?;
+                    delivery_state.insert((seq, peer_id.clone()), (String::from("delivered"), 0, 0));
+                }
+            }
+        }
+
+        for bundle in popped_bundles {
+            let seq = bundle.payload.seq;
+            let any_peer_delivered = active_peers.iter().any(|peer| {
+                delivery_state
+                    .get(&(seq, peer.node_id.clone()))
+                    .is_some_and(|(s, _, _)| s == "delivered")
+            });
+            let mut failed_peers_for_seq = Vec::new();
+            for (peer_id, seqs, ok) in &push_outcomes {
+                if !*ok && seqs.contains(&seq) {
+                    failed_peers_for_seq.push(peer_id.clone());
+                }
+            }
+
+            if !failed_peers_for_seq.is_empty() {
+                let expired = now_epoch >= bundle.expiry_epoch;
+                let tracker_prev_count = retry_tracker
+                    .as_deref()
+                    .and_then(|rt| rt.entries.get(&seq).map(|(c, _)| *c));
+                let mut max_new_count: u32 = 0;
+                let mut min_next_epoch: u64 = u64::MAX;
+                let mut all_failed_exhausted = true;
+
+                for peer_id in &failed_peers_for_seq {
+                    let prev_count = tracker_prev_count.unwrap_or_else(|| {
+                        delivery_state
+                            .get(&(seq, peer_id.clone()))
+                            .map(|(_, c, _)| *c)
+                            .unwrap_or(0)
+                    });
+                    let new_count = prev_count.saturating_add(1);
+                    max_new_count = max_new_count.max(new_count);
+                    if expired || new_count >= MAX_DTN_PUSH_RETRIES {
+                        upsert_urgent_delivery_db(db, seq, peer_id, "shed", new_count, 0).await?;
+                        delivery_state.insert((seq, peer_id.clone()), (String::from("shed"), new_count, 0));
+                    } else {
+                        all_failed_exhausted = false;
+                        let shift = new_count.saturating_sub(1).min(5);
+                        let backoff_secs = (15_u64 << shift).min(MAX_DTN_BACKOFF_SECS);
+                        let next_ep = now_epoch.saturating_add(backoff_secs);
+                        min_next_epoch = min_next_epoch.min(next_ep);
+                        upsert_urgent_delivery_db(db, seq, peer_id, "pending", new_count, next_ep)
+                            .await?;
+                        delivery_state.insert(
+                            (seq, peer_id.clone()),
+                            (String::from("pending"), new_count, next_ep),
+                        );
+                    }
+                }
+
+                if let Some(rt) = retry_tracker.as_deref_mut() {
+                    if all_failed_exhausted || expired {
+                        rt.entries.remove(&seq);
+                    } else {
+                        rt.entries.insert(seq, (max_new_count, min_next_epoch));
+                    }
+                }
+            } else if any_peer_delivered && let Some(rt) = retry_tracker.as_deref_mut() {
+                rt.entries.remove(&seq);
+            }
+
+            let any_peer_still_pending = active_peers.iter().any(|peer| {
+                !matches!(
+                    delivery_state
+                        .get(&(seq, peer.node_id.clone()))
+                        .map(|(s, _, _)| s.as_str()),
+                    Some("delivered" | "shed")
+                )
+            });
+            let all_peers_shed = !any_peer_delivered && !any_peer_still_pending;
+
+            if all_peers_shed {
+                metrics
+                    .dtn_shed_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if any_peer_still_pending && now_epoch < bundle.expiry_epoch {
+                if let Err(err) = dtn_queue.enqueue(bundle, now_epoch)
                     && matches!(err, CrdtError::CapacityFull)
                 {
                     metrics
                         .dtn_shed_total
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-            }
-            if let Some(shed_seq) = max_shed_seq {
-                advance_peer_cursor_db(db, URGENT_OUTBOX_CURSOR_KEY, shed_seq).await?;
             }
         }
     }
@@ -1035,12 +1369,12 @@ mod tests {
         .expect("cycle 1");
         assert_eq!(stats_fail.pushed_events, 0);
         assert_eq!(dtn_queue.len(), 2, "failed push must re-enqueue both bundles");
-        assert_eq!(
-            get_peer_cursor_db(&db, URGENT_OUTBOX_CURSOR_KEY)
+        assert!(
+            get_urgent_delivery_status_db(&db, 151, "peer-1")
                 .await
-                .expect("cursor 1"),
-            0,
-            "cursor must not advance when all peers fail"
+                .expect("status 151")
+                .is_some_and(|(s, _, _)| s == "pending"),
+            "failed push must keep (151, peer-1) pending"
         );
 
         // Cycle 2: still failing -> must NOT duplicate seq 151/152 inside dtn_queue.
@@ -1061,7 +1395,13 @@ mod tests {
             "retry cycle must not duplicate already-queued urgent bundles"
         );
 
-        // Cycle 3: peer recovers -> delivers both urgent rows and advances cursor to 152.
+        // Cycle 3: expire backoff window & recover peer -> delivers both urgent rows and marks delivered per (seq, peer_node_id).
+        db.execute_async(
+            "UPDATE federation_urgent_deliveries SET next_retry_epoch = 0",
+            &[],
+        )
+        .await
+        .expect("clear backoff");
         push_ok.store(true, Ordering::Relaxed);
         let stats_ok = run_s2_sync_cycle_db(
             &db,
@@ -1076,10 +1416,18 @@ mod tests {
         assert_eq!(stats_ok.pushed_events, 2);
         assert_eq!(dtn_queue.len(), 0);
         assert_eq!(
-            get_peer_cursor_db(&db, URGENT_OUTBOX_CURSOR_KEY)
+            get_urgent_delivery_status_db(&db, 151, "peer-1")
                 .await
-                .expect("cursor 3"),
-            152
+                .expect("status 151")
+                .map(|(s, _, _)| s),
+            Some(String::from("delivered"))
+        );
+        assert_eq!(
+            get_urgent_delivery_status_db(&db, 152, "peer-1")
+                .await
+                .expect("status 152")
+                .map(|(s, _, _)| s),
+            Some(String::from("delivered"))
         );
 
         // Cycle 4 (`CAP-47-4`): kappa=0 (PreLvdShutdown) marca throttled_by_solar=true e pula pull rotineiro,
@@ -1237,6 +1585,206 @@ mod tests {
         }
         assert_eq!(dtn_queue.len(), 0);
         assert_eq!(metrics.dtn_shed_total.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn deferred_urgent_event_survives_restart_and_pull_quarantines_poison_pill() {
+        use axum::{Router, routing::{get, post}};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::net::TcpListener;
+
+        let tmp = std::env::temp_dir().join(format!("capiba_s2_durable_poison_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let db_path = tmp.join("node.db");
+        {
+            let conn = capiba_store::db::open_connection(&db_path).expect("open sqlite");
+            capiba_store::db::init_schema(&conn).expect("schema");
+        }
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("db");
+
+        // Prepare remote peer events: seq=1 valid, seq=2 poison pill (bad signature), seq=3 valid
+        let peer_seed = [0x33_u8; 32];
+        let peer_sk = SigningKey::from_bytes(&peer_seed);
+        let peer_pk_hex = hex::encode(peer_sk.verifying_key().to_bytes());
+        let peer_tmp_db = tmp.join("peer_src.db");
+        let (ev1, mut ev2_poison, ev3) = {
+            let conn = capiba_store::db::open_connection(&peer_tmp_db).expect("peer db");
+            capiba_store::db::init_schema(&conn).expect("peer schema");
+            let e1 = emit_outbox_event(
+                &conn,
+                "peer-x",
+                &peer_seed,
+                "municipality_activated",
+                "br-pe-olinda",
+                "nk-ok-1",
+                &json!({"territory_id": "br-pe-olinda", "name": "Olinda"}),
+                false,
+            )
+            .expect("ev1");
+            let e2 = emit_outbox_event(
+                &conn,
+                "peer-x",
+                &peer_seed,
+                "municipality_activated",
+                "br-pe-caruaru",
+                "nk-poison-2",
+                &json!({"territory_id": "br-pe-caruaru", "name": "Caruaru"}),
+                false,
+            )
+            .expect("ev2");
+            let e3 = emit_outbox_event(
+                &conn,
+                "peer-x",
+                &peer_seed,
+                "municipality_activated",
+                "br-pe-petrolina",
+                "nk-ok-3",
+                &json!({"territory_id": "br-pe-petrolina", "name": "Petrolina"}),
+                false,
+            )
+            .expect("ev3");
+            (e1, e2, e3)
+        };
+        ev2_poison.node_sig_hex = "00".repeat(64); // forged/corrupt signature -> poison pill
+
+        let reject_seq10 = Arc::new(AtomicBool::new(true));
+        let reject_seq10_srv = Arc::clone(&reject_seq10);
+        let delivered_seqs = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+        let delivered_seqs_srv = Arc::clone(&delivered_seqs);
+        let pull_events = vec![ev1.clone(), ev2_poison.clone(), ev3.clone()];
+
+        let app = Router::new()
+            .route(
+                "/api/federation/events",
+                get(move |axum::extract::Query(q): axum::extract::Query<HashMap<String, i64>>| {
+                    let since = q.get("since_seq").copied().unwrap_or(0);
+                    let remaining: Vec<_> = pull_events
+                        .iter()
+                        .filter(|e| e.seq > since)
+                        .cloned()
+                        .collect();
+                    async move { axum::Json(serde_json::json!({ "events": remaining })) }
+                }),
+            )
+            .route(
+                "/api/federation/events/push",
+                post(move |axum::Json(body): axum::Json<Value>| {
+                    let rej = reject_seq10_srv.load(Ordering::Relaxed);
+                    let log = Arc::clone(&delivered_seqs_srv);
+                    async move {
+                        let seqs: Vec<i64> = body["events"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|e| e["seq"].as_i64())
+                            .collect();
+                        if rej && seqs.contains(&1) {
+                            return (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(serde_json::json!({ "detail": "temp error" })),
+                            );
+                        }
+                        log.lock().expect("lock").extend(seqs);
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({ "ok": true })),
+                        )
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        db.execute_async(
+            "INSERT INTO federation_peers (node_id, base_url, role, ed25519_pubkey_hex, status, last_seen_at)
+             VALUES ('peer-x', ?1, 'guardian', ?2, 'active', '2026-01-01T00:00:00+00:00')",
+            &[
+                SqlParam::Text(format!("http://{addr}")),
+                SqlParam::Text(peer_pk_hex),
+            ],
+        )
+        .await
+        .expect("peer");
+
+        // Insert urgent seq=1 and seq=2 locally
+        for seq in [1_i64, 2_i64] {
+            db.execute_async(
+                "INSERT INTO federation_outbox_events (
+                    seq, origin_node_id, origin_seq, event_id, event_type, entity_id,
+                    natural_key, payload_json, actor_proof_json, urgent, created_at, node_sig_hex
+                 ) VALUES (?1, 'node-a', ?1, ?2, 'signal', ?3, ?4, '{}', '{}', 1, '2026-01-01T00:00:00+00:00', '')",
+                &[
+                    SqlParam::Int(seq),
+                    SqlParam::Text(format!("urg-{seq}")),
+                    SqlParam::Text(format!("ent-{seq}")),
+                    SqlParam::Text(format!("nk-{seq}")),
+                ],
+            )
+            .await
+            .expect("insert urg");
+        }
+
+        let metrics = Arc::new(LockFreeMetrics::new());
+        let mut dtn_queue: StoreCarryQueue<FederationOutboxEvent> =
+            StoreCarryQueue::new(32, 24).expect("queue");
+
+        // Cycle 1: batch [1, 2] fails because of seq=1; mark seq=1 in backoff and allow seq=2 to deliver alone
+        let _ = run_s2_sync_cycle_db(&db, "node-a", [7_u8; 32], &MtlsConfig::default(), &metrics, &mut dtn_queue)
+            .await
+            .expect("c1");
+        // Mark seq=1 in future backoff, seq=2 ready, then deliver seq=2 while seq=1 is deferred
+        db.execute_async(
+            "UPDATE federation_urgent_deliveries SET next_retry_epoch = 9999999999 WHERE seq = 1",
+            &[],
+        )
+        .await
+        .expect("defer seq 1");
+        db.execute_async(
+            "UPDATE federation_urgent_deliveries SET next_retry_epoch = 0 WHERE seq = 2",
+            &[],
+        )
+        .await
+        .expect("ready seq 2");
+        let mut dtn_queue_after_restart: StoreCarryQueue<FederationOutboxEvent> =
+            StoreCarryQueue::new(32, 24).expect("fresh queue simulating restart");
+        let _ = run_s2_sync_cycle_db(&db, "node-a", [7_u8; 32], &MtlsConfig::default(), &metrics, &mut dtn_queue_after_restart)
+            .await
+            .expect("c2");
+        assert!(delivered_seqs.lock().expect("lock").contains(&2));
+        assert!(!delivered_seqs.lock().expect("lock").contains(&1));
+
+        // Simulate full process restart (brand-new queue) and expire seq=1 backoff: seq=1 MUST NOT be skipped!
+        reject_seq10.store(false, Ordering::Relaxed);
+        db.execute_async(
+            "UPDATE federation_urgent_deliveries SET next_retry_epoch = 0 WHERE seq = 1",
+            &[],
+        )
+        .await
+        .expect("ready seq 1");
+        let mut dtn_queue_restart_2: StoreCarryQueue<FederationOutboxEvent> =
+            StoreCarryQueue::new(32, 24).expect("fresh queue 2");
+        let _ = run_s2_sync_cycle_db(&db, "node-a", [7_u8; 32], &MtlsConfig::default(), &metrics, &mut dtn_queue_restart_2)
+            .await
+            .expect("c3");
+        assert!(
+            delivered_seqs.lock().expect("lock").contains(&1),
+            "deferred urgent seq=1 must survive restart and deliver even after seq=2 succeeded"
+        );
+
+        // Cycle 3 already ran 3rd pull failure on ev2_poison -> ev2_poison quarantined & ev3 applied!
+        assert_eq!(
+            get_peer_cursor_db(&db, "peer-x").await.expect("peer cursor"),
+            ev3.seq,
+            "peer cursor must advance past quarantined poison pill to ev3"
+        );
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);

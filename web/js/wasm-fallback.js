@@ -4,7 +4,7 @@
  * `capiba_core::ledger::compute_merkle_root` when the `.wasm` module is absent.
  */
 
-import { bytesToHex, sha256Bytes } from "./device-crypto.js";
+import { bytesToHex, hexToBytes, sha256Bytes } from "./device-crypto.js";
 
 export const MAX_STEPS = 1024;
 export const MAX_MERKLE_LEAVES = 1024;
@@ -142,19 +142,29 @@ export function ctEqHex(aHex, bHex) {
 }
 
 export function jsComputeMerkleRootHex(leafHexList) {
-  let level = leafHexList.slice();
+  let level = leafHexList.map((leafHex) => {
+    const raw = hexToBytes(String(leafHex || "").trim().toLowerCase());
+    const preimage = new Uint8Array(1 + raw.length);
+    preimage[0] = 0x00;
+    preimage.set(raw, 1);
+    return sha256Bytes(preimage);
+  });
   while (level.length > 1) {
-    if (level.length % 2 === 1) {
-      level.push(level[level.length - 1]);
-    }
+    const pairs = Math.floor(level.length / 2);
     const next = [];
-    for (let i = 0; i < level.length; i += 2) {
-      const combined = `${level[i]}:${level[i + 1]}`;
-      next.push(bytesToHex(sha256Bytes(combined)));
+    for (let i = 0; i < pairs; i += 1) {
+      const preimage = new Uint8Array(65);
+      preimage[0] = 0x01;
+      preimage.set(level[2 * i], 1);
+      preimage.set(level[2 * i + 1], 33);
+      next.push(sha256Bytes(preimage));
+    }
+    if (level.length % 2 === 1) {
+      next.push(level[level.length - 1]);
     }
     level = next;
   }
-  return level[0];
+  return bytesToHex(level[0]);
 }
 
 function asBigInt(v, fallback = 0n) {

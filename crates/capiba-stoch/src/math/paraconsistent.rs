@@ -153,17 +153,62 @@ impl Filter1Claim {
             && matches!(self.consistency, LocalConsistency::Consistent)
     }
 
+    const fn eq_const(self, other: Self) -> bool {
+        let same_value = match (self.value, other.value) {
+            (CoddValue::Known(a), CoddValue::Known(b)) => a == b,
+            (CoddValue::ApplicableUnknown, CoddValue::ApplicableUnknown)
+            | (CoddValue::Inapplicable, CoddValue::Inapplicable)
+            | (CoddValue::NotAskable, CoddValue::NotAskable) => true,
+            _ => false,
+        };
+        let same_fde = matches!(
+            (self.fde, other.fde),
+            (FdeState::Neither, FdeState::Neither)
+                | (FdeState::True, FdeState::True)
+                | (FdeState::False, FdeState::False)
+                | (FdeState::Both, FdeState::Both)
+        );
+        let same_consistency = matches!(
+            (self.consistency, other.consistency),
+            (LocalConsistency::Consistent, LocalConsistency::Consistent)
+                | (LocalConsistency::Contested, LocalConsistency::Contested)
+        );
+        same_value && same_fde && same_consistency
+    }
+
+    const fn canonicalize(self) -> Self {
+        match self.value {
+            CoddValue::NotAskable => Self {
+                value: CoddValue::NotAskable,
+                fde: FdeState::Neither,
+                consistency: LocalConsistency::Consistent,
+            },
+            _ if self.fde.is_glut() => Self {
+                value: self.value,
+                fde: FdeState::Both,
+                consistency: LocalConsistency::Contested,
+            },
+            _ => self,
+        }
+    }
+
     /// Merges two legitimate archive claims conservatively inside Filter I quarantine.
     ///
-    /// Forms a commutative, associative, idempotent join semilattice: preserves
-    /// canonical `NotAskable` exclusions as top annihilator without coercing to zero or `Both`,
-    /// elevates any discrepant known readings or contradictory Codd statuses to
-    /// [`CoddValue::ApplicableUnknown`], [`FdeState::Both`], and [`LocalConsistency::Contested`],
-    /// and preserves identical uncontested observations.
+    /// Forms a globally associative, commutative, idempotent join semilattice across all
+    /// `Filter1Claim` values (including non-canonical inputs): identical operands preserve
+    /// `self` for universal idempotence, distinct operands canonicalize and project `NotAskable`
+    /// exclusions to `(NotAskable, Neither, Consistent)`, elevate any discrepant known readings
+    /// or contradictory Codd statuses to [`CoddValue::ApplicableUnknown`], [`FdeState::Both`],
+    /// and [`LocalConsistency::Contested`], and preserve identical uncontested observations.
     #[must_use]
     pub const fn merge_claim(self, other: Self) -> Self {
-        if matches!(self.value, CoddValue::NotAskable)
-            || matches!(other.value, CoddValue::NotAskable)
+        if self.eq_const(other) {
+            return self;
+        }
+        let a = self.canonicalize();
+        let b = other.canonicalize();
+        if matches!(a.value, CoddValue::NotAskable)
+            || matches!(b.value, CoddValue::NotAskable)
         {
             return Self {
                 value: CoddValue::NotAskable,
@@ -172,17 +217,17 @@ impl Filter1Claim {
             };
         }
 
-        let mut fde = self.fde.info_join(other.fde);
-        let mut consistency = match (self.consistency, other.consistency) {
+        let mut fde = a.fde.info_join(b.fde);
+        let mut consistency = match (a.consistency, b.consistency) {
             (LocalConsistency::Consistent, LocalConsistency::Consistent) => {
                 LocalConsistency::Consistent
             }
             _ => LocalConsistency::Contested,
         };
 
-        let value = match (self.value, other.value) {
+        let value = match (a.value, b.value) {
             (CoddValue::Inapplicable, CoddValue::Inapplicable) => CoddValue::Inapplicable,
-            (CoddValue::Known(a), CoddValue::Known(b)) if a == b => CoddValue::Known(a),
+            (CoddValue::Known(x), CoddValue::Known(y)) if x == y => CoddValue::Known(x),
             (CoddValue::ApplicableUnknown, CoddValue::ApplicableUnknown) => {
                 CoddValue::ApplicableUnknown
             }
@@ -372,5 +417,70 @@ mod tests {
             AnnotatedEvidence::new(0, -1),
             Err(MathError::InvalidDomain(_))
         ));
+    }
+
+    #[test]
+    fn filter1_claim_global_aci_including_non_canonical_glut_and_not_askable() {
+        let non_canonical_glut = Filter1Claim::new(
+            CoddValue::Known(100),
+            FdeState::Both,
+            LocalConsistency::Consistent,
+        );
+        assert_eq!(non_canonical_glut.merge_claim(non_canonical_glut), non_canonical_glut);
+        assert!(!non_canonical_glut.can_seal());
+
+        let non_canonical_excluded = Filter1Claim::new(
+            CoddValue::NotAskable,
+            FdeState::True,
+            LocalConsistency::Contested,
+        );
+        assert_eq!(
+            non_canonical_excluded.merge_claim(non_canonical_excluded),
+            non_canonical_excluded
+        );
+        assert!(!non_canonical_excluded.can_seal());
+
+        let values = [
+            CoddValue::Known(100),
+            CoddValue::Known(200),
+            CoddValue::ApplicableUnknown,
+            CoddValue::Inapplicable,
+            CoddValue::NotAskable,
+        ];
+        let fdes = [
+            FdeState::Neither,
+            FdeState::True,
+            FdeState::False,
+            FdeState::Both,
+        ];
+        let consistencies = [LocalConsistency::Consistent, LocalConsistency::Contested];
+
+        let mut universe = [Filter1Claim::new(
+            CoddValue::NotAskable,
+            FdeState::Neither,
+            LocalConsistency::Consistent,
+        ); 40];
+        let mut idx = 0;
+        for &v in &values {
+            for &f in &fdes {
+                for &c in &consistencies {
+                    universe[idx] = Filter1Claim::new(v, f, c);
+                    idx += 1;
+                }
+            }
+        }
+
+        for &x in &universe {
+            assert_eq!(x.merge_claim(x), x);
+            for &y in &universe {
+                assert_eq!(x.merge_claim(y), y.merge_claim(x));
+                for &z in &universe {
+                    assert_eq!(
+                        x.merge_claim(y).merge_claim(z),
+                        x.merge_claim(y.merge_claim(z))
+                    );
+                }
+            }
+        }
     }
 }

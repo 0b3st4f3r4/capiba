@@ -25,6 +25,15 @@ global:
     identityUrl: ""
     custodyBackend: ""
 
+  redis:
+    enabled: false
+    existingSecret: ""
+    url: ""
+
+  ha:
+    sharedNonceStoreBackend: ""
+    sharedAnchorStoreBackend: ""
+
   secrets:
     # Defina existingSecret para apontar para um Secret gerenciado externamente (SealedSecrets / ExternalSecrets)
     existingSecret: ""
@@ -32,6 +41,9 @@ global:
     salt: ""
     identityPepper: ""
     signingSeed: ""
+    custodyMacKey: ""
+    nullifierSecret: ""
+    wormS3Uri: ""
     litestreamReplicaUrl: ""
     litestreamIdentityReplicaUrl: ""
     litestreamAccessKeyId: ""
@@ -41,6 +53,8 @@ global:
 
   env:
     dbPath: "/app/data/capiba_brasil.db"
+    identityDbPath: "/app/data/capiba_identity.db"
+    custodyPath: "/app/data/capiba_custody.redb"
     staticDataDir: "/app/data/static"
     webDir: "/app/web"
     merkleAnchorPath: "/app/data/merkle_anchors.jsonl"
@@ -94,6 +108,7 @@ capiba-api:
     type: ClusterIP
     port: 80
     targetPort: 8000
+    federationPort: 8443
     nodePort: null
   ingress:
     enabled: false

@@ -997,36 +997,36 @@ pub unsafe fn capiba_verify_merkle_root_at(
     // SAFETY: `leaves_ptr` was checked for `count * 32` readable bytes and does not overlap
     // `MERKLE_ARENA` (`admissible` guarantees `!store_overlaps`).
     let leaves_slice = unsafe { core::slice::from_raw_parts(leaves_ptr, count) };
-    arena[..count].copy_from_slice(leaves_slice);
+    let mut i = 0usize;
+    while i < count {
+        let mut leaf_preimage = [0u8; 33];
+        leaf_preimage[0] = 0x00;
+        leaf_preimage[1..33].copy_from_slice(&leaves_slice[i]);
+        arena[i] = sha256(&leaf_preimage);
+        i += 1;
+    }
 
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut n = count;
     while n > 1 {
-        if n % 2 == 1 {
-            arena[n] = arena[n - 1];
-            n += 1;
-        }
         let pairs = n / 2;
+        let has_odd = n % 2 == 1;
         let mut i = 0usize;
         while i < pairs {
             let left = arena[2 * i];
             let right = arena[2 * i + 1];
-            let mut combined = [0u8; 129];
-            let mut j = 0usize;
-            while j < 32 {
-                let lb = left[j];
-                combined[j * 2] = HEX[(lb >> 4) as usize];
-                combined[j * 2 + 1] = HEX[(lb & 0x0f) as usize];
-                let rb = right[j];
-                combined[65 + j * 2] = HEX[(rb >> 4) as usize];
-                combined[65 + j * 2 + 1] = HEX[(rb & 0x0f) as usize];
-                j += 1;
-            }
-            combined[64] = b':';
+            let mut combined = [0u8; 65];
+            combined[0] = 0x01;
+            combined[1..33].copy_from_slice(&left);
+            combined[33..65].copy_from_slice(&right);
             arena[i] = sha256(&combined);
             i += 1;
         }
-        n = pairs;
+        if has_odd {
+            arena[pairs] = arena[n - 1];
+            n = pairs + 1;
+        } else {
+            n = pairs;
+        }
     }
 
     if ct_eq(&arena[0], &expected) {

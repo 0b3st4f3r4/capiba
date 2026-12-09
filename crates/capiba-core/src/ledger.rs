@@ -4,7 +4,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::sha256::sha256_hex;
+use crate::sha256::{Sha256, hex_encode, sha256, sha256_hex};
 
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -117,25 +117,69 @@ pub fn verify_records_from(
     }
 }
 
-/// Computes the binary SHA-256 Merkle root (bit-for-bit compatible with the specification).
+fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
+    let bytes = raw.trim().as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let hex_nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Domain-separated leaf hash (`0x00 || leaf_bytes`).
+fn hash_merkle_leaf(leaf: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(&[0x00]);
+    if let Some(raw32) = decode_hex_32(leaf) {
+        hasher.update(&raw32);
+    } else {
+        hasher.update(leaf.as_bytes());
+    }
+    hasher.finalize()
+}
+
+/// Domain-separated internal node hash (`0x01 || left || right`).
+fn hash_merkle_internal(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut preimage = [0u8; 65];
+    preimage[0] = 0x01;
+    preimage[1..33].copy_from_slice(left);
+    preimage[33..65].copy_from_slice(right);
+    sha256(&preimage)
+}
+
+/// Computes the domain-separated binary SHA-256 Merkle root (`0x00` leaves, `0x01` internal nodes,
+/// promoting unpaired odd nodes without duplication).
 pub fn compute_merkle_root(hashes: &[String]) -> Option<String> {
     if hashes.is_empty() {
         return None;
     }
-    let mut level: Vec<String> = hashes.to_vec();
+    let mut level: Vec<[u8; 32]> = hashes.iter().map(|h| hash_merkle_leaf(h)).collect();
     while level.len() > 1 {
-        if level.len() % 2 == 1 {
-            let last = level[level.len() - 1].clone();
-            level.push(last);
+        let pairs = level.len() / 2;
+        let has_odd = level.len() % 2 == 1;
+        let mut next = Vec::with_capacity(pairs + usize::from(has_odd));
+        for i in 0..pairs {
+            next.push(hash_merkle_internal(&level[2 * i], &level[2 * i + 1]));
         }
-        let mut next = Vec::with_capacity(level.len() / 2);
-        for [left, right] in level.as_chunks::<2>().0 {
-            let combined = format!("{left}:{right}");
-            next.push(sha256_hex(combined.as_bytes()));
+        if has_odd {
+            next.push(level[level.len() - 1]);
         }
         level = next;
     }
-    level.into_iter().next()
+    Some(hex_encode(&level[0]))
 }
 
 #[cfg(test)]
@@ -194,5 +238,39 @@ mod tests {
         let bad = verify_records(&recs);
         assert!(!bad.valid);
         assert!(bad.error.expect("error").contains("seq=1"));
+    }
+
+    #[test]
+    fn merkle_domain_separation_and_odd_leaf_non_duplication() {
+        let a = sha256_hex(b"leaf-a");
+        let b = sha256_hex(b"leaf-b");
+        let c = sha256_hex(b"leaf-c");
+
+        // Odd leaf [A, B, C] must NOT collide with [A, B, C, C]
+        let root_3 = compute_merkle_root(&[a.clone(), b.clone(), c.clone()]).expect("3");
+        let root_4_dup = compute_merkle_root(&[a.clone(), b.clone(), c.clone(), c.clone()]).expect("4");
+        assert_ne!(root_3, root_4_dup, "odd leaf must not be duplicated");
+
+        // [A] must NOT collide with [A, A]
+        let root_1 = compute_merkle_root(&[a.clone()]).expect("1");
+        let root_2_dup = compute_merkle_root(&[a.clone(), a.clone()]).expect("2");
+        assert_ne!(root_1, root_2_dup);
+
+        // Domain separation: 1-leaf tree whose leaf equals internal hash H(0x01 || L(A) || L(B))
+        // must NOT equal the 2-leaf tree [A, B] because leaves use 0x00 prefix.
+        let root_ab = compute_merkle_root(&[a, b]).expect("ab");
+        let forged_single_leaf_bytes = decode_hex_32(&root_ab).expect("hex32");
+        assert_ne!(
+            compute_merkle_root(&[root_ab.clone()]).expect("single"),
+            root_ab
+        );
+        // Verify exact RFC6962-style 0x00 / 0x01 construction for single leaf
+        let mut expected_single = [0u8; 33];
+        expected_single[0] = 0x00;
+        expected_single[1..33].copy_from_slice(&forged_single_leaf_bytes);
+        assert_eq!(
+            compute_merkle_root(&[root_ab]).expect("single"),
+            hex_encode(&sha256(&expected_single))
+        );
     }
 }

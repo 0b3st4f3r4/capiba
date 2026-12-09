@@ -586,6 +586,11 @@ impl RehabLattice {
 impl JoinSemilattice for RehabLattice {
     fn join(&mut self, other: &Self) {
         if self.subject_id != other.subject_id {
+            // Deterministic ordinal-sum tie-break across distinct subject fibers so
+            // JoinSemilattice::join satisfies global ACI while join_checked rejects mismatches.
+            if other.subject_id < self.subject_id {
+                *self = other.clone();
+            }
             return;
         }
         if (other.generation, other.phase) > (self.generation, self.phase) {
@@ -1375,5 +1380,46 @@ mod tests {
         // Even direct apply_quorum cannot bypass permanent exile
         lattice.apply_quorum(&policy, 1_000).expect("apply_quorum safe");
         assert_eq!(lattice.phase(), ExilePhase::Quarantined);
+    }
+
+    #[test]
+    fn rehab_lattice_cross_subject_join_satisfies_global_aci() {
+        let policy = RehabPolicy::new(2, 3, 100).unwrap();
+
+        let mut a0 = RehabLattice::new_active_for(id(1));
+        a0.vote_quarantine_verified(&policy, id(10), ExilePhase::Active, id(50))
+            .unwrap();
+
+        let mut a1 = RehabLattice::new_active_for(id(1));
+        a1.vote_quarantine_verified(&policy, id(11), ExilePhase::Active, id(51))
+            .unwrap();
+
+        let mut b = RehabLattice::new_active_for(id(2));
+        b.vote_quarantine_verified(&policy, id(10), ExilePhase::Active, id(60))
+            .unwrap();
+        b.vote_quarantine_verified(&policy, id(11), ExilePhase::Active, id(60))
+            .unwrap();
+        assert_eq!(b.phase(), ExilePhase::Quarantined);
+
+        let mut c = RehabLattice::new_active_for(id(3));
+        c.vote_quarantine_verified(&policy, id(12), ExilePhase::Active, id(70))
+            .unwrap();
+
+        let samples = [a0, a1, b, c];
+        let join_of = |x: &RehabLattice, y: &RehabLattice| {
+            let mut out = x.clone();
+            out.join(y);
+            out
+        };
+
+        for x in &samples {
+            assert_eq!(&join_of(x, x), x);
+            for y in &samples {
+                assert_eq!(join_of(x, y), join_of(y, x));
+                for z in &samples {
+                    assert_eq!(join_of(&join_of(x, y), z), join_of(x, &join_of(y, z)));
+                }
+            }
+        }
     }
 }

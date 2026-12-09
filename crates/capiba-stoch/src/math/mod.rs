@@ -373,7 +373,9 @@ pub fn kish_design_effect(weights_scaled: &[i64]) -> Result<i64, MathError> {
 /// (`DEFF_cluster = 1 + (m_tilde - 1) * rho_cl`), rounded conservatively upward.
 ///
 /// Validates `m_g >= 1`, `|rho_cl_scaled| <= UNIT`, and the cluster-matrix
-/// positive-semidefinite constraint `1 + (m_max - 1) * rho_cl > 0`.
+/// positive-semidefinite constraint `1 + (m_max - 1) * rho_cl > 0` (permitting negative
+/// `rho_cl` within that PSD bound, in contrast to [`combine_deff_additive`]'s `>= UNIT`
+/// random-effects composition floor).
 pub fn moulton_cluster_deff(
     cluster_sizes: &[u64],
     rho_cl_scaled: i64,
@@ -421,14 +423,14 @@ pub fn moulton_cluster_deff(
     narrow(deff)
 }
 
-/// L09: Combines cluster (`> 0`, including PSD negative-ICC fixed clusters in `(0, UNIT)`) and
-/// weighting (`DEFF_Kish >= UNIT`) design effects as `DEFF_cluster + DEFF_Kish - UNIT` under
-/// cluster-weight independence (`45:192`; [`epistemic::compose_design_effects`] stays `>= UNIT`).
+/// L09: Combines random-effects cluster and weighting design effects as
+/// `DEFF_cluster + DEFF_Kish - UNIT` under cluster-weight independence
+/// (`DEFF_cluster >= UNIT`, `DEFF_Kish >= UNIT`, harmonizing with [`epistemic::compose_design_effects`]).
 pub fn combine_deff_additive(
     deff_cluster_scaled: i64,
     deff_kish_scaled: i64,
 ) -> Result<i64, MathError> {
-    if deff_cluster_scaled <= 0 || deff_kish_scaled < UNIT {
+    if deff_cluster_scaled < UNIT || deff_kish_scaled < UNIT {
         return Err(MathError::InvalidDomain("invalid component design effect"));
     }
     let total = i128::from(deff_cluster_scaled) + i128::from(deff_kish_scaled) - i128::from(UNIT);
@@ -613,14 +615,17 @@ mod tests {
         assert_eq!(total, 2_250_000);
         let prod_scaled = (i128::from(deff_cl) * i128::from(deff_k)) / i128::from(UNIT);
         assert!(i128::from(total) < prod_scaled);
-        // PSD negative-ICC fixed-cluster DEFF in (0, UNIT) combines cleanly when total > 0 (`45:192`).
+        // Sub-unit negative-ICC cluster DEFF belongs to `repulsive_effective_sample`,
+        // while `combine_deff_additive` enforces the `>= UNIT` random-effects floor.
         let neg_icc = epistemic::negative_icc_cluster_deff(4, -200_000).expect("400_000 > 0");
         assert_eq!(neg_icc, 400_000);
         let tiny_kish = kish_design_effect(&[1_000, 1_100, 1_000, 900]).expect("valid kish");
-        let combined_neg = combine_deff_additive(neg_icc, tiny_kish).expect("negative ICC additive");
-        assert!(combined_neg > 0 && combined_neg < UNIT);
         assert!(matches!(
-            combine_deff_additive(0, deff_k),
+            combine_deff_additive(neg_icc, tiny_kish),
+            Err(MathError::InvalidDomain(_))
+        ));
+        assert!(matches!(
+            combine_deff_additive(UNIT - 1, deff_k),
             Err(MathError::InvalidDomain(_))
         ));
         assert!(matches!(

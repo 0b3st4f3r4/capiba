@@ -7,13 +7,17 @@
 {{- $db := $global.database | default dict -}}
 {{- $dbBackend := $db.backend | default "sqlite" -}}
 {{- $isPg := eq $dbBackend "postgres" -}}
+{{- $redis := $global.redis | default dict -}}
+{{- $ha := $global.ha | default dict -}}
 {{- $sec := $global.secrets | default dict -}}
 {{- $litestream := $global.litestream | default dict -}}
 {{- $img := $global.image | default dict -}}
 {{- $secretName := include "capiba-api.secretName" . -}}
 {{- $dbSecretName := $db.existingSecret | default $secretName -}}
+{{- $redisSecretName := $redis.existingSecret | default $secretName -}}
 {{- $dbPath := $env.dbPath | default "/app/data/capiba_brasil.db" -}}
 {{- $identityDbPath := $env.identityDbPath | default "/app/data/capiba_identity.db" -}}
+{{- $custodyPath := $env.custodyPath | default "/app/data/capiba_custody.redb" -}}
 {{- $staticDir := $env.staticDataDir | default "/app/data/static" -}}
 {{- $anchorPath := $env.merkleAnchorPath | default "/app/data/merkle_anchors.jsonl" -}}
 {{- $persEnabled := true -}}
@@ -123,6 +127,24 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: CAPIBA_SIGNING_SEED
+            - name: CAPIBA_CUSTODY_MAC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: CAPIBA_CUSTODY_MAC_KEY
+                  optional: true
+            - name: CAPIBA_NULLIFIER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: CAPIBA_NULLIFIER_SECRET
+                  optional: true
+            - name: CAPIBA_WORM_S3_URI
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: CAPIBA_WORM_S3_URI
+                  optional: true
                   optional: true
           volumeMounts:
             - name: data
@@ -149,6 +171,9 @@ spec:
             - name: http
               containerPort: 8000
               protocol: TCP
+            - name: federation-mtls
+              containerPort: 8443
+              protocol: TCP
           env:
             - name: CAPIBA_BIND
               value: "0.0.0.0:8000"
@@ -158,10 +183,30 @@ spec:
             - name: CAPIBA_CUSTODY_BACKEND
               value: {{ ($db.custodyBackend | default "postgres") | quote }}
             {{- end }}
+            {{- if or $isPg ($ha.sharedNonceStoreBackend) }}
+            - name: CAPIBA_SHARED_NONCE_STORE
+              value: "true"
+            - name: CAPIBA_NONCE_STORE_BACKEND
+              value: {{ ($ha.sharedNonceStoreBackend | default "postgres") | quote }}
+            {{- end }}
+            {{- if or $isPg ($ha.sharedAnchorStoreBackend) }}
+            - name: CAPIBA_ANCHOR_STORE_BACKEND
+              value: {{ ($ha.sharedAnchorStoreBackend | default "postgres") | quote }}
+            {{- end }}
+            {{- if or $redis.enabled $redis.url $redis.existingSecret }}
+            - name: CAPIBA_REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $redisSecretName }}
+                  key: CAPIBA_REDIS_URL
+                  optional: true
+            {{- end }}
             - name: CAPIBA_DB_PATH
               value: {{ $dbPath | quote }}
             - name: CAPIBA_IDENTITY_DB_PATH
               value: {{ $identityDbPath | quote }}
+            - name: CAPIBA_CUSTODY_PATH
+              value: {{ $custodyPath | quote }}
             - name: CAPIBA_STATIC_DATA_DIR
               value: {{ $staticDir | quote }}
             - name: CAPIBA_WEB_DIR
@@ -229,6 +274,24 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: CAPIBA_SIGNING_SEED
+            - name: CAPIBA_CUSTODY_MAC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: CAPIBA_CUSTODY_MAC_KEY
+                  optional: true
+            - name: CAPIBA_NULLIFIER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: CAPIBA_NULLIFIER_SECRET
+                  optional: true
+            - name: CAPIBA_WORM_S3_URI
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: CAPIBA_WORM_S3_URI
+                  optional: true
             {{- if $sec.govbrClientId }}
             - name: CAPIBA_GOVBR_CLIENT_ID
               valueFrom:

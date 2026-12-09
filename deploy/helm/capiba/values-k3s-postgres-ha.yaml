@@ -1,7 +1,9 @@
 # Perfil Kubernetes/k3s High Availability com PostgreSQL gerenciado/CloudNativePG:
 # - Réplicas stateless >= 2 com RollingUpdate (maxUnavailable: 0, maxSurge: 1)
 # - PodDisruptionBudget (minAvailable: 1) e podAntiAffinity + topologySpreadConstraints
-# - CustodyLedger compartilhado em PostgreSQL (custody_ledger_kv + pg_advisory_xact_lock)
+# - Store compartilhado em PostgreSQL (e Redis opcional) para SingleUseNonceStore (custody_ledger_kv + pg_advisory_xact_lock),
+#   âncoras Merkle (ledger_checkpoints + backup WORM S3) e histórico de sessões/eventos
+# - NetworkPolicy liberando portas 8000 (API) e 8443 (mTLS federação) + 5432 (Postgres) + 6379 (Redis)
 # - Probes separados (/livez vs /readyz com dreno) e preStop (8s)
 #
 # Uso (forneça existingSecret ou global.secrets.* + global.database.{url,identityUrl}):
@@ -17,7 +19,17 @@ global:
     backend: "postgres"
     custodyBackend: "postgres"
 
+  redis:
+    enabled: true
+    url: ""
+
+  ha:
+    sharedNonceStoreBackend: "postgres"
+    sharedAnchorStoreBackend: "postgres"
+
   env:
+    custodyPath: "/app/data/capiba_custody.redb"
+    merkleAnchorPath: "/app/data/merkle_anchors.jsonl"
     hstsEnabled: "true"
     trustProxy: "true"
     allowInsecureDevSecrets: "false"
@@ -38,6 +50,7 @@ capiba-api:
     type: ClusterIP
     port: 80
     targetPort: 8000
+    federationPort: 8443
   ingress:
     enabled: true
     className: "traefik"

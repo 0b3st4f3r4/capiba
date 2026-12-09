@@ -6,13 +6,18 @@ use std::sync::Arc;
 
 use capiba_core::sha256::sha256_hex;
 use capiba_stoch::core::{
-    self as stoch_core, Axis as StochAxis, SCALE, Score as StochScore,
-    StepReading as StochStepReading, Trajectory as StochTrajectory,
+    self as stoch_core, Bounds as StochBounds, Capacity as StochCapacity,
+    ControlTape as StochControlTape, Guards as StochGuards, Instrument as StochInstrument,
+    MAX_ABS as STOCH_MAX_ABS, MissingSlot as StochMissingSlot, Params as StochParams,
+    Regime as StochRegime, SCALE, Score as StochScore, SevenReadings as StochSevenReadings,
+    State as StochState, StepReading as StochStepReading, Thresholds as StochThresholds,
+    Trajectory as StochTrajectory,
 };
 use capiba_stoch::disclosure::{BindingAxisTag, CoddStatusTag, Level1Cue, RegimeTag};
-use capiba_stoch::math::CoddValue;
+use capiba_stoch::math::epistemic::effective_sample;
 use capiba_stoch::math::governance::Bitemporal;
 use capiba_stoch::math::paraconsistent::AnnotatedEvidence;
+use capiba_stoch::math::{CoddValue, kish_design_effect};
 use capiba_store::ledger_repo::utc_now_iso;
 use capiba_store::sql_db::CivicSqlDb;
 
@@ -393,6 +398,24 @@ impl FileIcebergCatalog {
                 resolve_territory_uf(&cons_tid, &terr_meta).unwrap_or_else(|| String::from("BR"));
             let uf = normalize_consortium_uf(&direct_uf, true, &member_ufs);
             let ratio = ratio_ppm_i64(paid_c, tot_c);
+            let lpa2v_mu = ratio.unwrap_or(0);
+            let lpa2v_lambda = match ratio {
+                Some(r) if r < 750_000 => (SCALE - r).clamp(0, SCALE),
+                _ => 0,
+            };
+            let cons_cue = step_cue_for_metrics(
+                None,
+                None,
+                ratio,
+                BindingAxisTag::Governance,
+                if ratio.is_some() {
+                    CoddStatusTag::Known
+                } else {
+                    CoddStatusTag::ApplicableUnknown
+                },
+                lpa2v_mu + lpa2v_lambda > SCALE,
+                tot_c.clamp(0, STOCH_MAX_ABS),
+            );
             let epoch_sha = sha256_hex(
                 format!("{mesh_id}|{cons_tid}|{yr}|{tot_c}|{paid_c}|{cnt_c}").as_bytes(),
             );
@@ -426,11 +449,11 @@ impl FileIcebergCatalog {
                 gini_intra_ppm: None,
                 kish_deff_ppm: SCALE,
                 n_eff: cnt_c,
-                fde_u8: 1,
-                lpa2v_mu: ratio.unwrap_or(0),
-                lpa2v_lambda: 0,
+                fde_u8: if ratio.is_some() { 1 } else { 0 },
+                lpa2v_mu,
+                lpa2v_lambda,
                 flags_bitmask: 0,
-                level1_packed_byte: 0,
+                level1_packed_byte: cons_cue.pack(),
                 algedonic_global: false,
                 algedonic_interior: false,
                 algedonic_rgi_cluster: false,
@@ -706,7 +729,7 @@ fn build_territory_gold_snapshot(
         }
     }
 
-    let mut ev_lpa_by_year: BTreeMap<i32, (i64, i64)> = BTreeMap::new();
+    let mut ev_lpa_by_year: BTreeMap<i32, (i128, i128, i128)> = BTreeMap::new();
     // Conservative (worst-case) per year: min(field_delivery_ppm) prevents dilution of failed critical deliveries (`DEC-024`).
     let mut ev_by_year: BTreeMap<i32, i64> = BTreeMap::new();
     let mut max_ev_year: Option<i32> = None;
@@ -730,9 +753,12 @@ fn build_territory_gold_snapshot(
                     uf_code = cu;
                 }
             }
-            let lpa_entry = ev_lpa_by_year.entry(*valid_year).or_insert((0, 0));
-            lpa_entry.0 = lpa_entry.0.max((*favorable_ppm).clamp(0, SCALE));
-            lpa_entry.1 = lpa_entry.1.max((*unfavorable_ppm).clamp(0, SCALE));
+            // Aggregate annual LPA2v via exact integer mean instead of `(max, max)` so
+            // uncorrelated events never saturate both evidence channels artificially.
+            let lpa_entry = ev_lpa_by_year.entry(*valid_year).or_insert((0, 0, 0));
+            lpa_entry.0 += i128::from((*favorable_ppm).clamp(0, SCALE));
+            lpa_entry.1 += i128::from((*unfavorable_ppm).clamp(0, SCALE));
+            lpa_entry.2 += 1;
             if let Some(fd) = field_delivery_ppm {
                 let clamped = (*fd).clamp(0, SCALE);
                 ev_by_year
@@ -762,8 +788,17 @@ fn build_territory_gold_snapshot(
         .unwrap_or(2025);
 
     // Strict annual window (`DEC-048`): LPA2v considers only events from `latest_year`.
-    let (fav_max, unfav_max) = ev_lpa_by_year.get(&latest_year).copied().unwrap_or((0, 0));
-    let lpa = AnnotatedEvidence::new(fav_max, unfav_max)
+    let (fav_agg, unfav_agg) = ev_lpa_by_year
+        .get(&latest_year)
+        .filter(|&&(_, _, cnt)| cnt > 0)
+        .map(|&(sum_f, sum_u, cnt)| {
+            (
+                i64::try_from(sum_f / cnt).unwrap_or(0).clamp(0, SCALE),
+                i64::try_from(sum_u / cnt).unwrap_or(0).clamp(0, SCALE),
+            )
+        })
+        .unwrap_or((0, 0));
+    let lpa = AnnotatedEvidence::new(fav_agg, unfav_agg)
         .unwrap_or_else(|_| AnnotatedEvidence::new(0, 0).expect("zero LPA2v"));
     let ex_post_min = ev_by_year.get(&latest_year).copied();
 
@@ -952,16 +987,11 @@ fn build_territory_gold_snapshot(
     // decoupled from bitemporal responsibility / fiscal execution (separate orthogonal diagnosis).
     let s_gov_ppm = s_gov_base;
 
-    // Derive Level1Cue per `DEC-040(a)` (no retrospective AlgedonicHalt) and `DEC-056` (no 3->7 cloning).
-    let vital_floor_breached = s_vital_ppm.is_some_and(|v| v < 500_000);
+    // Derive Level1Cue strictly via `core::step` over live step margins (`DEC-040(a)`),
+    // never reading retrospective `diagnose` fields (`trajectory_absorbed` or `diag_view`).
     let gov_alert = s_gov_ppm.is_some_and(|v| v < 500_000) || lpa.is_overdetermined();
     let missing_any = s_epi_ppm.is_none() || s_vital_ppm.is_none() || s_gov_ppm.is_none();
 
-    let diag_axis_tag = diag_view.and_then(|d| d.binding_axis).map(|a| match a {
-        StochAxis::Vital => BindingAxisTag::Vital,
-        StochAxis::Governance => BindingAxisTag::Governance,
-        StochAxis::Epistemic => BindingAxisTag::Epistemic,
-    });
     let present_axes = [
         (BindingAxisTag::Vital, s_vital_ppm),
         (BindingAxisTag::Governance, s_gov_ppm),
@@ -973,32 +1003,11 @@ fn build_territory_gold_snapshot(
             .iter()
             .filter_map(|&(tag, v)| (v == Some(m)).then_some(tag))
             .collect();
-        if let Some(d_tag) = diag_axis_tag
-            && tied.contains(&d_tag)
-        {
-            return Some(d_tag);
-        }
         if gov_alert && tied.contains(&BindingAxisTag::Governance) {
             return Some(BindingAxisTag::Governance);
         }
         tied.into_iter().next()
     });
-
-    let binding_axis = if trajectory_absorbed {
-        BindingAxisTag::Vital
-    } else if let Some(m) = min_present
-        && (m < 750_000 || vital_floor_breached || gov_alert)
-    {
-        if gov_alert && s_gov_ppm.is_none() {
-            BindingAxisTag::Governance
-        } else {
-            min_axis.unwrap_or(BindingAxisTag::None)
-        }
-    } else if gov_alert {
-        BindingAxisTag::Governance
-    } else {
-        diag_axis_tag.unwrap_or(BindingAxisTag::None)
-    };
 
     let codd_status = if missing_any {
         CoddStatusTag::ApplicableUnknown
@@ -1006,24 +1015,19 @@ fn build_territory_gold_snapshot(
         CoddStatusTag::Known
     };
 
-    let regime_tag = if trajectory_absorbed {
-        RegimeTag::AlgedonicHalt
-    } else if missing_any {
-        RegimeTag::Quarantine
-    } else if vital_floor_breached || gov_alert {
-        RegimeTag::InwardAction
-    } else if min_present.is_some_and(|m| m < 750_000) {
-        RegimeTag::ReversibleFractionalProbe
-    } else {
-        RegimeTag::BufferedAction
-    };
-
-    let cue = Level1Cue {
-        regime: regime_tag,
-        binding_axis,
-        algedonic: trajectory_absorbed,
+    let cue = step_cue_for_metrics(
+        s_epi_ppm,
+        s_vital_ppm,
+        s_gov_ppm,
+        if gov_alert && s_gov_ppm.is_none() {
+            BindingAxisTag::Governance
+        } else {
+            min_axis.unwrap_or(BindingAxisTag::None)
+        },
         codd_status,
-    };
+        lpa.is_overdetermined(),
+        latest_reserve_brl.unwrap_or(0).clamp(0, STOCH_MAX_ABS),
+    );
 
     input_hashes.sort();
     input_hashes.dedup();
@@ -1266,9 +1270,45 @@ pub fn build_gold_regional_rollups_from_snapshots(
             let mut n_app_unk = 0_i64;
             let mut prov = false;
             let mut any_alg = false;
+            let mut pop_weights: Vec<i64> = Vec::new();
+            let mut lpa_mu_sum: i128 = 0;
+            let mut lpa_lam_sum: i128 = 0;
+            let mut lpa_cnt: i128 = 0;
+            let mut epi_min: Option<i64> = None;
+            let mut gov_min: Option<i64> = None;
             for s in leaves {
                 prov |= s.is_provisional;
                 any_alg |= s.trajectory_absorbed;
+                if let Some(pop) = s.population_n.filter(|&p| p > 0) {
+                    pop_weights.push(pop);
+                }
+                if let Some(e) = s.s_epi_ppm {
+                    epi_min = Some(epi_min.map_or(e, |cur| cur.min(e)));
+                }
+                if let Some(g) = s.s_gov_ppm {
+                    gov_min = Some(gov_min.map_or(g, |cur| cur.min(g)));
+                }
+                let (leaf_mu, leaf_lam) = if s.lpa_mu_ppm > 0 || s.lpa_lambda_ppm > 0 {
+                    (
+                        s.lpa_mu_ppm.clamp(0, SCALE),
+                        s.lpa_lambda_ppm.clamp(0, SCALE),
+                    )
+                } else if s.trajectory_absorbed {
+                    (s.s_vital_ppm.unwrap_or(0).clamp(0, SCALE), SCALE)
+                } else if let Some(v) = s.s_vital_ppm {
+                    let clamped = v.clamp(0, SCALE);
+                    let lam = if clamped < 750_000 {
+                        (SCALE - clamped).clamp(0, SCALE)
+                    } else {
+                        0
+                    };
+                    (clamped, lam)
+                } else {
+                    (0, 0)
+                };
+                lpa_mu_sum += i128::from(leaf_mu);
+                lpa_lam_sum += i128::from(leaf_lam);
+                lpa_cnt += 1;
                 if let Some(v) = s.s_vital_ppm {
                     n_known += 1;
                     let w = i128::from(s.population_n.unwrap_or(1).max(1));
@@ -1349,13 +1389,98 @@ pub fn build_gold_regional_rollups_from_snapshots(
                 best_child_id: max_entry.map(|x| x.0.to_owned()),
                 intra_regional_leontief_floor_ppm: min_entry.map(|x| x.1),
                 gini_intra_ppm: None,
-                kish_deff_ppm: SCALE,
-                n_eff: n_known,
-                fde_u8: 1,
-                lpa2v_mu: ratio.unwrap_or(0),
-                lpa2v_lambda: 0,
+                kish_deff_ppm: if pop_weights.is_empty() {
+                    SCALE
+                } else {
+                    kish_design_effect(&pop_weights).unwrap_or(SCALE)
+                },
+                n_eff: {
+                    let deff = if pop_weights.is_empty() {
+                        SCALE
+                    } else {
+                        kish_design_effect(&pop_weights).unwrap_or(SCALE)
+                    };
+                    effective_sample(n_known.max(0), deff).unwrap_or(n_known.max(0))
+                },
+                fde_u8: {
+                    let overdetermined = if lpa_cnt > 0 {
+                        let mu_avg = i64::try_from(lpa_mu_sum / lpa_cnt).unwrap_or(0).clamp(0, SCALE);
+                        let lam_avg = i64::try_from(lpa_lam_sum / lpa_cnt).unwrap_or(0).clamp(0, SCALE);
+                        mu_avg + lam_avg > SCALE
+                    } else {
+                        false
+                    };
+                    if overdetermined || (any_alg && n_known > 0) {
+                        3
+                    } else if n_known == 0 && !(is_cons && ratio.is_some()) {
+                        0
+                    } else {
+                        1
+                    }
+                },
+                lpa2v_mu: if lpa_cnt > 0 {
+                    i64::try_from(lpa_mu_sum / lpa_cnt).unwrap_or(0).clamp(0, SCALE)
+                } else {
+                    ratio.unwrap_or(0)
+                },
+                lpa2v_lambda: if lpa_cnt > 0 {
+                    i64::try_from(lpa_lam_sum / lpa_cnt).unwrap_or(0).clamp(0, SCALE)
+                } else {
+                    match ratio {
+                        Some(r) if r < 750_000 => (SCALE - r).clamp(0, SCALE),
+                        _ => 0,
+                    }
+                },
                 flags_bitmask: if prov { 8 } else { 0 },
-                level1_packed_byte: 0,
+                level1_packed_byte: {
+                    let rollup_codd = if n_total == 0 && !(is_cons && cons_cnt > 0) {
+                        CoddStatusTag::NotAskable
+                    } else if coverage_ppm >= 800_000 {
+                        CoddStatusTag::Known
+                    } else {
+                        CoddStatusTag::ApplicableUnknown
+                    };
+                    let lpa_mu_eff = if lpa_cnt > 0 {
+                        i64::try_from(lpa_mu_sum / lpa_cnt).unwrap_or(0).clamp(0, SCALE)
+                    } else {
+                        ratio.unwrap_or(0)
+                    };
+                    let lpa_lam_eff = if lpa_cnt > 0 {
+                        i64::try_from(lpa_lam_sum / lpa_cnt).unwrap_or(0).clamp(0, SCALE)
+                    } else {
+                        match ratio {
+                            Some(r) if r < 750_000 => (SCALE - r).clamp(0, SCALE),
+                            _ => 0,
+                        }
+                    };
+                    let lpa_over = lpa_mu_eff + lpa_lam_eff > SCALE;
+                    let vital_coord = min_entry.map(|x| x.1).or_else(|| (!is_cons).then_some(ratio).flatten());
+                    let gov_coord = if is_cons && leaves.is_empty() {
+                        ratio
+                    } else {
+                        gov_min
+                    };
+                    let epi_coord = if rollup_codd == CoddStatusTag::Known {
+                        epi_min.or(Some(coverage_ppm))
+                    } else {
+                        None
+                    };
+                    let axis_hint = if is_cons && leaves.is_empty() {
+                        BindingAxisTag::Governance
+                    } else {
+                        BindingAxisTag::Vital
+                    };
+                    step_cue_for_metrics(
+                        epi_coord,
+                        vital_coord,
+                        gov_coord,
+                        axis_hint,
+                        rollup_codd,
+                        lpa_over,
+                        0,
+                    )
+                    .pack()
+                },
                 algedonic_global: any_alg,
                 algedonic_interior: min_entry.is_some_and(|x| x.1 < 750_000),
                 algedonic_rgi_cluster: false,
@@ -1373,4 +1498,91 @@ pub fn build_gold_regional_rollups_from_snapshots(
         }
     }
     out
+}
+
+/// Maps live step coordinates through [`capiba_stoch::core::step`] into an 8-bit [`Level1Cue`]
+/// without consulting retrospective [`capiba_stoch::core::diagnose`] folds.
+fn step_cue_for_metrics(
+    s_epi_ppm: Option<i64>,
+    s_vital_ppm: Option<i64>,
+    s_gov_ppm: Option<i64>,
+    default_binding_axis: BindingAxisTag,
+    codd_status: CoddStatusTag,
+    lpa_overdetermined: bool,
+    reserve: i64,
+) -> Level1Cue {
+    let missing_any = s_epi_ppm.is_none() || s_vital_ppm.is_none() || s_gov_ppm.is_none();
+    let vital_floor_breached = s_vital_ppm.is_some_and(|v| v < 500_000);
+    let gov_alert = s_gov_ppm.is_some_and(|v| v < 500_000) || lpa_overdetermined;
+
+    let instrument = if missing_any {
+        let slot = if s_epi_ppm.is_none() {
+            StochMissingSlot::new(3).unwrap_or(StochMissingSlot::T1)
+        } else if s_vital_ppm.is_none() {
+            StochMissingSlot::T5
+        } else {
+            StochMissingSlot::new(6).unwrap_or(StochMissingSlot::T1)
+        };
+        StochInstrument::Incomplete(slot)
+    } else {
+        let e = s_epi_ppm.unwrap_or(0).clamp(0, SCALE);
+        let v = s_vital_ppm.unwrap_or(0).clamp(0, SCALE);
+        let g = s_gov_ppm.unwrap_or(0).clamp(0, SCALE);
+        StochInstrument::Sealed(StochSevenReadings::new([e, e, e, v, v, g, g]))
+    };
+
+    let present = [s_epi_ppm, s_vital_ppm, s_gov_ppm];
+    let min_present = present
+        .into_iter()
+        .flatten()
+        .map(|v| v.clamp(0, SCALE))
+        .min();
+    let max_present = present
+        .into_iter()
+        .flatten()
+        .map(|v| v.clamp(0, SCALE))
+        .max();
+    let l = min_present.unwrap_or(0);
+    let u = max_present.unwrap_or(l).max(l);
+
+    let state = StochState::seal(
+        StochControlTape::Attested,
+        StochBounds::new(l, u, 1, 0),
+        StochCapacity::new(750_000, 0, reserve.clamp(0, STOCH_MAX_ABS)),
+        StochGuards::new(instrument),
+        StochParams::new(
+            1,
+            1,
+            true,
+            vital_floor_breached,
+            gov_alert,
+            false,
+            StochThresholds::new(500_000, 250_000),
+        ),
+    );
+    let regime = state
+        .and_then(|s| stoch_core::step(&s))
+        .unwrap_or(StochRegime::Quarantine {
+            missing: StochMissingSlot::T1,
+        });
+    let regime_tag = RegimeTag::from_regime(&regime);
+    let algedonic = matches!(regime_tag, RegimeTag::AlgedonicHalt);
+    let binding_axis = if matches!(
+        regime_tag,
+        RegimeTag::Quarantine | RegimeTag::InwardAction | RegimeTag::ReversibleFractionalProbe
+    ) || min_present.is_some_and(|m| m < 750_000)
+        || vital_floor_breached
+        || gov_alert
+    {
+        default_binding_axis
+    } else {
+        BindingAxisTag::None
+    };
+
+    Level1Cue {
+        regime: regime_tag,
+        binding_axis,
+        algedonic,
+        codd_status,
+    }
 }

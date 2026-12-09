@@ -5,6 +5,9 @@
 #   - CAPIBA_LITESTREAM_AGE_RECIPIENT (chave pública `age1...`)
 #   - CAPIBA_LITESTREAM_AGE_IDENTITY (chave privada `AGE-SECRET-KEY-1...`, injetada via Secret)
 #   - LITESTREAM_ACCESS_KEY_ID / LITESTREAM_SECRET_ACCESS_KEY
+#
+# Artefatos de custódia e ancoragem (`capiba_custody.redb`, `merkle_anchors.jsonl`) seguem a mesma
+# política zero-knowledge (`age` + S3 Object Lock WORM) via `deploy/worm-backup.yml` e `deploy/entrypoint.sh`.
 
 dbs:
   - path: ${CAPIBA_DB_PATH}

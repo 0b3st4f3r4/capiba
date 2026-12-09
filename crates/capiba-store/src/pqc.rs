@@ -53,11 +53,29 @@ pub struct PqcKeyEpoch {
     pub registered_at: String,
 }
 
+/// Coalesces append-only `PqcKeyEpoch` entries by `key_fingerprint_sha256`, keeping the latest
+/// metadata (such as updated `valid_until_seq` when an epoch is closed upon rotation).
+#[must_use]
+pub fn coalesce_pqc_key_epochs(epochs: &[PqcKeyEpoch]) -> Vec<&PqcKeyEpoch> {
+    let mut latest_by_fp: Vec<&PqcKeyEpoch> = Vec::with_capacity(epochs.len());
+    for epoch in epochs {
+        if let Some(slot) = latest_by_fp
+            .iter_mut()
+            .find(|existing| existing.public_key.key_fingerprint_sha256 == epoch.public_key.key_fingerprint_sha256)
+        {
+            *slot = epoch;
+        } else {
+            latest_by_fp.push(epoch);
+        }
+    }
+    latest_by_fp
+}
+
 /// Resolves the most recently registered key epoch whose sequence interval covers `seq`.
 #[must_use]
 pub fn resolve_pqc_key_for_seq(epochs: &[PqcKeyEpoch], seq: i64) -> Option<&HybridPublicKeyInfo> {
-    epochs
-        .iter()
+    coalesce_pqc_key_epochs(epochs)
+        .into_iter()
         .rev()
         .find(|e| e.valid_from_seq <= seq && e.valid_until_seq.is_none_or(|until| seq <= until))
         .map(|e| &e.public_key)
@@ -76,11 +94,26 @@ pub fn verify_with_key_epochs(
     if active_kp.verify(message, envelope) {
         return true;
     }
-    epochs
-        .iter()
+    coalesce_pqc_key_epochs(epochs)
+        .into_iter()
         .rev()
         .filter(|e| e.valid_from_seq <= seq && e.valid_until_seq.is_none_or(|until| seq <= until))
         .any(|e| verify_with_public_key(&e.public_key, message, envelope))
+}
+
+/// Derives the 32-byte `CustodyLedger` HMAC-SHA256 key strictly decoupled from `CAPIBA_SIGNING_SEED`
+/// whenever `independent_secret` (`CAPIBA_CUSTODY_MAC_KEY`) is configured. In dev/test without an
+/// independent secret, uses an explicit dev-only domain so PQC key rotation never shares domains.
+#[must_use]
+pub fn derive_custody_mac_key(
+    independent_secret: Option<&[u8]>,
+    dev_fallback_seed: &str,
+) -> [u8; 32] {
+    if let Some(secret) = independent_secret.filter(|s| !s.is_empty()) {
+        hmac_sha256(secret, b"capiba:custody-mac-key:v2")
+    } else {
+        hmac_sha256(dev_fallback_seed.as_bytes(), b"capiba:custody-hmac:v1")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,7 +192,7 @@ impl HybridKeypair {
     /// Derives a deterministic, zero-PII cryptographic nullifier scoped to `(account_id, action_scope)`,
     /// preventing multiple votes/corroborations/S3* attestations by the same CPF via distinct ephemeral passes.
     pub fn derive_action_nullifier(&self, account_id: &str, action_scope: &str) -> String {
-        derive_action_nullifier_with_secret(&self.ed_sk.to_bytes(), account_id, action_scope)
+        self.derive_action_nullifier_with_pepper(None, account_id, action_scope)
     }
 
     pub fn derive_action_nullifier_with_pepper(
@@ -172,8 +205,10 @@ impl HybridKeypair {
             return derive_action_nullifier_with_secret(p, account_id, action_scope);
         }
         let mut ed_bytes = self.ed_sk.to_bytes();
-        let out = derive_action_nullifier_with_secret(&ed_bytes, account_id, action_scope);
+        let mut dev_secret = hmac_sha256(&ed_bytes, b"capiba:dev-only:nullifier-ed-fallback:v1");
+        let out = derive_action_nullifier_with_secret(&dev_secret, account_id, action_scope);
         ed_bytes.zeroize();
+        dev_secret.zeroize();
         out
     }
 
@@ -193,13 +228,15 @@ impl HybridKeypair {
             );
         }
         let mut ed_bytes = self.ed_sk.to_bytes();
+        let mut dev_secret = hmac_sha256(&ed_bytes, b"capiba:dev-only:nullifier-ed-fallback:v1");
         let out = seal_account_handle_with_secret(
-            &ed_bytes,
+            &dev_secret,
             account_id,
             territory_id,
             ephemeral_pubkey_hex,
         );
         ed_bytes.zeroize();
+        dev_secret.zeroize();
         out
     }
 
@@ -219,13 +256,15 @@ impl HybridKeypair {
             );
         }
         let mut ed_bytes = self.ed_sk.to_bytes();
+        let mut dev_secret = hmac_sha256(&ed_bytes, b"capiba:dev-only:nullifier-ed-fallback:v1");
         let out = unseal_account_handle_with_secret(
-            &ed_bytes,
+            &dev_secret,
             sealed,
             territory_id,
             ephemeral_pubkey_hex,
         );
         ed_bytes.zeroize();
+        dev_secret.zeroize();
         out
     }
 }
@@ -404,6 +443,45 @@ pub fn verify_ed25519_strict_hex(pubkey_hex: &str, message: &[u8], sig_hex: &str
     };
     let sig = EdSig::from_bytes(&sig_arr);
     vk.verify_strict(message, &sig).is_ok()
+}
+
+/// Verifies that `pubkey_hex` encodes a valid 32-byte Ed25519 public key point and `sig_hex`
+/// encodes a 64-byte non-malleable Ed25519 signature (`S < L`).
+#[must_use]
+pub fn is_valid_ed25519_pubkey_and_sig_format(pubkey_hex: &str, sig_hex: &str) -> bool {
+    let Ok(pk_vec) = hex::decode(pubkey_hex.trim()) else {
+        return false;
+    };
+    let Ok(pk_arr): Result<[u8; 32], _> = pk_vec.try_into() else {
+        return false;
+    };
+    if EdVerifyingKey::from_bytes(&pk_arr).is_err() {
+        return false;
+    }
+
+    let Ok(sig_vec) = hex::decode(sig_hex.trim()) else {
+        return false;
+    };
+    let Ok(sig_arr): Result<[u8; 64], _> = sig_vec.try_into() else {
+        return false;
+    };
+    // Ed25519 group order L in little-endian bytes
+    const L: [u8; 32] = [
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+        0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    ];
+    let s = &sig_arr[32..64];
+    for i in (0..32).rev() {
+        if s[i] < L[i] {
+            return true;
+        }
+        if s[i] > L[i] {
+            return false;
+        }
+    }
+    false
 }
 
 /// Derives a deterministic CPF lookup hash with Argon2id (OWASP m=19456, t=2, p=1)
@@ -610,5 +688,58 @@ mod tests {
         assert!(verify_with_key_epochs(&kp2, &epochs, 10, msg, &sig_kp1));
         assert!(!verify_with_key_epochs(&kp2, &epochs, 20, msg, &sig_kp1));
         assert!(!verify_with_key_epochs(&kp2, &epochs, 10, msg, &sig_rogue));
+    }
+
+    #[test]
+    fn custody_mac_key_is_decoupled_from_signing_seed_and_coalesces_closed_epochs() {
+        let mac_a = derive_custody_mac_key(Some(b"independent-custody-mac-secret"), "seed-v1");
+        let mac_b = derive_custody_mac_key(Some(b"independent-custody-mac-secret"), "seed-v2");
+        assert_eq!(mac_a, mac_b, "custody MAC must survive PQC signing seed rotation");
+        assert_ne!(
+            mac_a,
+            derive_custody_mac_key(None, "independent-custody-mac-secret"),
+            "independent custody MAC domain must differ from dev fallback domain"
+        );
+
+        let kp1 = HybridKeypair::from_seed_material("coalesce-seed-1").expect("kp1");
+        let kp2 = HybridKeypair::from_seed_material("coalesce-seed-2").expect("kp2");
+        let msg = b"checkpoint|1|10|root|hash|ts";
+        let sig1 = kp1.sign(msg).expect("sig1");
+
+        // Simulate append-only ledger: epoch 1 opened without valid_until_seq, then closed at 15.
+        let epochs = vec![
+            PqcKeyEpoch {
+                epoch_id: String::from("epoch-1"),
+                valid_from_seq: 1,
+                valid_until_seq: None,
+                public_key: kp1.public_key_info(),
+                rotated_from_fingerprint: None,
+                reason: Some(String::from("initial")),
+                registered_at: String::from("2026-01-01T00:00:00Z"),
+            },
+            PqcKeyEpoch {
+                epoch_id: String::from("epoch-1"),
+                valid_from_seq: 1,
+                valid_until_seq: Some(15),
+                public_key: kp1.public_key_info(),
+                rotated_from_fingerprint: None,
+                reason: Some(String::from("closed_on_rotation")),
+                registered_at: String::from("2026-06-01T00:00:00Z"),
+            },
+            PqcKeyEpoch {
+                epoch_id: String::from("epoch-2"),
+                valid_from_seq: 16,
+                valid_until_seq: None,
+                public_key: kp2.public_key_info(),
+                rotated_from_fingerprint: Some(kp1.public_key_info().key_fingerprint_sha256),
+                reason: Some(String::from("rotated")),
+                registered_at: String::from("2026-06-01T00:00:00Z"),
+            },
+        ];
+        assert!(verify_with_key_epochs(&kp2, &epochs, 10, msg, &sig1));
+        assert!(
+            !verify_with_key_epochs(&kp2, &epochs, 20, msg, &sig1),
+            "closed epoch must not verify signatures at seq > valid_until_seq"
+        );
     }
 }

@@ -16,6 +16,8 @@ spec:
     - ports:
         - protocol: TCP
           port: 8000
+        - protocol: TCP
+          port: 8443
   egress:
     - ports:
         - protocol: UDP
@@ -28,6 +30,15 @@ spec:
     - ports:
         - protocol: TCP
           port: 5432
+    - ports:
+        - protocol: TCP
+          port: 6379
+    - ports:
+        - protocol: TCP
+          port: 8000
+    - ports:
+        - protocol: TCP
+          port: 8443
     {{- with .Values.networkPolicy.extraEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

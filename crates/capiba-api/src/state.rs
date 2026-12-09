@@ -34,10 +34,16 @@ use capiba_store::db::{
 };
 use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
+use capiba_store::ledger_repo::{
+    list_pqc_key_epochs_db, record_pqc_key_epoch_tx, utc_now_iso,
+};
 use capiba_store::ports::{CivicOltpStore, IdentityVaultStore, OutboxSignerContext};
 #[cfg(feature = "postgres")]
 use capiba_store::postgres_adapter::{PostgresCivicStore, PostgresIdentityStore};
-use capiba_store::pqc::{HYBRID_SIGNATURE_SCHEME, HybridKeypair, HybridPublicKeyInfo};
+use capiba_store::pqc::{
+    HYBRID_SIGNATURE_SCHEME, HybridKeypair, HybridPublicKeyInfo, PqcKeyEpoch,
+    coalesce_pqc_key_epochs, derive_custody_mac_key,
+};
 use capiba_store::sql_db::CivicSqlDb;
 #[cfg(feature = "sqlite")]
 use capiba_store::sqlite_adapter::{SqliteCivicStore, SqliteIdentityStore};
@@ -157,6 +163,15 @@ pub fn parse_trusted_idp_pubkeys(raw: &str) -> StoreResult<Vec<HybridPublicKeyIn
 pub const DEFAULT_DEV_SALT: &str = "capiba-dev-salt-brasil-v1";
 pub const DEFAULT_DEV_IDENTITY_PEPPER: &str = "capiba-dev-identity-pepper-brasil-v1";
 pub const DEFAULT_DEV_SIGNING_SEED: &str = "capiba-dev-pqc-signing-seed-brasil-v1";
+
+fn is_weak_or_placeholder_secret(val: &str, default_val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.len() < 16 || trimmed == default_val {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("change-me") || lower.contains("replace-with")
+}
 
 #[derive(Clone)]
 pub struct SearchConfig {
@@ -460,6 +475,16 @@ impl FederationRuntime {
     /// Opens or reuses the process-shared `FederationRuntime` for `custody_path`,
     /// avoiding exclusive `redb` lock contention across `AppState` instances.
     pub fn open_shared(custody_path: &Path, signing_seed: &str) -> StoreResult<Arc<Mutex<Self>>> {
+        Self::open_shared_with_mac_key(custody_path, signing_seed, None)
+    }
+
+    /// Opens or reuses the process-shared `FederationRuntime` using an explicit
+    /// `CAPIBA_CUSTODY_MAC_KEY` decoupled from `CAPIBA_SIGNING_SEED` when provided.
+    pub fn open_shared_with_mac_key(
+        custody_path: &Path,
+        signing_seed: &str,
+        custody_mac_secret: Option<&str>,
+    ) -> StoreResult<Arc<Mutex<Self>>> {
         let key = normalize_custody_path(custody_path);
         let mut registry = federation_registry()
             .lock()
@@ -469,13 +494,26 @@ impl FederationRuntime {
             return Ok(existing);
         }
 
-        let runtime = Arc::new(Mutex::new(Self::open(custody_path, signing_seed)?));
+        let runtime = Arc::new(Mutex::new(Self::open_with_mac_key(
+            custody_path,
+            signing_seed,
+            custody_mac_secret,
+        )?));
         registry.insert(key, Arc::downgrade(&runtime));
         Ok(runtime)
     }
 
     /// Opens a `FederationRuntime` over local `redb` storage at `custody_path`.
     pub fn open(custody_path: &Path, signing_seed: &str) -> StoreResult<Self> {
+        Self::open_with_mac_key(custody_path, signing_seed, None)
+    }
+
+    /// Opens a `FederationRuntime` over local `redb` storage with an optional independent MAC key.
+    pub fn open_with_mac_key(
+        custody_path: &Path,
+        signing_seed: &str,
+        custody_mac_secret: Option<&str>,
+    ) -> StoreResult<Self> {
         if let Some(parent) = custody_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -487,7 +525,7 @@ impl FederationRuntime {
             capiba_federation::RedbCustodyBackend::open(custody_path)
                 .map_err(|e| StoreError::Crypto(format!("Falha ao abrir RedbCustodyBackend: {e}")))?,
         );
-        Self::open_with_backend(backend, signing_seed)
+        Self::open_with_backend_and_mac_key(backend, signing_seed, custody_mac_secret)
     }
 
     /// Opens a `FederationRuntime` over any pluggable [`CustodyKvBackend`] (`redb`, PostgreSQL, etc.).
@@ -495,7 +533,26 @@ impl FederationRuntime {
         backend: Arc<dyn CustodyKvBackend>,
         signing_seed: &str,
     ) -> StoreResult<Self> {
-        let custody_mac_key = hmac_sha256(signing_seed.as_bytes(), b"capiba:custody-hmac:v1");
+        Self::open_with_backend_and_mac_key(backend, signing_seed, None)
+    }
+
+    /// Opens a `FederationRuntime` over any pluggable [`CustodyKvBackend`] using an independent
+    /// `CAPIBA_CUSTODY_MAC_KEY` when provided, or a segregated dev/test fallback with explicit warning.
+    pub fn open_with_backend_and_mac_key(
+        backend: Arc<dyn CustodyKvBackend>,
+        signing_seed: &str,
+        custody_mac_secret: Option<&str>,
+    ) -> StoreResult<Self> {
+        let clean_mac_secret = custody_mac_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if clean_mac_secret.is_none() {
+            tracing::warn!(
+                "CAPIBA_CUSTODY_MAC_KEY ausente; usando derivação segregada apenas dev/test — configure CAPIBA_CUSTODY_MAC_KEY independente em produção para rotacionar CAPIBA_SIGNING_SEED sem invalidar a custódia."
+            );
+        }
+        let custody_mac_key =
+            derive_custody_mac_key(clean_mac_secret.map(str::as_bytes), signing_seed);
         let ed_seed = hmac_sha256(signing_seed.as_bytes(), b"capiba:ed25519:v1");
         let pqc_seed = hmac_sha256(signing_seed.as_bytes(), b"capiba:ml-dsa-65:v1");
 
@@ -682,6 +739,7 @@ pub struct AppStateInner {
     pub salt: String,
     pub identity_pepper: String,
     pub nullifier_secret: Option<String>,
+    pub custody_mac_key_independent: bool,
     pub operator_public_keys_hex: Vec<String>,
     pub trusted_idp_pubkeys: Vec<HybridPublicKeyInfo>,
     pub keypair: Arc<HybridKeypair>,
@@ -787,10 +845,85 @@ impl AppState {
             .map(|raw| parse_trusted_idp_pubkeys(&raw))
             .transpose()?
             .unwrap_or_default();
-        let nullifier_secret = env
+        let custody_mac_secret = env
+            .get("CAPIBA_CUSTODY_MAC_KEY")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let nullifier_secret_raw = env
             .get("CAPIBA_NULLIFIER_SECRET")
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+
+        if custody_mac_secret.as_deref() == Some(signing_seed.trim()) {
+            return Err(StoreError::Auth {
+                status: 500,
+                message: String::from(
+                    "CAPIBA_CUSTODY_MAC_KEY não pode ser idêntica a CAPIBA_SIGNING_SEED.",
+                ),
+            });
+        }
+        if nullifier_secret_raw.as_deref() == Some(signing_seed.trim()) {
+            return Err(StoreError::Auth {
+                status: 500,
+                message: String::from(
+                    "CAPIBA_NULLIFIER_SECRET não pode ser idêntico a CAPIBA_SIGNING_SEED.",
+                ),
+            });
+        }
+        if custody_mac_secret.is_some() && custody_mac_secret == nullifier_secret_raw {
+            return Err(StoreError::Auth {
+                status: 500,
+                message: String::from(
+                    "CAPIBA_CUSTODY_MAC_KEY e CAPIBA_NULLIFIER_SECRET devem ser chaves distintas.",
+                ),
+            });
+        }
+
+        let allow_insecure_dev = env.get_bool("CAPIBA_ALLOW_INSECURE_DEV_SECRETS", false);
+        let strict_prod_explicit = env.get("CAPIBA_ALLOW_INSECURE_DEV_SECRETS").is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        });
+        let bind_non_loopback = env
+            .get("CAPIBA_BIND")
+            .is_some_and(|b| !is_loopback_bind(&b));
+        let exposed_via_proxy_or_hsts =
+            env.get_bool("CAPIBA_TRUST_PROXY", false) || env.get_bool("CAPIBA_HSTS_ENABLED", false);
+        let prod_key_separation_required =
+            !allow_insecure_dev && (strict_prod_explicit || (bind_non_loopback && exposed_via_proxy_or_hsts));
+
+        if prod_key_separation_required {
+            let mut key_problems: Vec<&'static str> = Vec::new();
+            match custody_mac_secret.as_deref() {
+                Some(v) if !is_weak_or_placeholder_secret(v, DEFAULT_DEV_SIGNING_SEED) => {}
+                _ => key_problems.push("CAPIBA_CUSTODY_MAC_KEY"),
+            }
+            match nullifier_secret_raw.as_deref() {
+                Some(v) if !is_weak_or_placeholder_secret(v, DEFAULT_DEV_SIGNING_SEED) => {}
+                _ => key_problems.push("CAPIBA_NULLIFIER_SECRET"),
+            }
+            if !key_problems.is_empty() {
+                return Err(StoreError::Auth {
+                    status: 500,
+                    message: format!(
+                        "Desacoplamento estrito de chaves em produção exige variáveis independentes fortes (>= 16 caracteres, distintas de CAPIBA_SIGNING_SEED): {}.",
+                        key_problems.join(", ")
+                    ),
+                });
+            }
+        }
+
+        let nullifier_secret = match nullifier_secret_raw {
+            Some(s) => Some(s),
+            None => {
+                tracing::warn!(
+                    "CAPIBA_NULLIFIER_SECRET ausente; usando derivação segregada apenas dev/test — configure CAPIBA_NULLIFIER_SECRET independente em produção para rotacionar CAPIBA_SIGNING_SEED sem alterar nulificadores."
+                );
+                None
+            }
+        };
         let mtls = MtlsConfig::from_env_source(env);
         let federation_client = FederationClientConfig::from_env_source(env)?;
 
@@ -911,6 +1044,7 @@ impl AppState {
             salt,
             identity_pepper,
             &signing_seed,
+            custody_mac_secret.as_deref(),
             role,
             !use_postgres,
             custody_override,
@@ -995,6 +1129,27 @@ impl AppState {
         state.email = EmailConfig::from_env_source(env);
         state.govbr = GovBrConfig::from_env_source(env);
         state.runtime_flags = AppRuntimeFlags::from_env_source(env);
+
+        let previous_signing_seeds: Vec<String> = env
+            .get("CAPIBA_PREVIOUS_SIGNING_SEEDS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let auto_register_epoch = env.get_bool("CAPIBA_AUTO_REGISTER_PQC_EPOCH", false);
+        let rotation_reason = env
+            .get("CAPIBA_PQC_KEY_ROTATION_REASON")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if !role.is_read_replica() && (!previous_signing_seeds.is_empty() || auto_register_epoch) {
+            state.reconcile_pqc_key_epochs_sync(
+                &previous_signing_seeds,
+                rotation_reason.as_deref(),
+            )?;
+        }
         Ok(state)
     }
 
@@ -1089,6 +1244,7 @@ impl AppState {
             salt,
             identity_pepper,
             signing_seed,
+            None,
             role,
             true,
             None,
@@ -1108,6 +1264,7 @@ impl AppState {
         salt: String,
         identity_pepper: String,
         signing_seed: &str,
+        custody_mac_secret: Option<&str>,
         role: NodeRole,
         open_sqlite: bool,
         custody_override: Option<Arc<dyn CustodyKvBackend>>,
@@ -1147,10 +1304,14 @@ impl AppState {
             "capiba-node-{}",
             &keypair.public_key_info().key_fingerprint_sha256[..12]
         );
+        let custody_mac_key_independent = custody_mac_secret
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         let federation = if let Some(backend) = custody_override {
-            Arc::new(Mutex::new(FederationRuntime::open_with_backend(
+            Arc::new(Mutex::new(FederationRuntime::open_with_backend_and_mac_key(
                 backend,
                 signing_seed,
+                custody_mac_secret,
             )?))
         } else if use_sqlite_sql_custody {
             #[cfg(feature = "sqlite")]
@@ -1161,9 +1322,10 @@ impl AppState {
                     CivicSqlDb::open_sqlite(&db_path)?
                 };
                 let backend = Arc::new(SqlCustodyBackend::new(sql_db)?);
-                Arc::new(Mutex::new(FederationRuntime::open_with_backend(
+                Arc::new(Mutex::new(FederationRuntime::open_with_backend_and_mac_key(
                     backend,
                     signing_seed,
+                    custody_mac_secret,
                 )?))
             }
             #[cfg(not(feature = "sqlite"))]
@@ -1173,7 +1335,11 @@ impl AppState {
                 )));
             }
         } else {
-            FederationRuntime::open_shared(&custody_path, signing_seed)?
+            FederationRuntime::open_shared_with_mac_key(
+                &custody_path,
+                signing_seed,
+                custody_mac_secret,
+            )?
         };
         let (metrics, custody_ledger) = {
             let rt = federation
@@ -1231,6 +1397,7 @@ impl AppState {
             salt,
             identity_pepper,
             nullifier_secret: None,
+            custody_mac_key_independent,
             operator_public_keys_hex: Vec::new(),
             trusted_idp_pubkeys: Vec::new(),
             keypair,
@@ -1400,6 +1567,233 @@ impl AppState {
             ),
         })
     }
+
+    /// Reconciles historical (`CAPIBA_PREVIOUS_SIGNING_SEEDS`) and active PQC key epochs
+    /// into `audit_ledger` idempotently on writable nodes, closing superseded open epochs.
+    pub fn reconcile_pqc_key_epochs_sync(
+        &self,
+        previous_signing_seeds: &[String],
+        rotation_reason: Option<&str>,
+    ) -> StoreResult<Vec<PqcKeyEpoch>> {
+        if self.role.is_read_replica() {
+            return Ok(Vec::new());
+        }
+        let db = self.civic_sql_db()?;
+        let active_kp = Arc::clone(&self.keypair);
+        let active_fp = active_kp.public_key_info().key_fingerprint_sha256;
+        let prev_kps: Vec<HybridKeypair> = previous_signing_seeds
+            .iter()
+            .map(|seed| HybridKeypair::from_seed_material(seed))
+            .collect::<StoreResult<Vec<_>>>()?;
+        let reason_owned = rotation_reason.map(str::to_owned);
+
+        db.in_transaction(|tx| {
+            let existing = list_pqc_key_epochs_db(tx)?;
+            let coalesced = coalesce_pqc_key_epochs(&existing);
+            let max_ledger_seq: i64 = tx
+                .query_opt("SELECT COALESCE(MAX(seq), 0) FROM audit_ledger", &[])?
+                .and_then(|r| r.get_opt_i64(0).ok().flatten())
+                .unwrap_or(0);
+            let max_cp_seq: i64 = tx
+                .query_opt("SELECT COALESCE(MAX(seq_end), 0) FROM ledger_checkpoints", &[])?
+                .and_then(|r| r.get_opt_i64(0).ok().flatten())
+                .unwrap_or(0);
+            let close_seq = max_cp_seq.max(max_ledger_seq).max(1);
+
+            let mut last_prev_fp: Option<String> = None;
+            let mut recorded = Vec::new();
+            for prev_kp in &prev_kps {
+                let fp = prev_kp.public_key_info().key_fingerprint_sha256;
+                if fp == active_fp {
+                    continue;
+                }
+                last_prev_fp = Some(fp.clone());
+                let already_covered = coalesced
+                    .iter()
+                    .any(|e| e.public_key.key_fingerprint_sha256 == fp);
+                if !already_covered {
+                    let ep = record_pqc_key_epoch_tx(
+                        tx,
+                        prev_kp,
+                        1,
+                        Some(close_seq),
+                        None,
+                        Some("historical_previous_signing_seed"),
+                        None,
+                    )?;
+                    recorded.push(ep);
+                }
+            }
+
+            let active_already_open = coalesced.iter().any(|e| {
+                e.public_key.key_fingerprint_sha256 == active_fp && e.valid_until_seq.is_none()
+            });
+            if !active_already_open {
+                let now_ts = utc_now_iso();
+                let mut rotated_from = last_prev_fp;
+                let mut current_seq = max_ledger_seq;
+                for old_ep in coalesced {
+                    if old_ep.public_key.key_fingerprint_sha256 != active_fp
+                        && old_ep.valid_until_seq.is_none()
+                    {
+                        rotated_from = Some(old_ep.public_key.key_fingerprint_sha256.clone());
+                        let mut closed = old_ep.clone();
+                        closed.valid_until_seq = Some(current_seq.max(old_ep.valid_from_seq));
+                        closed.reason = Some(String::from("superseded_by_pqc_rotation"));
+                        closed.registered_at = now_ts.clone();
+                        let payload = serde_json::to_value(&closed).map_err(|e| {
+                            StoreError::Crypto(format!("Erro ao serializar PqcKeyEpoch: {e}"))
+                        })?;
+                        let entry = capiba_store::ledger_repo::append_event_tx(
+                            tx,
+                            capiba_store::pqc::PQC_KEY_EPOCH_EVENT_TYPE,
+                            &closed.epoch_id,
+                            &payload,
+                            Some(&now_ts),
+                        )?;
+                        current_seq = entry.seq;
+                        recorded.push(closed);
+                    }
+                }
+                let valid_from = if existing.is_empty() && current_seq == 0 {
+                    1
+                } else {
+                    current_seq + 1
+                };
+                let ep = record_pqc_key_epoch_tx(
+                    tx,
+                    &active_kp,
+                    valid_from,
+                    None,
+                    rotated_from.as_deref(),
+                    reason_owned.as_deref().or(Some("active_pqc_epoch")),
+                    None,
+                )?;
+                recorded.push(ep);
+            }
+            Ok(recorded)
+        })
+    }
+
+    /// Idempotently ensures the active `self.keypair` has an open [`PqcKeyEpoch`] registered in
+    /// `audit_ledger` via [`CivicOltpStore::register_pqc_key_epoch`].
+    pub async fn ensure_active_pqc_key_epoch(
+        &self,
+        rotated_from_fingerprint: Option<&str>,
+        reason: Option<&str>,
+    ) -> StoreResult<Option<PqcKeyEpoch>> {
+        if self.role.is_read_replica() {
+            return Ok(None);
+        }
+        let existing = self.oltp.list_pqc_key_epochs().await?;
+        let active_fp = self.keypair.public_key_info().key_fingerprint_sha256;
+        let coalesced = coalesce_pqc_key_epochs(&existing);
+        if coalesced
+            .iter()
+            .any(|e| e.public_key.key_fingerprint_sha256 == active_fp && e.valid_until_seq.is_none())
+        {
+            return Ok(None);
+        }
+
+        let cp_seq_end = self
+            .oltp
+            .latest_checkpoint()
+            .await?
+            .map(|c| c.seq_end)
+            .unwrap_or(0);
+        let ver = self.oltp.verify_incremental_from_checkpoint().await?;
+        let current_seq = i64::try_from(ver.checked_entries).unwrap_or(cp_seq_end).max(cp_seq_end);
+
+        let mut derived_prev_fp = rotated_from_fingerprint.map(str::to_owned);
+        if derived_prev_fp.is_none() {
+            derived_prev_fp = coalesced
+                .iter()
+                .rev()
+                .find(|e| e.public_key.key_fingerprint_sha256 != active_fp)
+                .map(|e| e.public_key.key_fingerprint_sha256.clone());
+        }
+
+        for old_ep in coalesced {
+            if old_ep.public_key.key_fingerprint_sha256 != active_fp
+                && old_ep.valid_until_seq.is_none()
+            {
+                let mut closed = old_ep.clone();
+                closed.valid_until_seq = Some(current_seq.max(old_ep.valid_from_seq));
+                closed.reason = Some(String::from("superseded_by_pqc_rotation"));
+                let payload = serde_json::to_value(&closed).map_err(|e| {
+                    StoreError::Crypto(format!("Erro ao serializar PqcKeyEpoch: {e}"))
+                })?;
+                let _ = self
+                    .oltp
+                    .append_event(
+                        capiba_store::pqc::PQC_KEY_EPOCH_EVENT_TYPE,
+                        &closed.epoch_id,
+                        &payload,
+                        None,
+                    )
+                    .await?;
+            }
+        }
+
+        let valid_from_seq = if existing.is_empty() {
+            1
+        } else {
+            current_seq + 1
+        };
+        let ep = self
+            .oltp
+            .register_pqc_key_epoch(
+                Arc::clone(&self.keypair),
+                valid_from_seq,
+                None,
+                derived_prev_fp.as_deref(),
+                reason.or(Some("operational_pqc_key_epoch")),
+            )
+            .await?;
+        Ok(Some(ep))
+    }
+
+    /// Rotates the active `CAPIBA_SIGNING_SEED` (`HybridKeypair` + `ed_signing_seed_bytes`)
+    /// without altering `CustodyLedger` HMAC keys or `CAPIBA_NULLIFIER_SECRET`, while closing
+    /// the prior epoch and registering the new [`PqcKeyEpoch`] in `audit_ledger`.
+    pub async fn rotate_pqc_signing_seed(
+        &mut self,
+        new_signing_seed: &str,
+        reason: Option<&str>,
+    ) -> StoreResult<PqcKeyEpoch> {
+        if self.role.is_read_replica() {
+            return Err(StoreError::Auth {
+                status: 403,
+                message: String::from("ReadReplica não pode rotacionar chave PQC no ledger."),
+            });
+        }
+        let prev_fp = self.keypair.public_key_info().key_fingerprint_sha256;
+        let _ = self
+            .ensure_active_pqc_key_epoch(None, Some("pre_rotation_snapshot"))
+            .await?;
+
+        let new_kp = Arc::new(HybridKeypair::from_seed_material(new_signing_seed)?);
+        let new_ed_seed = hmac_sha256(new_signing_seed.as_bytes(), b"capiba:ed25519:v1");
+        let new_pqc_seed = hmac_sha256(new_signing_seed.as_bytes(), b"capiba:ml-dsa-65:v1");
+
+        {
+            let inner = Arc::make_mut(&mut self.0);
+            inner.keypair = Arc::clone(&new_kp);
+            inner.ed_signing_seed_bytes = new_ed_seed;
+            let mut rt = inner
+                .federation
+                .lock()
+                .map_err(|_| StoreError::Crypto(String::from("Mutex da federação corrompido.")))?;
+            rt.ed_seed = new_ed_seed;
+            rt.pqc_seed = new_pqc_seed;
+        }
+
+        self.ensure_active_pqc_key_epoch(Some(&prev_fp), reason.or(Some("planned_pqc_rotation")))
+            .await?
+            .ok_or_else(|| {
+                StoreError::BadRequest(String::from("Época PQC para a nova chave já está ativa."))
+            })
+    }
 }
 
 pub async fn require_citizen_async(
@@ -1485,6 +1879,100 @@ mod tests {
         assert!(weak.upgrade().is_none());
         drop(state_c);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn decoupled_custody_mac_and_nullifier_survive_pqc_seed_rotation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_state_key_decouple_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+        let db_path = tmp.join("civic.db");
+        let static_dir = tmp.join("static");
+        let web_dir = tmp.join("web");
+        std::fs::create_dir_all(&static_dir).expect("static");
+        std::fs::create_dir_all(&web_dir).expect("web");
+
+        // 1. Production mode (CAPIBA_ALLOW_INSECURE_DEV_SECRETS=false) must fail closed
+        //    when CAPIBA_CUSTODY_MAC_KEY or CAPIBA_NULLIFIER_SECRET is missing.
+        let missing_keys_env = EnvSource::parse(&format!(
+            "CAPIBA_DB_PATH={}\nCAPIBA_STATIC_DATA_DIR={}\nCAPIBA_WEB_DIR={}\nCAPIBA_ALLOW_INSECURE_DEV_SECRETS=false\nCAPIBA_SALT=prod-salt-0123456789\nCAPIBA_IDENTITY_PEPPER=prod-pepper-0123456789\nCAPIBA_SIGNING_SEED=prod-signing-seed-v1\n",
+            db_path.display(),
+            static_dir.display(),
+            web_dir.display(),
+        ));
+        assert!(
+            AppState::from_env_source(&missing_keys_env).is_err(),
+            "production mode without independent CAPIBA_CUSTODY_MAC_KEY and CAPIBA_NULLIFIER_SECRET must fail"
+        );
+
+        // 2. Boot with independent CAPIBA_CUSTODY_MAC_KEY + CAPIBA_NULLIFIER_SECRET + CAPIBA_SIGNING_SEED v1
+        let env_v1 = EnvSource::parse(&format!(
+            "CAPIBA_DB_PATH={}\nCAPIBA_STATIC_DATA_DIR={}\nCAPIBA_WEB_DIR={}\nCAPIBA_ALLOW_INSECURE_DEV_SECRETS=false\nCAPIBA_SALT=prod-salt-0123456789\nCAPIBA_IDENTITY_PEPPER=prod-pepper-0123456789\nCAPIBA_SIGNING_SEED=prod-signing-seed-v1-alpha\nCAPIBA_CUSTODY_MAC_KEY=prod-custody-mac-independent-v1\nCAPIBA_NULLIFIER_SECRET=prod-nullifier-secret-independent-v1\nCAPIBA_AUTO_REGISTER_PQC_EPOCH=true\n",
+            db_path.display(),
+            static_dir.display(),
+            web_dir.display(),
+        ));
+        let state_v1 = AppState::from_env_source(&env_v1).expect("boot v1");
+        assert!(state_v1.custody_mac_key_independent);
+        let nullifier_v1 = state_v1.keypair.derive_action_nullifier_with_pepper(
+            state_v1.nullifier_pepper(),
+            "acct-001",
+            "signal:recife",
+        );
+        let custody_rec = state_v1
+            .custody_ledger
+            .append_control(1_700_000_000, 1_700_000_000, b"seal-before-pqc-rotation")
+            .expect("append custody");
+        let cp1 = state_v1
+            .oltp
+            .create_signed_checkpoint(None, Some(Arc::clone(&state_v1.keypair)), None)
+            .await
+            .expect("cp1");
+        drop(state_v1);
+
+        // 3. Restart with ROTATED CAPIBA_SIGNING_SEED v2 while keeping CAPIBA_CUSTODY_MAC_KEY & CAPIBA_NULLIFIER_SECRET fixed
+        let env_v2 = EnvSource::parse(&format!(
+            "CAPIBA_DB_PATH={}\nCAPIBA_STATIC_DATA_DIR={}\nCAPIBA_WEB_DIR={}\nCAPIBA_ALLOW_INSECURE_DEV_SECRETS=false\nCAPIBA_SALT=prod-salt-0123456789\nCAPIBA_IDENTITY_PEPPER=prod-pepper-0123456789\nCAPIBA_SIGNING_SEED=prod-signing-seed-v2-beta\nCAPIBA_PREVIOUS_SIGNING_SEEDS=prod-signing-seed-v1-alpha\nCAPIBA_CUSTODY_MAC_KEY=prod-custody-mac-independent-v1\nCAPIBA_NULLIFIER_SECRET=prod-nullifier-secret-independent-v1\n",
+            db_path.display(),
+            static_dir.display(),
+            web_dir.display(),
+        ));
+        let state_v2 = AppState::from_env_source(&env_v2).expect("boot v2 after PQC seed rotation");
+        let read_back = state_v2
+            .custody_ledger
+            .read_control(custody_rec.seq)
+            .expect("custody MAC must stay valid across PQC rotation");
+        assert_eq!(read_back.payload, b"seal-before-pqc-rotation");
+
+        let nullifier_v2 = state_v2.keypair.derive_action_nullifier_with_pepper(
+            state_v2.nullifier_pepper(),
+            "acct-001",
+            "signal:recife",
+        );
+        assert_eq!(
+            nullifier_v1, nullifier_v2,
+            "action nullifiers must remain stable across PQC signing seed rotation"
+        );
+
+        let epochs = state_v2.oltp.list_pqc_key_epochs().await.expect("epochs");
+        assert!(epochs.len() >= 2, "expected historical + active epochs, got {}", epochs.len());
+        assert_eq!(
+            capiba_store::ledger_repo::verify_checkpoint_hybrid_sig_with_epochs(
+                &cp1,
+                &state_v2.keypair,
+                &epochs,
+            ),
+            Some(true),
+            "historical checkpoint signed by seed-v1 must still verify under active seed-v2"
+        );
+
+        drop(state_v2);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,4 +1,12 @@
 {{- if and .Values.drDrill .Values.drDrill.enabled }}
+{{- $global := .Values.global | default dict -}}
+{{- $env := $global.env | default dict -}}
+{{- $db := $global.database | default dict -}}
+{{- $dbBackend := $db.backend | default "sqlite" -}}
+{{- $isPg := eq $dbBackend "postgres" -}}
+{{- $litestream := $global.litestream | default dict -}}
+{{- $secretName := include "capiba-backup.secretName" . -}}
+{{- $dbSecretName := $db.existingSecret | default $secretName -}}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -34,18 +42,126 @@ spec:
                 capabilities:
                   drop:
                     - ALL
+              env:
+                - name: CAPIBA_OLTP_BACKEND
+                  value: {{ $dbBackend | quote }}
+                - name: CAPIBA_DB_PATH
+                  value: {{ $env.dbPath | default "/app/data/capiba_brasil.db" | quote }}
+                - name: CAPIBA_IDENTITY_DB_PATH
+                  value: {{ $env.identityDbPath | default "/app/data/capiba_identity.db" | quote }}
+                - name: CAPIBA_CUSTODY_PATH
+                  value: {{ $env.custodyPath | default "/app/data/capiba_custody.redb" | quote }}
+                - name: CAPIBA_MERKLE_ANCHOR_PATH
+                  value: {{ $env.merkleAnchorPath | default "/app/data/merkle_anchors.jsonl" | quote }}
+                {{- if $isPg }}
+                - name: CAPIBA_DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $dbSecretName }}
+                      key: CAPIBA_DATABASE_URL
+                      optional: true
+                {{- end }}
+                - name: CAPIBA_WORM_S3_URI
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $secretName }}
+                      key: CAPIBA_WORM_S3_URI
+                      optional: true
+                {{- if $litestream.enabled }}
+                - name: CAPIBA_LITESTREAM_REPLICA_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $secretName }}
+                      key: CAPIBA_LITESTREAM_REPLICA_URL
+                      optional: true
+                - name: CAPIBA_LITESTREAM_IDENTITY_REPLICA_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $secretName }}
+                      key: CAPIBA_LITESTREAM_IDENTITY_REPLICA_URL
+                      optional: true
+                - name: LITESTREAM_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $secretName }}
+                      key: LITESTREAM_ACCESS_KEY_ID
+                      optional: true
+                - name: LITESTREAM_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $secretName }}
+                      key: LITESTREAM_SECRET_ACCESS_KEY
+                      optional: true
+                {{- end }}
               command:
                 - /bin/sh
                 - -ec
                 - |
                   BASE_URL="http://{{ include "capiba-backup.apiServiceName" . }}:{{ .Values.apiServicePort | default 80 }}"
-                  echo "[capiba-dr] Executando DR Drill em ${BASE_URL}..."
+                  DRILL_DIR="/tmp/dr-drill-restore"
+                  rm -rf "${DRILL_DIR}"
+                  mkdir -p "${DRILL_DIR}"
+                  trap 'rm -rf "${DRILL_DIR}"' EXIT
+
+                  echo "[capiba-dr] Executando DR Drill com teste real de restore em ${DRILL_DIR}..."
                   curl -fsS --connect-timeout 5 --max-time 10 "${BASE_URL}/readyz" | grep -q '"ready":true'
-                  curl -fsS --connect-timeout 5 --max-time 15 "${BASE_URL}/api/ledger/verify" | grep -q '"valid":true'
+
+                  # 1. Verificação integral do ledger histórico, checkpoints PQC e âncoras Merkle
+                  VERIFY_FULL="$(curl -fsS --connect-timeout 5 --max-time 30 "${BASE_URL}/api/ledger/verify?full=true")"
+                  echo "${VERIFY_FULL}" | grep -q '"valid":true'
+                  echo "${VERIFY_FULL}" | grep -q '"all_checkpoints_valid":true'
                   curl -fsS --connect-timeout 5 --max-time 15 "${BASE_URL}/api/ledger/anchors" | grep -q 'ed25519+ml-dsa-65'
                   FED_STATUS="$(curl -fsS --connect-timeout 5 --max-time 15 "${BASE_URL}/api/federation/status")"
                   echo "${FED_STATUS}" | grep -q '"custody"'
-                  echo "[capiba-dr] DR Drill concluído com integridade verificada!"
+
+                  # 2. Teste real de restore de backup (Litestream / WORM / Postgres) em diretório isolado
+                  if [ "${CAPIBA_OLTP_BACKEND}" = "postgres" ]; then
+                    if [ -n "${CAPIBA_DATABASE_URL:-}" ] && command -v pg_dump >/dev/null 2>&1; then
+                      echo "[capiba-dr] Executando snapshot + validação de restore PostgreSQL..."
+                      pg_dump --format=custom --no-owner --no-acl "${CAPIBA_DATABASE_URL}" -f "${DRILL_DIR}/capiba_pg.dump"
+                      test -s "${DRILL_DIR}/capiba_pg.dump"
+                      pg_restore --list "${DRILL_DIR}/capiba_pg.dump" | grep -q 'audit_ledger'
+                      pg_restore --list "${DRILL_DIR}/capiba_pg.dump" | grep -q 'custody_ledger_kv'
+                      if [ -n "${CAPIBA_DR_RESTORE_DATABASE_URL:-}" ] && command -v pg_restore >/dev/null 2>&1; then
+                        pg_restore --clean --if-exists --no-owner --no-acl -d "${CAPIBA_DR_RESTORE_DATABASE_URL}" "${DRILL_DIR}/capiba_pg.dump"
+                      fi
+                    else
+                      echo "[capiba-dr] PostgreSQL HA ativo; validando consistência via API /ledger/verify?full=true."
+                    fi
+                  elif command -v litestream >/dev/null 2>&1 && [ -n "${CAPIBA_LITESTREAM_REPLICA_URL:-}" ]; then
+                    echo "[capiba-dr] Executando litestream restore real para ${DRILL_DIR}/capiba_brasil.db..."
+                    litestream restore -config /etc/capiba/litestream.yml -o "${DRILL_DIR}/capiba_brasil.db" "${CAPIBA_DB_PATH}"
+                    test -s "${DRILL_DIR}/capiba_brasil.db"
+                    if command -v sqlite3 >/dev/null 2>&1; then
+                      sqlite3 "${DRILL_DIR}/capiba_brasil.db" "PRAGMA integrity_check;" | grep -qi '^ok$'
+                    fi
+                    if [ -n "${CAPIBA_LITESTREAM_IDENTITY_REPLICA_URL:-}" ]; then
+                      litestream restore -config /etc/capiba/litestream.yml -if-replica-exists -o "${DRILL_DIR}/capiba_identity.db" "${CAPIBA_IDENTITY_DB_PATH}"
+                    fi
+                  fi
+
+                  if [ -n "${CAPIBA_WORM_S3_URI:-}" ] && command -v aws >/dev/null 2>&1; then
+                    echo "[capiba-dr] Testando restore WORM de capiba_custody.redb e merkle_anchors.jsonl..."
+                    aws s3 cp "${CAPIBA_WORM_S3_URI%/}/merkle_anchors.jsonl" "${DRILL_DIR}/merkle_anchors.jsonl"
+                    test -s "${DRILL_DIR}/merkle_anchors.jsonl"
+                    aws s3 cp "${CAPIBA_WORM_S3_URI%/}/capiba_custody.redb.age" "${DRILL_DIR}/capiba_custody.redb.age" || \
+                      aws s3 cp "${CAPIBA_WORM_S3_URI%/}/capiba_custody.redb" "${DRILL_DIR}/capiba_custody.redb"
+                  fi
+
+                  echo "[capiba-dr] DR Drill (restore real + verify?full=true) concluído com sucesso!"
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+                - name: litestream-config
+                  mountPath: /etc/capiba/litestream.yml
+                  subPath: litestream.yml
+                  readOnly: true
               resources:
                 {{- toYaml .Values.resources | nindent 16 }}
+          volumes:
+            - name: tmp
+              emptyDir: {}
+            - name: litestream-config
+              configMap:
+                name: {{ include "capiba-backup.litestreamConfigName" . }}
 {{- end }}

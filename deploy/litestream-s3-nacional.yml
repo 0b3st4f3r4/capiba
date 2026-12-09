@@ -5,6 +5,8 @@
 #
 # Replica simultaneamente o banco público territorial (capiba_brasil.db) e o banco isolado de identidade
 # (capiba_identity.db). Autenticação via LITESTREAM_ACCESS_KEY_ID e LITESTREAM_SECRET_ACCESS_KEY.
+# Artefatos não-SQLite (`capiba_custody.redb` e `merkle_anchors.jsonl`) são sincronizados com
+# retenção WORM (S3 Object Lock, ver `deploy/worm-backup.yml` e `deploy/entrypoint.sh`).
 
 dbs:
   - path: ${CAPIBA_DB_PATH}

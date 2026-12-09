@@ -14,5 +14,11 @@ spec:
       {{- if and (eq (.Values.service.type | default "ClusterIP") "NodePort") .Values.service.nodePort }}
       nodePort: {{ .Values.service.nodePort }}
       {{- end }}
+    {{- if .Values.service.federationPort }}
+    - name: federation-mtls
+      port: {{ .Values.service.federationPort }}
+      targetPort: federation-mtls
+      protocol: TCP
+    {{- end }}
   selector:
     {{- include "capiba-api.selectorLabels" . | nindent 4 }}

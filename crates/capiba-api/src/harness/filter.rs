@@ -322,7 +322,7 @@ pub async fn build_territory_evidence_bundle(
     let mut t3_score: Option<i64> = None;
     let mut t5_score: Option<i64> = None;
     let mut t6_score: Option<i64> = None;
-    let mut rep_leontief_floor: Option<i64> = None;
+    let mut prov_coverage_ppm: Option<i64> = None;
     let mut prov_entity_omissions: usize = 0;
     let mut incomplete_site: Option<GuardSite> = None;
     let mut gov_channel_ok = true;
@@ -460,6 +460,26 @@ pub async fn build_territory_evidence_bundle(
             prov_entity_omissions = prov.entity_omissions_verified;
             if prov.entity_omissions_verified > 0 {
                 gov_channel_ok = false;
+            }
+            let truncated_audited = prov
+                .sources
+                .iter()
+                .filter(|src| {
+                    src.is_truncated && matches!(src.status.as_str(), "ingested" | "measured_zero")
+                })
+                .count();
+            let audited_ok_total = prov
+                .ingested_sources
+                .saturating_add(prov.measured_zero_sources)
+                .saturating_add(prov.inapplicable_sources);
+            let audited_ok = audited_ok_total.saturating_sub(truncated_audited);
+            let prov_denom = audited_ok.saturating_add(prov.entity_omissions_verified);
+            if prov_denom >= 3
+                && let (Ok(num), Ok(den)) = (i128::try_from(audited_ok), i128::try_from(prov_denom))
+            {
+                prov_coverage_ppm = i64::try_from((num * i128::from(HARNESS_SCALE)) / den)
+                    .ok()
+                    .map(|v| v.clamp(0, HARNESS_SCALE));
             }
 
             for src in &prov.sources {
@@ -676,17 +696,12 @@ pub async fn build_territory_evidence_bundle(
                 sha256: None,
             });
             fde_summary.true_count += 1;
-            rep_leontief_floor = item.reputation.leontief_floor_ppm;
             if let Some(ref oi) = item.official_outcome_index {
                 if item.entity_id == *tid {
                     resolved_oi = Some(oi.clone());
                 }
-                t3_score = oi.s_epi_ppm.or_else(|| {
-                    oi.indicators
-                        .official_provenance_coverage_pct
-                        .map(|pct| (pct * 10_000.0).round().clamp(0.0, 1_000_000.0) as i64)
-                });
-                t5_score = oi.s_vital_ppm.or(rep_leontief_floor);
+                t3_score = oi.s_epi_ppm.or(prov_coverage_ppm);
+                t5_score = oi.s_vital_ppm;
                 t6_score = oi.s_gov_ppm;
                 context_lines.push(format!(
                     "[{rref}] reputação={}, piso_leontief={:?}%, zona_sombra={}, queda_rápida={}, resultado_oficial={:?}% ({}), vital={:?}%, epi={:?}%, gov={:?}%, eixos_violados_indep={:?}, olc_calibrado={}, eixo_inconclusivo={}, penumbra={:?}",
@@ -715,14 +730,10 @@ pub async fn build_territory_evidence_bundle(
         };
         if let Some(oi) = oi_opt {
             if t3_score.is_none() {
-                t3_score = oi.s_epi_ppm.or_else(|| {
-                    oi.indicators
-                        .official_provenance_coverage_pct
-                        .map(|pct| (pct * 10_000.0).round().clamp(0.0, 1_000_000.0) as i64)
-                });
+                t3_score = oi.s_epi_ppm.or(prov_coverage_ppm);
             }
             if t5_score.is_none() {
-                t5_score = oi.s_vital_ppm.or(rep_leontief_floor);
+                t5_score = oi.s_vital_ppm;
             }
             if t6_score.is_none() {
                 t6_score = oi.s_gov_ppm;

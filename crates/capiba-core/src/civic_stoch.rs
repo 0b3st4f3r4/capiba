@@ -163,19 +163,17 @@ impl Filter1Claim {
     }
 
     /// Reconciles two sources pre-decisionally via [`StochFilter1Claim::merge_claim`].
+    ///
+    /// Preserves full Codd/FDE semantics: any mismatch between `Known` margins or
+    /// `Known` vs. `ApplicableUnknown` (`None`) elevates `margin_ppm` to `None`
+    /// (`CoddValue::ApplicableUnknown`) instead of discarding missingness.
     #[must_use]
     pub const fn merge_claim(self, other: Self) -> Self {
         let merged = self.into_stoch_claim().merge_claim(other.into_stoch_claim());
-        let margin_ppm = match (self.margin_ppm, other.margin_ppm) {
-            (Some(a), Some(b)) => Some(if a < b { a } else { b }),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
         Self {
             fde: merged.fde,
             consistency: merged.consistency,
-            margin_ppm,
+            margin_ppm: merged.value.known(),
         }
     }
 
@@ -1039,8 +1037,25 @@ mod tests {
         let merged = official.merge_claim(field);
         assert_eq!(merged.fde, FdeState::Both);
         assert_eq!(merged.consistency, LocalConsistency::Contested);
-        assert_eq!(merged.margin_ppm, Some(300_000));
+        assert_eq!(merged.margin_ppm, None);
         assert!(!merged.can_seal());
+
+        // Known + ApplicableUnknown (`None`) must preserve `None`, never fabricate `Some(700_000)`
+        let unknown = Filter1Claim::new(FdeState::Neither, LocalConsistency::Consistent, None);
+        let merged_gap = official.merge_claim(unknown);
+        assert_eq!(merged_gap.fde, FdeState::Both);
+        assert_eq!(merged_gap.consistency, LocalConsistency::Contested);
+        assert_eq!(merged_gap.margin_ppm, None);
+        assert!(!merged_gap.can_seal());
+        assert_eq!(unknown.merge_claim(official), merged_gap);
+
+        // Identical uncontested observations preserve `Known` margin and can seal
+        let same = Filter1Claim::new(FdeState::True, LocalConsistency::Consistent, Some(700_000));
+        let merged_same = official.merge_claim(same);
+        assert_eq!(merged_same.fde, FdeState::True);
+        assert_eq!(merged_same.consistency, LocalConsistency::Consistent);
+        assert_eq!(merged_same.margin_ppm, Some(700_000));
+        assert!(merged_same.can_seal());
     }
 
     #[test]

@@ -1,0 +1,22 @@
+# Manifesto declarativo de backup WORM (S3 Object Lock + cifragem opcional `age`)
+# para artefatos críticos não-WAL e espelho extra de identidade do Capiba.
+# Consumido por `deploy/entrypoint.sh` e validado por `cronjob-dr-drill.yaml`.
+worm_version: 1
+object_lock_mode: COMPLIANCE
+retention_days: 365
+artifacts:
+  - name: custody_ledger_redb
+    path: ${CAPIBA_CUSTODY_PATH}
+    filename: capiba_custody.redb
+    required_for_roles: ["primary", "idp", "regional_s1", "partner_s1", "frost_guardian"]
+    encrypt_with_age: true
+  - name: merkle_anchors_jsonl
+    path: ${CAPIBA_MERKLE_ANCHOR_PATH}
+    filename: merkle_anchors.jsonl
+    required_for_roles: ["primary", "idp", "regional_s1", "partner_s1", "frost_guardian"]
+    encrypt_with_age: false
+  - name: identity_sqlite_snapshot
+    path: ${CAPIBA_IDENTITY_DB_PATH}
+    filename: capiba_identity.db
+    required_for_roles: ["primary", "idp"]
+    encrypt_with_age: true

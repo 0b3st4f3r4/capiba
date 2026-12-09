@@ -21,7 +21,8 @@ use crate::ledger_repo::{
     verify_checkpoint_hybrid_sig_with_epochs,
 };
 use crate::pqc::{
-    HybridPublicKeyInfo, HybridSignatureEnvelope, verify_ed25519_strict_hex,
+    HybridPublicKeyInfo, HybridSignatureEnvelope, is_valid_ed25519_pubkey_and_sig_format,
+    verify_ed25519_strict_hex,
 };
 #[cfg(feature = "sqlite")]
 use crate::pqc::{HybridKeypair, consume_capability, verify_with_key_epochs};
@@ -113,6 +114,61 @@ pub fn temporal_vault_sealing_message_v2(
     )
 }
 
+/// Returns `true` only when `anchor_ref` names a genuine external witness/TSA/blockchain/WORM
+/// anchor rather than an internal/local self-attestation (`jsonl:`, `file:`, `local:`, `self:`, etc.).
+#[must_use]
+pub fn is_valid_external_anchor_ref(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with('/')
+        || lower.starts_with("./")
+        || lower.starts_with("../")
+        || lower.starts_with("data/")
+        || lower.starts_with("jsonl:")
+        || lower.starts_with("file:")
+        || lower.starts_with("local:")
+        || lower.starts_with("self:")
+        || lower.starts_with("internal:")
+        || lower.starts_with("sqlite:")
+        || lower.starts_with("postgres:")
+        || lower.starts_with("redb:")
+        || lower.starts_with("http://127.")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://127.")
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("https://[::1]")
+    {
+        return false;
+    }
+    if lower.ends_with(".jsonl") && !lower.starts_with("s3://") && !lower.starts_with("https://") {
+        return false;
+    }
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "ots:",
+        "tsa:",
+        "rfc3161:",
+        "icp-brasil:",
+        "frost:",
+        "super-checkpoint:",
+        "s3:",
+        "worm:",
+        "rekor:",
+        "ct:",
+        "btc:",
+        "arweave:",
+        "https://",
+    ];
+    ALLOWED_PREFIXES.iter().any(|prefix| {
+        lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.trim().is_empty())
+    })
+}
+
 pub(crate) fn verify_vault_sealing_signature(
     norm_pk: &str,
     norm_sig: &str,
@@ -138,6 +194,74 @@ pub(crate) fn verify_vault_sealing_signature(
         return verify_ed25519_strict_hex(norm_pk, v1_msg.as_bytes(), norm_sig);
     }
     false
+}
+
+/// Cryptographically verifies the author's `sealing_signature_hex` from stored vault receipt fields
+/// and optional `(territory_id, seal_salt_hex)` unblinding proof when the seal is territory-blinded.
+#[must_use]
+pub fn verify_stored_vault_author_signature(
+    receipt_payload: &Value,
+    evidence_sha256: &str,
+    territory_id: Option<&str>,
+    category: &str,
+    sealing_pubkey_hex: &str,
+    sealing_signature_hex: &str,
+    unblind_proof: Option<(&str, &str)>,
+) -> bool {
+    if !is_valid_ed25519_pubkey_and_sig_format(sealing_pubkey_hex, sealing_signature_hex) {
+        return false;
+    }
+    let blinded = receipt_payload
+        .get("blinded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let protective_mode = receipt_payload
+        .get("protective_mode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sealing_nonce = receipt_payload.get("sealing_nonce").and_then(Value::as_str);
+
+    if let Some((unblind_tid, salt_hex)) = unblind_proof {
+        let clean_tid = unblind_tid.trim();
+        let clean_salt = salt_hex.trim();
+        if clean_tid.is_empty() || clean_salt.is_empty() {
+            return false;
+        }
+        if let Some(commitment) = receipt_payload
+            .get("territory_commitment")
+            .and_then(Value::as_str)
+            && compute_territory_commitment_v2(clean_tid, clean_salt) != commitment
+        {
+            return false;
+        }
+        let Some(nonce) = sealing_nonce else {
+            return false;
+        };
+        return verify_vault_sealing_signature(
+            sealing_pubkey_hex,
+            sealing_signature_hex,
+            evidence_sha256,
+            Some(clean_tid),
+            category,
+            nonce,
+            protective_mode,
+        );
+    }
+
+    if !blinded {
+        if let Some(nonce) = sealing_nonce {
+            return verify_vault_sealing_signature(
+                sealing_pubkey_hex,
+                sealing_signature_hex,
+                evidence_sha256,
+                territory_id,
+                category,
+                nonce,
+                protective_mode,
+            );
+        }
+    }
+    true
 }
 
 pub(crate) fn generate_vault_seal_salt_hex() -> String {
@@ -200,15 +324,17 @@ pub fn seal_temporal_vault_evidence(
 
     let norm_pk = input.sealing_pubkey_hex.trim().to_ascii_lowercase();
     let norm_sig = input.sealing_signature_hex.trim().to_ascii_lowercase();
-    if !verify_vault_sealing_signature(
-        &norm_pk,
-        &norm_sig,
-        &norm_sha,
-        clean_terr.as_deref(),
-        &clean_cat,
-        &clean_nonce,
-        input.protective_mode,
-    ) {
+    if !is_valid_ed25519_pubkey_and_sig_format(&norm_pk, &norm_sig)
+        || !verify_vault_sealing_signature(
+            &norm_pk,
+            &norm_sig,
+            &norm_sha,
+            clean_terr.as_deref(),
+            &clean_cat,
+            &clean_nonce,
+            input.protective_mode,
+        )
+    {
         return Err(StoreError::Auth {
             status: 401,
             message: String::from("Assinatura Ed25519 de selagem no cofre inválida."),
@@ -298,6 +424,8 @@ pub fn seal_temporal_vault_evidence(
         "territory_id": persisted_terr,
         "territory_commitment": territory_commitment,
         "blinded": should_blind,
+        "protective_mode": input.protective_mode,
+        "sealing_nonce": clean_nonce,
         "category": clean_cat,
         "sealing_pubkey_hex": norm_pk,
         "sealing_signature_hex": norm_sig,
@@ -377,13 +505,26 @@ struct StoredVaultSealRow {
 }
 
 /// Verifies the integrity of a Temporal Vault seal:
-/// recomputes the receipt SHA-256 hash, verifies the hybrid PQC signature (`ed25519+ml-dsa-65`),
-/// checks consistency against persisted columns, and confirms presence in `audit_ledger`.
+/// recomputes the receipt SHA-256 hash, cryptographically checks `sealing_signature_hex`,
+/// verifies the hybrid PQC signature (`ed25519+ml-dsa-65`), checks consistency against
+/// persisted columns, confirms presence in `audit_ledger`, and validates real external anchors.
 #[cfg(feature = "sqlite")]
 pub fn verify_temporal_vault_seal(
     conn: &Connection,
     kp: &HybridKeypair,
     seal_id: &str,
+) -> StoreResult<VaultVerificationOut> {
+    verify_temporal_vault_seal_with_unblind(conn, kp, seal_id, None)
+}
+
+/// Verifies a Temporal Vault seal with optional `(territory_id, seal_salt_hex)` unblinding
+/// proof so blinded seals can also be cryptographically verified against `sealing_signature_hex`.
+#[cfg(feature = "sqlite")]
+pub fn verify_temporal_vault_seal_with_unblind(
+    conn: &Connection,
+    kp: &HybridKeypair,
+    seal_id: &str,
+    unblind_proof: Option<(&str, &str)>,
 ) -> StoreResult<VaultVerificationOut> {
     let row: Option<StoredVaultSealRow> = conn
         .query_row(
@@ -482,9 +623,25 @@ pub fn verify_temporal_vault_seal(
         entry_match && content_match
     });
 
-    let valid = receipt_hash_valid && pqc_signature_valid && ledger_present && fields_consistent;
+    let author_signature_valid = payload_opt.is_some_and(|payload| {
+        verify_stored_vault_author_signature(
+            payload,
+            &row.evidence_sha256,
+            row.territory_id.as_deref(),
+            &row.category,
+            &row.sealing_pubkey_hex,
+            &row.sealing_signature_hex,
+            unblind_proof,
+        )
+    });
+
+    let valid = receipt_hash_valid
+        && pqc_signature_valid
+        && ledger_present
+        && fields_consistent
+        && author_signature_valid;
     let reason = if valid {
-        String::from("Selo íntegro: hash do recibo, assinatura PQC e âncora no audit_ledger verificados.")
+        String::from("Selo íntegro: assinatura Ed25519 do autor, hash do recibo, assinatura PQC e âncora no audit_ledger verificados.")
     } else {
         let mut issues = Vec::new();
         if !receipt_hash_valid {
@@ -492,6 +649,9 @@ pub fn verify_temporal_vault_seal(
         }
         if !fields_consistent {
             issues.push("divergência entre colunas e recibo");
+        }
+        if !author_signature_valid {
+            issues.push("assinatura Ed25519 de selagem (sealing_signature_hex) inválida");
         }
         if !pqc_signature_valid {
             issues.push("assinatura PQC inválida");
@@ -528,8 +688,12 @@ pub fn verify_temporal_vault_seal(
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        rows.iter()
-            .any(|cp| verify_checkpoint_hybrid_sig_with_epochs(cp, kp, &pqc_epochs) == Some(true))
+        rows.iter().any(|cp| {
+            cp.external_anchor_ref
+                .as_deref()
+                .is_some_and(is_valid_external_anchor_ref)
+                && verify_checkpoint_hybrid_sig_with_epochs(cp, kp, &pqc_epochs) == Some(true)
+        })
     };
 
     Ok(VaultVerificationOut {
@@ -798,5 +962,119 @@ mod tests {
         assert!(sub_receipt.blinded);
         assert!(sub_receipt.territory_id.is_none());
         assert!(sub_receipt.seal_salt_hex.is_some());
+    }
+
+    #[test]
+    fn vault_rejects_local_self_anchor_and_tampered_sealing_signature_on_read() {
+        let mut conn = crate::db::open_connection(std::path::Path::new(":memory:")).expect("mem");
+        crate::db::init_schema(&conn).expect("schema");
+        conn.execute(
+            "INSERT INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
+             VALUES ('br-pe-recife', NULL, 'municipality', 'Recife', '2611606', '{}', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("ter");
+        conn.execute(
+            "INSERT INTO territory_indicators (territory_id, metric_key, metric_value_x10000, unit, reference_year, source_name, updated_at)
+             VALUES ('br-pe-recife', 'populacao_total', 15000000000, 'hab', 2025, 'ibge', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("pop");
+
+        let kp = HybridKeypair::from_seed_material("vault-anchor-test-seed").expect("kp");
+        let sk = SigningKey::from_bytes(&[66_u8; 32]);
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let ev_sha = "f".repeat(64);
+        let msg = temporal_vault_sealing_message_v2(
+            &ev_sha,
+            Some("br-pe-recife"),
+            "saude",
+            "nonce-local-anchor",
+            false,
+        );
+        let sig_hex = hex::encode(sk.sign(msg.as_bytes()).to_bytes());
+        let rec = seal_temporal_vault_evidence(
+            &mut conn,
+            &kp,
+            &SealVaultInput {
+                evidence_sha256: ev_sha,
+                territory_id: Some(String::from("br-pe-recife")),
+                category: String::from("saude"),
+                sealing_pubkey_hex: pk_hex,
+                sealing_signature_hex: sig_hex,
+                nonce: String::from("nonce-local-anchor"),
+                protective_mode: false,
+            },
+        )
+        .expect("seal");
+
+        // 1. Local jsonl:/file: self-attestation anchor MUST NOT set externally_anchored = true
+        let _cp_local = create_signed_checkpoint(
+            &conn,
+            Some("jsonl:/app/data/merkle_anchors.jsonl"),
+            Some(&kp),
+            None,
+        )
+        .expect("local cp");
+        let ver_local = verify_temporal_vault_seal(&conn, &kp, &rec.seal_id).expect("verify local");
+        assert!(ver_local.valid);
+        assert!(
+            !ver_local.externally_anchored,
+            "local jsonl self-attestation must NOT count as externally_anchored"
+        );
+
+        // 2. Real external TSA/OTS anchor sets externally_anchored = true
+        let msg2 = temporal_vault_sealing_message_v2(
+            &"e".repeat(64),
+            Some("br-pe-recife"),
+            "saude",
+            "nonce-tsa-anchor",
+            false,
+        );
+        let sig2_hex = hex::encode(sk.sign(msg2.as_bytes()).to_bytes());
+        let rec2 = seal_temporal_vault_evidence(
+            &mut conn,
+            &kp,
+            &SealVaultInput {
+                evidence_sha256: "e".repeat(64),
+                territory_id: Some(String::from("br-pe-recife")),
+                category: String::from("saude"),
+                sealing_pubkey_hex: hex::encode(sk.verifying_key().to_bytes()),
+                sealing_signature_hex: sig2_hex,
+                nonce: String::from("nonce-tsa-anchor"),
+                protective_mode: false,
+            },
+        )
+        .expect("seal 2");
+        let _cp_tsa = create_signed_checkpoint(
+            &conn,
+            Some("tsa:https://tsa.iti.br/icp-brasil/12345"),
+            Some(&kp),
+            None,
+        )
+        .expect("tsa cp");
+        let ver_tsa = verify_temporal_vault_seal(&conn, &kp, &rec2.seal_id).expect("verify tsa");
+        assert!(ver_tsa.externally_anchored);
+
+        // 3. Forged sealing_signature_hex re-signed by rogue server receipt MUST fail author signature check
+        let forged_sig = "11".repeat(64);
+        let mut parsed: Value = serde_json::from_str(&rec.receipt_json).expect("json");
+        parsed["payload"]["sealing_signature_hex"] = Value::String(forged_sig.clone());
+        let new_sha = sha256_hex(canonical_json(&parsed["payload"]).as_bytes());
+        parsed["receipt_sha256"] = Value::String(new_sha.clone());
+        let new_pqc = kp
+            .sign(vault_receipt_signing_message(&rec.seal_id, &new_sha).as_bytes())
+            .expect("sign");
+        parsed["pqc_signature"] = serde_json::to_value(new_pqc).expect("val");
+        conn.execute(
+            "UPDATE temporal_vault_seals SET sealing_signature_hex = ?1, receipt_json = ?2, receipt_sha256 = ?3 WHERE id = ?4",
+            params![forged_sig, canonical_json(&parsed), new_sha, rec.seal_id],
+        )
+        .expect("forge row");
+        let ver_forged = verify_temporal_vault_seal(&conn, &kp, &rec.seal_id).expect("verify forged");
+        assert!(
+            !ver_forged.valid,
+            "tampered sealing_signature_hex must fail verification even with valid server PQC signature"
+        );
     }
 }

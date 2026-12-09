@@ -50,3 +50,17 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $img := $global.image | default dict -}}
 {{- $img.pullPolicy | default "IfNotPresent" -}}
 {{- end -}}
+
+{{- define "capiba-backup.secretName" -}}
+{{- $global := .Values.global | default dict -}}
+{{- $sec := $global.secrets | default dict -}}
+{{- if $sec.existingSecret -}}
+{{- $sec.existingSecret -}}
+{{- else -}}
+{{- printf "%s-secrets" .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "capiba-backup.litestreamConfigName" -}}
+{{- printf "%s-litestream" .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
