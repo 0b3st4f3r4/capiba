@@ -102,7 +102,7 @@ capiba/
 ├── Dockerfile                           # Build multi-stage (capiba-api + capiba-etl + Litestream, não-root)
 ├── docker-compose.yml                   # Stack nacional: capiba-api + Caddy TLS/mTLS + perfil capiba-etl
 ├── .env.example                         # Modelo completo de variáveis (servidor, PQC, OIDC, SMTP, S3, federação, IA)
-├── .github/workflows/                   # ci.yml (Rust/WASM/PWA, Postgres 16 parity, Playwright A11y, WASM repro, GHCR OCI, release-gate), pages.yml, infra-tofu.yml
+├── .github/workflows/                   # ci.yml (Rust/WASM/PWA, Postgres 16 parity, Playwright A11y, WASM repro, Lean 4, GHCR OCI, release-gate), pages.yml, infra-tofu.yml
 ├── config/capiba.toml                   # Configuração estruturada centralizada (sobrescrita apenas por CLI/env)
 ├── scripts/                             # check_pwa_and_contracts.mjs (ESM/DTO/DOM/WASM) + check_doc_drift.py (D1–D11)
 ├── tests/pwa-e2e/                       # Suíte Playwright + @axe-core/playwright (WCAG 2A/2AA, CSP e jornadas por teclado)
@@ -127,6 +127,7 @@ capiba/
 │   ├── wasm/capiba_wasm.wasm            # Binário WASM compilado do verificador cliente
 │   └── index.html, app.js, runtime-config.json, offline-queue.js, sw.js (capiba-shell-v72)
 ├── deploy/                              # Caddyfiles (padrão/canary/mTLS), entrypoint.sh, litestream*.yml, helm/capiba/ (RollingUpdate/PDB/ServiceMonitor/HPA), k3s/, tofu/magalu-cloud/, vps-br/
+├── formal/lean/                         # Provas formais Lean 4 (CapibaSpec: 11 módulos + CheckAxioms.lean)
 ├── data/                                # Banco nacional local (capiba_brasil.db), malhas GeoJSON, merkle_anchors.jsonl (gitignored)
 └── docs/                                # Documentação canônica e capturas reais (docs/assets/)
 ```

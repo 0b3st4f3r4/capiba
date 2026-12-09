@@ -39,3 +39,7 @@ node_modules/
 /blob-report/
 /playwright/.cache/
 /playwright/.auth/
+
+# Lean 4 formal proofs
+formal/lean/.lake/
+formal/lean/lake-manifest.json

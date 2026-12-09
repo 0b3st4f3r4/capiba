@@ -16,6 +16,7 @@ data/
 !.env.example
 
 # Documentation, tests, scripts, Kubernetes/VPS manifests, and local leftovers
+formal/
 docs/
 scripts/
 tests/

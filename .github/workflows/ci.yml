@@ -256,13 +256,38 @@ jobs:
       - name: Run PWA E2E & WCAG Accessibility tests
         run: npm --prefix tests/pwa-e2e run test:ci
 
+  lean:
+    name: Lean 4 Formal Proofs (CapibaSpec)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install elan from formal/lean/lean-toolchain
+        run: |
+          TOOLCHAIN=$(tr -d '[:space:]' < formal/lean/lean-toolchain)
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$TOOLCHAIN"
+          else
+            "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"
+            "$HOME/.elan/bin/elan" default "$TOOLCHAIN"
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build Lean 4 libraries with warnings as errors
+        run: cd formal/lean && lake build --wfail
+
+      - name: Audit Lean 4 axioms
+        run: cd formal/lean && lake env lean CheckAxioms.lean
+
   release-gate:
     name: Unified Onda 1 Release Gate
-    needs: [verify, postgres-parity, wasm-repro, pwa-e2e]
+    needs: [verify, postgres-parity, wasm-repro, pwa-e2e, lean]
     runs-on: ubuntu-latest
     steps:
       - name: Verify all required CI gates passed
-        run: echo "All required gates (verify, postgres-parity, wasm-repro, pwa-e2e) passed."
+        run: echo "All required gates (verify, postgres-parity, wasm-repro, pwa-e2e, lean) passed."
 
   publish-oci:
     name: Build & Push GHCR OCI Image

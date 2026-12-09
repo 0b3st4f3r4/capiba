@@ -1,0 +1,12 @@
+name = "capiba_formal"
+version = "0.1.0"
+defaultTargets = ["CapibaSpec"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Stochology"
+
+[[lean_lib]]
+name = "CapibaSpec"

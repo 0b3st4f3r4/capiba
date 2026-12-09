@@ -9,7 +9,7 @@ defined in `docs/constituicao-e-modelo-de-negocio.md`.
 1. Hybrid Workspace Licensing Summary
 ----------------------------------------------------------------------
 
-- `crates/capiba-stoch`, `crates/capiba-core`, and `crates/capiba-wasm`:
+- `crates/capiba-stoch`, `crates/capiba-core`, `crates/capiba-wasm`, and `formal/lean/`:
   Licensed under `MIT OR Apache-2.0`.
   See the MIT license text below and the full Apache License 2.0 text in
   `LICENSE-APACHE-2.0`.
@@ -49,6 +49,8 @@ formal primitives from the Stochology project:
      -> internalized into `crates/capiba-stoch/vectors.kv` and `crates/capiba-stoch/src/core/mod.rs` (`vectors_hash`, verified in `crates/capiba-stoch/tests/{conformance,integrity}.rs` and across the WASM boundary by `crates/capiba-wasm`)
   9. Conceptual and invariant reference from `stoch-proptest` and `formal/lean/StochologyInvariants.lean`
      -> stage ordering of `accept`, `contingency_invariance`, and `min3` Leontief floor reflected in `crates/capiba-stoch/tests/{arithmetic,conformance,operators,purity,separation}.rs` and `crates/capiba-wasm/tests/{module,overlap,port}.rs`
+ 10. Upstream Lean 4 foundation modules (`formal/lean/Stochology/{Basic,StepTypes,MathParaconsistentCodd,MathParaconsistentFde,MathParaconsistentClaim,MathEpistemicTypes,MathEpistemicChao,TopologyTable,Topology,ConeGraphData,ConeGraph}.lean`)
+     -> internalized under `formal/lean/Stochology/` (MIT) to support `CapibaSpec` (`formal/lean/CapibaSpec/`) hermetically without cross-repository build coupling
 
 ----------------------------------------------------------------------
 3. MIT License Text (Applies to Stochology Modules & MIT-Option Crates)
