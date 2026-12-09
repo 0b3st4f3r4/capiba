@@ -11,7 +11,7 @@ use capiba_core::geo::{
 };
 use capiba_core::reputation::{
     DEFAULT_MIN_QUORUM, ReputationInput, ReputationMetrics,
-    TemporalDeltas, compute_anti_shadow_reputation,
+    SusCirHospitalContext, TemporalDeltas, compute_anti_shadow_reputation,
 };
 use deadpool_postgres::GenericClient;
 use serde_json::{Value, json};
@@ -31,7 +31,7 @@ use crate::notifications_repo::{NewAlgedonicNotification, PreviousProvenanceSnap
 use crate::official_index::{
     LatestLoaSummary, OFFICIAL_INDICATOR_KEYS, OfficialBundleInputs, OfficialOutcomeBundle,
     OfficialOutcomeIndexOut, ProvenanceCounts, RawIndicatorValue, SourceProvenanceInfo,
-    UfMortalityPeersMap, assemble_official_outcome_bundle, effective_loa_row_execution,
+    UfMortalityPeersMap, assemble_official_outcome_bundle_with_cir, effective_loa_row_execution,
     extract_mortality_multiyear_series, select_peer_mortality_prior_x100,
     summarize_loa_execution_rows,
 };
@@ -1007,24 +1007,210 @@ pub(crate) async fn pg_compute_official_outcome_bundle_with_peers<C: GenericClie
         None
     };
 
-    Ok(assemble_official_outcome_bundle(OfficialBundleInputs {
-        raw_indicators,
-        loa,
-        amendments_latest_fy,
-        amendments_allocated_cents,
-        prov,
-        prov_by_source,
-        cnes_count,
-        school_count,
-        cultural_count,
-        blind_spot_signals_count: signals_count,
-        blind_spot_facilities_count: facilities_count,
-        blind_spot_pop_total_x10000: pop_total_x10000,
-        blind_spot_axis_b_ingested: axis_b_ingested,
-        blind_spot_axis_b_truncated: axis_b_truncated,
-        mortality_multiyear_series,
-        peer_prior_infant_mortality_x100,
-    }))
+    let cir_ctx = pg_load_sus_cir_hospital_context(client, &prov_and_loa_tid, target_pop).await?;
+
+    Ok(assemble_official_outcome_bundle_with_cir(
+        OfficialBundleInputs {
+            raw_indicators,
+            loa,
+            amendments_latest_fy,
+            amendments_allocated_cents,
+            prov,
+            prov_by_source,
+            cnes_count,
+            school_count,
+            cultural_count,
+            blind_spot_signals_count: signals_count,
+            blind_spot_facilities_count: facilities_count,
+            blind_spot_pop_total_x10000: pop_total_x10000,
+            blind_spot_axis_b_ingested: axis_b_ingested,
+            blind_spot_axis_b_truncated: axis_b_truncated,
+            mortality_multiyear_series,
+            peer_prior_infant_mortality_x100,
+        },
+        &cir_ctx,
+    ))
+}
+
+async fn pg_load_sus_cir_hospital_context<C: GenericClient + Sync>(
+    client: &C,
+    municipality_tid: &str,
+    pop_total: Option<i64>,
+) -> StoreResult<SusCirHospitalContext> {
+    let tables_count: i64 = client
+        .query_one(
+            "SELECT COUNT(*) FROM information_schema.tables
+             WHERE table_schema = current_schema()
+               AND table_name IN ('territory_meshes', 'territory_memberships')",
+            &[],
+        )
+        .await
+        .map_err(|e| pg_err("sus_cir_tables_check", e))?
+        .get(0);
+    if tables_count < 2 {
+        return Ok(SusCirHospitalContext {
+            population_total: pop_total,
+            sus_cir_pactuated: false,
+            cir_sus_beds_per_1k_x100: None,
+        });
+    }
+
+    let groups: Vec<(String, String)> = client
+        .query(
+            "SELECT DISTINCT m.mesh_id, m.parent_territory_id
+             FROM territory_memberships m
+             JOIN territory_meshes tm ON tm.mesh_id = m.mesh_id
+             WHERE m.child_territory_id = $1
+               AND (tm.mesh_id = 'sus_cir' OR tm.mesh_kind = 'sus_cir')
+               AND (m.valid_to IS NULL OR m.valid_to = '')
+             ORDER BY m.mesh_id ASC, m.parent_territory_id ASC",
+            &[&municipality_tid],
+        )
+        .await
+        .map_err(|e| pg_err("sus_cir_groups", e))?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    if groups.is_empty() {
+        return Ok(SusCirHospitalContext {
+            population_total: pop_total,
+            sus_cir_pactuated: false,
+            cir_sus_beds_per_1k_x100: None,
+        });
+    }
+
+    let has_codd_tag: bool = client
+        .query_one(
+            "SELECT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name = 'territory_indicators'
+                  AND column_name = 'codd_tag'
+             )",
+            &[],
+        )
+        .await
+        .map_err(|e| pg_err("sus_cir_codd_col", e))?
+        .get(0);
+    let metric_sql = if has_codd_tag {
+        "SELECT metric_value_x10000
+         FROM territory_indicators
+         WHERE territory_id = $1 AND metric_key = $2 AND COALESCE(codd_tag, 0) = 0
+         ORDER BY reference_year DESC, updated_at DESC, id DESC
+         LIMIT 1"
+    } else {
+        "SELECT metric_value_x10000
+         FROM territory_indicators
+         WHERE territory_id = $1 AND metric_key = $2
+         ORDER BY reference_year DESC, updated_at DESC, id DESC
+         LIMIT 1"
+    };
+
+    let mut best_cir_beds_per_1k_x100: Option<i64> = None;
+    for (mesh_id, parent_tid) in &groups {
+        let member_ids: Vec<String> = client
+            .query(
+                "SELECT DISTINCT child_territory_id
+                 FROM territory_memberships
+                 WHERE mesh_id = $1 AND parent_territory_id = $2
+                   AND (valid_to IS NULL OR valid_to = '')",
+                &[mesh_id, parent_tid],
+            )
+            .await
+            .map_err(|e| pg_err("sus_cir_members", e))?
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+
+        let mut total_cir_pop: i128 = 0;
+        let mut total_cir_beds: i128 = 0;
+        let mut other_members_with_beds: usize = 0;
+
+        for mid in &member_ids {
+            let m_pop = client
+                .query_opt(metric_sql, &[mid, &"populacao_total"])
+                .await
+                .map_err(|e| pg_err("sus_cir_m_pop", e))?
+                .map(|r| (r.get::<_, i64>(0) + 5_000) / 10_000)
+                .filter(|&p| p >= 100);
+            if let Some(p) = m_pop {
+                total_cir_pop += i128::from(p);
+            }
+
+            let cnes_beds = client
+                .query_opt(metric_sql, &[mid, &"cnes_leitos_sus"])
+                .await
+                .map_err(|e| pg_err("sus_cir_m_beds1", e))?
+                .map(|r| r.get::<_, i64>(0));
+            let legacy_beds = if cnes_beds.is_none() {
+                client
+                    .query_opt(metric_sql, &[mid, &"leitos_sus"])
+                    .await
+                    .map_err(|e| pg_err("sus_cir_m_beds2", e))?
+                    .map(|r| r.get::<_, i64>(0))
+            } else {
+                None
+            };
+            let m_beds = cnes_beds
+                .or(legacy_beds)
+                .map(|v| (v + 5_000) / 10_000)
+                .filter(|&b| b >= 0);
+            if let Some(b) = m_beds {
+                total_cir_beds += i128::from(b);
+                if mid != municipality_tid {
+                    other_members_with_beds += 1;
+                }
+            }
+        }
+
+        let group_rate = if other_members_with_beds > 0 && total_cir_pop > 0 {
+            i64::try_from((total_cir_beds * 100_000) / total_cir_pop).ok()
+        } else {
+            let p_cnes_beds = client
+                .query_opt(metric_sql, &[parent_tid, &"cnes_leitos_sus"])
+                .await
+                .map_err(|e| pg_err("sus_cir_p_beds1", e))?
+                .map(|r| r.get::<_, i64>(0));
+            let p_legacy_beds = if p_cnes_beds.is_none() {
+                client
+                    .query_opt(metric_sql, &[parent_tid, &"leitos_sus"])
+                    .await
+                    .map_err(|e| pg_err("sus_cir_p_beds2", e))?
+                    .map(|r| r.get::<_, i64>(0))
+            } else {
+                None
+            };
+            let parent_beds = p_cnes_beds
+                .or(p_legacy_beds)
+                .map(|v| (v + 5_000) / 10_000)
+                .filter(|&b| b >= 0);
+            let parent_pop = client
+                .query_opt(metric_sql, &[parent_tid, &"populacao_total"])
+                .await
+                .map_err(|e| pg_err("sus_cir_p_pop", e))?
+                .map(|r| (r.get::<_, i64>(0) + 5_000) / 10_000)
+                .filter(|&p| p >= 100);
+            match (
+                parent_beds,
+                parent_pop
+                    .map(i128::from)
+                    .or((total_cir_pop > 0).then_some(total_cir_pop)),
+            ) {
+                (Some(b), Some(p)) if p > 0 => i64::try_from((i128::from(b) * 100_000) / p).ok(),
+                _ => None,
+            }
+        };
+
+        if let Some(r) = group_rate {
+            best_cir_beds_per_1k_x100 = Some(best_cir_beds_per_1k_x100.map_or(r, |prev| prev.max(r)));
+        }
+    }
+
+    Ok(SusCirHospitalContext {
+        population_total: pop_total,
+        sus_cir_pactuated: true,
+        cir_sus_beds_per_1k_x100: best_cir_beds_per_1k_x100,
+    })
 }
 
 pub(crate) async fn pg_evaluate_official_outcome_index<C: GenericClient + Sync>(
