@@ -406,7 +406,7 @@ async fn active_http_federation_client_frost_3of5_and_solar_watchdog_e2e() {
             metrics: Arc::clone(&loop_metrics),
         }),
     );
-    assert_eq!(bg_handles.len(), 2);
+    assert_eq!(bg_handles.len(), 3);
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(6);
     loop {

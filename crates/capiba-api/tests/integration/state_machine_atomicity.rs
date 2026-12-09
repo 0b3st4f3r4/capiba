@@ -7,19 +7,24 @@ use axum::http::{Method, Request, StatusCode};
 use axum::Router;
 use capiba_api::{AppState, create_router};
 use capiba_etl::run_offline_fixture;
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-async fn send(
+async fn send_with_headers(
     app: &Router,
     method: Method,
     uri: &str,
     token: Option<&str>,
+    extra_headers: &[(&str, &str)],
     body: Option<Value>,
 ) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(t) = token {
         builder = builder.header("authorization", format!("Bearer {t}"));
+    }
+    for (k, v) in extra_headers {
+        builder = builder.header(*k, *v);
     }
     let req = if let Some(b) = body {
         builder
@@ -38,6 +43,16 @@ async fn send(
     (st, val)
 }
 
+async fn send(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    send_with_headers(app, method, uri, token, &[], body).await
+}
+
 #[tokio::test]
 async fn strict_state_machine_rejects_early_escalate_flagged_respond_and_preserves_atomicity() {
     let tmp = std::env::temp_dir().join(format!("capiba_api_fsm_{}", std::process::id()));
@@ -48,6 +63,17 @@ async fn strict_state_machine_rejects_early_escalate_flagged_respond_and_preserv
 
     run_offline_fixture(&db_path, &static_dir).expect("fixture");
 
+    let osc_sk = SigningKey::from_bytes(&[92u8; 32]);
+    let osc_pk_hex = hex::encode(osc_sk.verifying_key().to_bytes());
+    {
+        let conn = capiba_store::db::open_connection(&db_path).expect("db");
+        conn.execute(
+            "UPDATE community_orgs SET public_key_pem = ?1 WHERE id = 'org-rpa6-ibura-em-rede'",
+            [osc_pk_hex.as_str()],
+        )
+        .expect("osc key");
+    }
+
     let state = AppState::new(
         db_path.clone(),
         static_dir,
@@ -57,6 +83,35 @@ async fn strict_state_machine_rejects_early_escalate_flagged_respond_and_preserv
     )
     .expect("state");
     let app = create_router(state);
+
+    let corroborate_osc = |sig_id: &str, nonce: &str| {
+        let app = app.clone();
+        let sig_id = sig_id.to_owned();
+        let nonce = nonce.to_owned();
+        let msg = format!(
+            "capiba:corroborate-org:v1|{sig_id}|org-rpa6-ibura-em-rede|{nonce}"
+        );
+        let sig = hex::encode(osc_sk.sign(msg.as_bytes()).to_bytes());
+        let pk = osc_pk_hex.clone();
+        async move {
+            send_with_headers(
+                &app,
+                Method::POST,
+                &format!("/api/signals/{sig_id}/corroborate"),
+                None,
+                &[
+                    ("x-capiba-org-pubkey", &pk),
+                    ("x-capiba-org-signature", &sig),
+                    ("x-capiba-nonce", &nonce),
+                ],
+                Some(json!({
+                    "corroborator_type": "community_org",
+                    "community_org_id": "org-rpa6-ibura-em-rede"
+                })),
+            )
+            .await
+        }
+    };
 
     // Register citizen in Ibura
     let (st, reg) = send(
@@ -124,17 +179,7 @@ async fn strict_state_machine_rejects_early_escalate_flagged_respond_and_preserv
     assert_eq!(st, StatusCode::CONFLICT);
 
     // Corroborate via real OSC -> "corroborated"
-    let (st, _) = send(
-        &app,
-        Method::POST,
-        &format!("/api/signals/{sig_id}/corroborate"),
-        Some(&tok),
-        Some(json!({
-            "corroborator_type": "community_org",
-            "community_org_id": "org-rpa6-ibura-em-rede"
-        })),
-    )
-    .await;
+    let (st, _) = corroborate_osc(&sig_id, "fsm-corr-1").await;
     assert_eq!(st, StatusCode::OK);
 
     // Early escalate BEFORE sla_due_at on non-vital signal MUST fail (409) and NOT mutate stage or ledger
@@ -170,11 +215,19 @@ async fn strict_state_machine_rejects_early_escalate_flagged_respond_and_preserv
     assert_eq!(stage_after, 1);
 
     // Contest BEFORE response_under_review MUST fail (409)
-    let (st, _) = send(
+    let fsm_cnt_n = "fsm-cnt-1";
+    let fsm_cnt_m = format!("capiba:osc-contest:v1|{sig_id}|org-rpa6-ibura-em-rede|{fsm_cnt_n}");
+    let fsm_cnt_s = hex::encode(osc_sk.sign(fsm_cnt_m.as_bytes()).to_bytes());
+    let (st, _) = send_with_headers(
         &app,
         Method::POST,
         &format!("/api/signals/{sig_id}/contest"),
         Some(&tok),
+        &[
+            ("x-capiba-org-pubkey", &osc_pk_hex),
+            ("x-capiba-org-signature", &fsm_cnt_s),
+            ("x-capiba-nonce", fsm_cnt_n),
+        ],
         Some(json!({
             "community_org_id": "org-rpa6-ibura-em-rede",
             "contested_authority_id": "sec-educ-recife",
@@ -250,17 +303,7 @@ async fn strict_state_machine_rejects_early_escalate_flagged_respond_and_preserv
     assert_eq!(st, StatusCode::CREATED);
     let vital_id = vital_sig["signal_id"].as_str().unwrap().to_owned();
 
-    let (st, _) = send(
-        &app,
-        Method::POST,
-        &format!("/api/signals/{vital_id}/corroborate"),
-        Some(&tok),
-        Some(json!({
-            "corroborator_type": "community_org",
-            "community_org_id": "org-rpa6-ibura-em-rede"
-        })),
-    )
-    .await;
+    let (st, _) = corroborate_osc(&vital_id, "fsm-corr-2").await;
     assert_eq!(st, StatusCode::OK);
 
     let (st, esc_ok) = send(
@@ -294,17 +337,7 @@ async fn strict_state_machine_rejects_early_escalate_flagged_respond_and_preserv
     assert_eq!(st, StatusCode::CREATED);
     let vital4_id = vital4_sig["signal_id"].as_str().unwrap().to_owned();
 
-    let (st, _) = send(
-        &app,
-        Method::POST,
-        &format!("/api/signals/{vital4_id}/corroborate"),
-        Some(&tok),
-        Some(json!({
-            "corroborator_type": "community_org",
-            "community_org_id": "org-rpa6-ibura-em-rede"
-        })),
-    )
-    .await;
+    let (st, _) = corroborate_osc(&vital4_id, "fsm-corr-3").await;
     assert_eq!(st, StatusCode::OK);
 
     {
@@ -348,17 +381,7 @@ async fn strict_state_machine_rejects_early_escalate_flagged_respond_and_preserv
     assert_eq!(st, StatusCode::CREATED);
     let fast_vital4_id = fast_vital4_sig["signal_id"].as_str().unwrap().to_owned();
 
-    let (st, _) = send(
-        &app,
-        Method::POST,
-        &format!("/api/signals/{fast_vital4_id}/corroborate"),
-        Some(&tok),
-        Some(json!({
-            "corroborator_type": "community_org",
-            "community_org_id": "org-rpa6-ibura-em-rede"
-        })),
-    )
-    .await;
+    let (st, _) = corroborate_osc(&fast_vital4_id, "fsm-corr-4").await;
     assert_eq!(st, StatusCode::OK);
 
     {
@@ -405,17 +428,7 @@ async fn strict_state_machine_rejects_early_escalate_flagged_respond_and_preserv
     assert_eq!(st, StatusCode::CREATED);
     let nonvital4_id = nonvital4_sig["signal_id"].as_str().unwrap().to_owned();
 
-    let (st, _) = send(
-        &app,
-        Method::POST,
-        &format!("/api/signals/{nonvital4_id}/corroborate"),
-        Some(&tok),
-        Some(json!({
-            "corroborator_type": "community_org",
-            "community_org_id": "org-rpa6-ibura-em-rede"
-        })),
-    )
-    .await;
+    let (st, _) = corroborate_osc(&nonvital4_id, "fsm-corr-5").await;
     assert_eq!(st, StatusCode::OK);
 
     let (st, _) = send(
@@ -445,17 +458,7 @@ async fn strict_state_machine_rejects_early_escalate_flagged_respond_and_preserv
     assert_eq!(st, StatusCode::CREATED);
     let default_vital4_id = default_vital4_sig["signal_id"].as_str().unwrap().to_owned();
 
-    let (st, _) = send(
-        &app,
-        Method::POST,
-        &format!("/api/signals/{default_vital4_id}/corroborate"),
-        Some(&tok),
-        Some(json!({
-            "corroborator_type": "community_org",
-            "community_org_id": "org-rpa6-ibura-em-rede"
-        })),
-    )
-    .await;
+    let (st, _) = corroborate_osc(&default_vital4_id, "fsm-corr-6").await;
     assert_eq!(st, StatusCode::OK);
 
     let (st, default_esc_ok) = send(
@@ -486,17 +489,7 @@ async fn strict_state_machine_rejects_early_escalate_flagged_respond_and_preserv
     assert_eq!(st, StatusCode::CREATED);
     let null_vital4_id = null_vital4_sig["signal_id"].as_str().unwrap().to_owned();
 
-    let (st, _) = send(
-        &app,
-        Method::POST,
-        &format!("/api/signals/{null_vital4_id}/corroborate"),
-        Some(&tok),
-        Some(json!({
-            "corroborator_type": "community_org",
-            "community_org_id": "org-rpa6-ibura-em-rede"
-        })),
-    )
-    .await;
+    let (st, _) = corroborate_osc(&null_vital4_id, "fsm-corr-7").await;
     assert_eq!(st, StatusCode::OK);
 
     {

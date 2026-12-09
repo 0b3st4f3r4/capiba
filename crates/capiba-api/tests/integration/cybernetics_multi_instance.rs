@@ -634,6 +634,24 @@ async fn p2_two_live_nodes_s2_sync_paraconsistent_conflict_and_equivocation_cert
     let _ = run_offline_fixture(&db_a, &static_a).expect("etl a");
     let _ = run_offline_fixture(&db_b, &static_b).expect("etl b");
 
+    let osc1_sk = SigningKey::from_bytes(&[34_u8; 32]);
+    let osc1_pk_hex = hex::encode(osc1_sk.verifying_key().to_bytes());
+    let osc2_sk = SigningKey::from_bytes(&[35_u8; 32]);
+    let osc2_pk_hex = hex::encode(osc2_sk.verifying_key().to_bytes());
+    for db_p in [&db_a, &db_b] {
+        let conn = capiba_store::db::open_connection(db_p).expect("open node db");
+        conn.execute(
+            "UPDATE community_orgs SET public_key_pem = ?1 WHERE id = 'org-rpa1-coque-cidadao'",
+            [osc1_pk_hex.as_str()],
+        )
+        .expect("set osc1 pk");
+        conn.execute(
+            "UPDATE community_orgs SET public_key_pem = ?1 WHERE id = 'org-rpa2-norte-vivo'",
+            [osc2_pk_hex.as_str()],
+        )
+        .expect("set osc2 pk");
+    }
+
     let seed_a = "s2-node-a-seed-v1";
     let seed_b = "s2-node-b-seed-v1";
 
@@ -804,13 +822,13 @@ async fn p2_two_live_nodes_s2_sync_paraconsistent_conflict_and_equivocation_cert
     // Corroborate via OSC on Node A to reach corroborated/alert_ready, then record authority response
     let n_corr = "s2-corr-1";
     let (pk_h, sig_h) = sign_op_headers(
-        &op_sk,
+        &osc1_sk,
         &format!("capiba:corroborate-org:v1|{signal_id}|org-rpa1-coque-cidadao|{n_corr}"),
     );
     let resp = client
         .post(format!("{url_a}/api/signals/{signal_id}/corroborate"))
-        .header("x-capiba-operator-pubkey", &pk_h)
-        .header("x-capiba-operator-sig", &sig_h)
+        .header("x-capiba-org-pubkey", &pk_h)
+        .header("x-capiba-org-signature", &sig_h)
         .header("x-capiba-nonce", n_corr)
         .json(&json!({
             "corroborator_type": "community_org",
@@ -870,16 +888,16 @@ async fn p2_two_live_nodes_s2_sync_paraconsistent_conflict_and_equivocation_cert
 
     // 3. Concurrent partition conflict:
     //    - Node A contests -> escalated (stage 2)
-    //    - Node B confirms resolution -> resolved_confirmed (stage 1)
+    //    - Node B confirms resolution (quorum n>=2 + distinct evidence_hash) -> resolved_confirmed (stage 1)
     let n_contest = "s2-contest-1";
     let (pk_h, sig_h) = sign_op_headers(
-        &op_sk,
+        &osc1_sk,
         &format!("capiba:osc-contest:v1|{signal_id}|org-rpa1-coque-cidadao|{n_contest}"),
     );
     let resp = client
         .post(format!("{url_a}/api/signals/{signal_id}/contest"))
-        .header("x-capiba-operator-pubkey", &pk_h)
-        .header("x-capiba-operator-sig", &sig_h)
+        .header("x-capiba-org-pubkey", &pk_h)
+        .header("x-capiba-org-signature", &sig_h)
         .header("x-capiba-nonce", n_contest)
         .json(&json!({
             "community_org_id": "org-rpa1-coque-cidadao",
@@ -891,23 +909,46 @@ async fn p2_two_live_nodes_s2_sync_paraconsistent_conflict_and_equivocation_cert
         .expect("contest a");
     assert_eq!(resp.status(), StatusCode::OK);
 
-    let n_confirm = "s2-confirm-1";
-    let (pk_h, sig_h) = sign_op_headers(
-        &op_sk,
-        &format!("capiba:osc-confirm_resolution:v1|{signal_id}|org-rpa1-coque-cidadao|{n_confirm}"),
+    let n_confirm_1 = "s2-confirm-1";
+    let (pk_h1, sig_h1) = sign_op_headers(
+        &osc1_sk,
+        &format!("capiba:osc-confirm_resolution:v1|{signal_id}|org-rpa1-coque-cidadao|{n_confirm_1}"),
     );
+    let ev_conf_b1 = capiba_core::sha256::sha256_hex(b"s2-confirm-particao-b-1");
     let resp = client
         .post(format!("{url_b}/api/signals/{signal_id}/confirm-resolution"))
-        .header("x-capiba-operator-pubkey", &pk_h)
-        .header("x-capiba-operator-sig", &sig_h)
-        .header("x-capiba-nonce", n_confirm)
+        .header("x-capiba-org-pubkey", &pk_h1)
+        .header("x-capiba-org-signature", &sig_h1)
+        .header("x-capiba-nonce", n_confirm_1)
         .json(&json!({
             "community_org_id": "org-rpa1-coque-cidadao",
-            "summary": "Suposta confirmação paralela em partição."
+            "summary": "Suposta confirmação paralela em partição (canal 1).",
+            "evidence_hash": ev_conf_b1
         }))
         .send()
         .await
-        .expect("confirm b");
+        .expect("confirm b 1");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let n_confirm_2 = "s2-confirm-2";
+    let (pk_h2, sig_h2) = sign_op_headers(
+        &osc2_sk,
+        &format!("capiba:osc-confirm_resolution:v1|{signal_id}|org-rpa2-norte-vivo|{n_confirm_2}"),
+    );
+    let ev_conf_b2 = capiba_core::sha256::sha256_hex(b"s2-confirm-particao-b-2");
+    let resp = client
+        .post(format!("{url_b}/api/signals/{signal_id}/confirm-resolution"))
+        .header("x-capiba-org-pubkey", &pk_h2)
+        .header("x-capiba-org-signature", &sig_h2)
+        .header("x-capiba-nonce", n_confirm_2)
+        .json(&json!({
+            "community_org_id": "org-rpa2-norte-vivo",
+            "summary": "Suposta confirmação paralela em partição (canal 2).",
+            "evidence_hash": ev_conf_b2
+        }))
+        .send()
+        .await
+        .expect("confirm b 2");
     assert_eq!(resp.status(), StatusCode::OK);
 
     // Sync both directions via S2!

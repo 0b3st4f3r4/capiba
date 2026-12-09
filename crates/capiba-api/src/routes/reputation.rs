@@ -29,6 +29,11 @@ use serde_json::{Value, json};
 
 use crate::dto::RankingQuery;
 use crate::error::ApiResult;
+use crate::routes::privacy::{
+    PUBLIC_SMALL_CELL_SUPPRESSION_MESSAGE, is_signal_embargoed, load_suppression_contexts_batch,
+    truncate_created_at_to_month_window,
+};
+use crate::routes::signals::find_sumula227_suppressed_ids_by_ids;
 use crate::routes::territories::compute_intersectional_equity_json_db;
 use crate::security::{
     authorize_operator_or_citizen_async, has_operator_headers, header_str,
@@ -414,10 +419,91 @@ pub async fn reputation_profile_handler(
     State(state): State<AppState>,
     AxumPath((entity_type, entity_id)): AxumPath<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    let profile = state
+    let mut profile = state
         .oltp
         .get_reputation_profile(&entity_type, &entity_id, None)
         .await?;
+    if !profile.recent_signals.is_empty() {
+        let sig_ids: Vec<String> = profile
+            .recent_signals
+            .iter()
+            .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let suppressed_ids = find_sumula227_suppressed_ids_by_ids(
+            &state,
+            &sig_ids,
+            entity_type == "contractor",
+        )
+        .await?;
+        profile.recent_signals.retain(|v| {
+            let sid_suppressed = v
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| suppressed_ids.contains(id));
+            let is_retracted = v
+                .get("trust_tier")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("retracted"));
+            !sid_suppressed && !is_retracted
+        });
+        if !profile.recent_signals.is_empty() {
+            let terr_ids: Vec<String> = profile
+                .recent_signals
+                .iter()
+                .filter_map(|v| {
+                    v.get("territory_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect();
+            let rem_ids: Vec<String> = profile
+                .recent_signals
+                .iter()
+                .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            let (supp_contexts, embargoed_ids) =
+                load_suppression_contexts_batch(&state, terr_ids, rem_ids).await?;
+            for item in &mut profile.recent_signals {
+                let sid = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let tid = item
+                    .get("territory_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let inline_emb = item
+                    .get("embargo_status")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_signal_embargoed);
+                let ctx_opt = supp_contexts.get(&tid);
+                let small_cell = ctx_opt.is_some_and(|c| c.small_cell_suppressed);
+                if (inline_emb || embargoed_ids.contains(&sid) || small_cell)
+                    && let Some(obj) = item.as_object_mut()
+                {
+                    obj.insert(
+                        String::from("summary"),
+                        Value::String(String::from(PUBLIC_SMALL_CELL_SUPPRESSION_MESSAGE)),
+                    );
+                    if let Some(created) = obj.get("created_at").and_then(Value::as_str) {
+                        obj.insert(
+                            String::from("created_at"),
+                            Value::String(truncate_created_at_to_month_window(created)),
+                        );
+                    }
+                    if ctx_opt.is_some_and(|c| c.is_sub_municipal()) {
+                        let mun = ctx_opt
+                            .and_then(|c| c.municipal_ancestor_id.clone())
+                            .unwrap_or_else(|| String::from("protected"));
+                        obj.insert(String::from("territory_id"), Value::String(mun));
+                        obj.insert(String::from("territory_name"), Value::Null);
+                    }
+                }
+            }
+        }
+    }
     let disclosure_level1 = build_level1_disclosure(&profile);
     let blind_spot = profile
         .official_outcome_index
@@ -488,11 +574,8 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 pub struct FieldProtocolSafetyAuditDto {
-    #[serde(default)]
     pub pwa_installed_in_coercion_area: bool,
-    #[serde(default)]
     pub real_cpf_used: bool,
-    #[serde(default = "default_true")]
     pub local_storage_wiped: bool,
 }
 
@@ -790,7 +873,11 @@ pub async fn evaluate_participatory_validation_handler(
     let default_safety = req
         .safety_audit
         .map(FieldProtocolSafetyAudit::from)
-        .unwrap_or_else(FieldProtocolSafetyAudit::safe_default);
+        .unwrap_or(FieldProtocolSafetyAudit {
+            pwa_installed_in_coercion_area: false,
+            real_cpf_used: false,
+            local_storage_wiped: false,
+        });
 
     let mut records = Vec::with_capacity(req.sessions.len());
     for s in req.sessions {
@@ -1024,5 +1111,25 @@ mod tests {
         empty_prof.reputation.binding_axis_label = None;
         let de = build_level1_disclosure(&empty_prof);
         assert_eq!(de["regime"], "quarantine");
+    }
+
+    #[test]
+    fn field_protocol_safety_audit_dto_fails_closed_when_fields_omitted() {
+        assert!(
+            serde_json::from_str::<FieldProtocolSafetyAuditDto>(r#"{}"#).is_err(),
+            "empty safety_audit object must be rejected"
+        );
+        assert!(
+            serde_json::from_str::<FieldProtocolSafetyAuditDto>(
+                r#"{"pwa_installed_in_coercion_area": false, "real_cpf_used": false}"#
+            )
+            .is_err(),
+            "omitting local_storage_wiped must not default to true"
+        );
+        let parsed = serde_json::from_str::<FieldProtocolSafetyAuditDto>(
+            r#"{"pwa_installed_in_coercion_area": false, "real_cpf_used": false, "local_storage_wiped": true}"#,
+        )
+        .expect("explicit safety audit must parse");
+        assert!(FieldProtocolSafetyAudit::from(parsed).is_compliant());
     }
 }

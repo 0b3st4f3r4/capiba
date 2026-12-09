@@ -105,8 +105,10 @@ pub fn create_router_with_security(state: AppState, security_cfg: SecurityConfig
             "/api/auth/me",
             get(auth::auth_me_handler)
                 .patch(auth::auth_update_profile_handler)
-                .put(auth::auth_update_profile_handler),
+                .put(auth::auth_update_profile_handler)
+                .delete(auth::auth_delete_me_handler),
         )
+        .route("/api/auth/export", get(auth::auth_export_handler))
         .route("/api/auth/logout", post(auth::auth_logout_handler))
         .route(
             "/api/auth/eligibility-pass",

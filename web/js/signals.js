@@ -8,6 +8,7 @@ import {
   getQueueStats,
   importDtnBundleJson,
   previewDtnBundleJson,
+  purgeSafeChannelDrafts,
   syncPendingSignals
 } from "../offline-queue.js";
 import {
@@ -25,8 +26,15 @@ import {
   apiRequest,
   createSlotSignal,
   fetchTerritoryContractedSubjects,
+  getApiBaseUrl,
   submitSignal
 } from "./api.js";
+import {
+  computeSafeChannelSuperBucket,
+  encryptSafeChannelEnvelope,
+  sendSafeChannelMessage,
+  wipeSafeChannelMemory
+} from "./solar-ephemeris.js";
 import {
   buildCorroborateMessage,
   buildSignalMessage,
@@ -275,6 +283,8 @@ export function collectSignalFormPayload() {
   const summary = $("#signal-summary").value.trim();
   const external_protocol_channel = $("#signal-ext-channel")?.value || null;
   const external_protocol_code = $("#signal-ext-code")?.value.trim() || null;
+  const protective_mode = Boolean($("#signal-protective-mode")?.checked);
+  const safe_channel_mode = Boolean($("#signal-safe-channel-mode")?.checked);
 
   return {
     territory_id,
@@ -286,6 +296,8 @@ export function collectSignalFormPayload() {
     summary,
     external_protocol_channel,
     external_protocol_code,
+    protective_mode: protective_mode || safe_channel_mode,
+    safe_channel_mode,
     ...(subj
       ? {
           target_subject_kind: subj.subject_kind || null,
@@ -370,6 +382,7 @@ export async function handleSubmitSignal(event) {
     summary: payload.summary,
     external_protocol_channel: payload.external_protocol_channel,
     external_protocol_code: payload.external_protocol_code,
+    ...(payload.protective_mode ? { protective_mode: true } : {}),
     ...(payload.target_subject_kind ? { target_subject_kind: payload.target_subject_kind } : {}),
     ...(payload.contract_id ? { contract_id: payload.contract_id } : {}),
     ...(payload.contractor_id ? { contractor_id: payload.contractor_id } : {}),
@@ -378,7 +391,77 @@ export async function handleSubmitSignal(event) {
     ...(payload.concession_id ? { concession_id: payload.concession_id } : {})
   };
 
+  if (payload.safe_channel_mode) {
+    try {
+      const rawPubKey = ($("#signal-safe-channel-pubkey")?.value || "").trim();
+      if (!rawPubKey) {
+        throw new Error(
+          "Informe a chave pública ECDH P-256 do destinatário para cifrar no Canal Seguro v2."
+        );
+      }
+      let recipientKey = rawPubKey;
+      if (rawPubKey.startsWith("{")) {
+        recipientKey = JSON.parse(rawPubKey);
+      }
+      const seedVal = ($("#signal-safe-channel-seed")?.value || "").trim();
+      const dayEpoch = Math.floor(Date.now() / 86_400_000);
+      const superBucket = seedVal
+        ? await computeSafeChannelSuperBucket(seedVal, dayEpoch)
+        : Number($("#signal-safe-channel-bucket")?.value || 0);
+      const plaintext = JSON.stringify({
+        ...baseBody,
+        protective_mode: true,
+        channel: "safe_channel_v2",
+        created_at: new Date().toISOString()
+      });
+      const packet = await encryptSafeChannelEnvelope(plaintext, recipientKey, {
+        superBucket,
+        dayEpoch
+      });
+      const resp = await sendSafeChannelMessage(packet, {
+        borrowedDevice: true,
+        baseUrl: getApiBaseUrl(),
+        wipeImmediately: true
+      });
+      await purgeSafeChannelDrafts();
+      wipeSafeChannelMemory();
+      try {
+        window.sessionStorage.removeItem(SIGNAL_DRAFT_STORAGE_KEY);
+      } catch {
+        // Optional storage
+      }
+      state.deviceLocation = null;
+      $("#signal-summary").value = "";
+      if ($("#signal-ext-code")) $("#signal-ext-code").value = "";
+      receiptBox.hidden = false;
+      receiptBox.innerHTML = `
+        <h3>Envelope cifrado enviado pelo Canal Seguro Nativo v2</h3>
+        <p style="margin:0.25rem 0;">
+          Super-bucket: <strong>${escapeHtml(resp.super_bucket ?? superBucket)}</strong> ·
+          Sequência: <strong class="mono">#${escapeHtml(resp.bucket_seq ?? resp.seq ?? "—")}</strong> ·
+          Padding: <strong>${escapeHtml(packet.padded_len)} B</strong> ·
+          Rascunhos locais e memória volátil apagados automaticamente.
+        </p>
+      `;
+      await refreshOfflineQueueBar();
+      showToast("Envelope enviado pelo Canal Seguro v2 e rascunhos locais limpos.");
+    } catch (scErr) {
+      errorBox.hidden = false;
+      errorBox.innerHTML = `<h3>Erro no Canal Seguro Nativo v2</h3><p>${escapeHtml(scErr.message)}</p>`;
+    } finally {
+      submitBtn.disabled = false;
+    }
+    return;
+  }
+
   if (navigator.onLine === false) {
+    if (payload.protective_mode) {
+      await purgeSafeChannelDrafts();
+      errorBox.hidden = false;
+      errorBox.innerHTML = `<h3>Modo protetivo offline bloqueado por segurança</h3><p>Relatos em modo protetivo não são gravados em texto claro na fila offline local (<code>capiba_offline_db</code>) para proteger você em caso de apreensão do aparelho.</p>`;
+      submitBtn.disabled = false;
+      return;
+    }
     try {
       const qRes = await enqueueSignal(baseBody);
       receiptBox.hidden = false;
@@ -439,20 +522,32 @@ export async function handleSubmitSignal(event) {
       apiRequestFn: apiRequest
     });
 
+    const devLoc = state.deviceLocation
+      ? {
+          device_lat: state.deviceLocation.lat,
+          device_lon: state.deviceLocation.lon,
+          device_accuracy_m: state.deviceLocation.accuracy_m
+        }
+      : {};
+    state.deviceLocation = null;
+
     const receipt = await submitSignal({
       ...baseBody,
       eligibility_pass: signed.eligibility_pass,
       ephemeral_pubkey_hex: signed.ephemeral_pubkey_hex,
       nonce: signed.nonce,
       signature_hex: signed.signature_hex,
-      ...(state.deviceLocation
-        ? {
-            device_lat: state.deviceLocation.lat,
-            device_lon: state.deviceLocation.lon,
-            device_accuracy_m: state.deviceLocation.accuracy_m
-          }
-        : {})
+      ...devLoc
     });
+
+    if (payload.protective_mode) {
+      await purgeSafeChannelDrafts();
+      try {
+        window.sessionStorage.removeItem(SIGNAL_DRAFT_STORAGE_KEY);
+      } catch {
+        // Optional storage
+      }
+    }
 
     const isContractTarget =
       baseBody.target_subject_kind === "public_contract" ||
@@ -688,6 +783,15 @@ export async function handleMeToo(signalId, territoryId = "") {
       apiRequestFn: apiRequest
     });
 
+    const devLoc = state.deviceLocation
+      ? {
+          device_lat: state.deviceLocation.lat,
+          device_lon: state.deviceLocation.lon,
+          device_accuracy_m: state.deviceLocation.accuracy_m
+        }
+      : {};
+    state.deviceLocation = null;
+
     const res = await apiRequest(`/api/signals/${encodeURIComponent(signalId)}/me-too`, {
       method: "POST",
       body: {
@@ -695,13 +799,7 @@ export async function handleMeToo(signalId, territoryId = "") {
         ephemeral_pubkey_hex: signed.ephemeral_pubkey_hex,
         nonce: signed.nonce,
         signature_hex: signed.signature_hex,
-        ...(state.deviceLocation
-          ? {
-              device_lat: state.deviceLocation.lat,
-              device_lon: state.deviceLocation.lon,
-              device_accuracy_m: state.deviceLocation.accuracy_m
-            }
-          : {})
+        ...devLoc
       }
     });
     showToast(
@@ -747,6 +845,10 @@ function updateSignalSummaryFeedback() {
 
 function saveSignalDraft() {
   try {
+    if ($("#signal-protective-mode")?.checked || $("#signal-safe-channel-mode")?.checked) {
+      window.sessionStorage.removeItem(SIGNAL_DRAFT_STORAGE_KEY);
+      return;
+    }
     const payload = collectSignalFormPayload();
     if (payload.summary || payload.external_protocol_code) {
       window.sessionStorage.setItem(SIGNAL_DRAFT_STORAGE_KEY, JSON.stringify(payload));
@@ -1000,6 +1102,67 @@ export function bindSignalEvents() {
     }
   });
   $("#signal-domain")?.addEventListener("change", loadSimilarSignals);
+  const syncProtectiveDraftPolicy = async () => {
+    const prot = Boolean($("#signal-protective-mode")?.checked || $("#signal-safe-channel-mode")?.checked);
+    if (prot) {
+      try {
+        window.sessionStorage.removeItem(SIGNAL_DRAFT_STORAGE_KEY);
+      } catch {
+        // Optional storage
+      }
+      await purgeSafeChannelDrafts();
+      try {
+        navigator.serviceWorker?.controller?.postMessage({
+          type: "CAPIBA_SET_EPHEMERAL_MODE",
+          enabled: true
+        });
+      } catch {
+        // Optional SW
+      }
+    }
+    const btn = $("#btn-submit-signal");
+    if (btn) {
+      btn.textContent = $("#signal-safe-channel-mode")?.checked
+        ? "Enviar pelo Canal Seguro v2 (Dead-Drop)"
+        : "Registrar sinal no Ledger";
+    }
+  };
+  $("#signal-protective-mode")?.addEventListener("change", syncProtectiveDraftPolicy);
+  $("#signal-safe-channel-mode")?.addEventListener("change", syncProtectiveDraftPolicy);
+  $("#signal-safe-channel-seed")?.addEventListener("input", async (ev) => {
+    const seed = (ev.target.value || "").trim();
+    const bucketSel = $("#signal-safe-channel-bucket");
+    if (!seed || !bucketSel) return;
+    try {
+      const b = await computeSafeChannelSuperBucket(seed);
+      bucketSel.value = String(b);
+    } catch {
+      // Ignore WebCrypto unavailable
+    }
+  });
+  $("#btn-purge-safe-drafts")?.addEventListener("click", async () => {
+    const res = await purgeSafeChannelDrafts();
+    wipeSafeChannelMemory();
+    try {
+      window.sessionStorage.removeItem(SIGNAL_DRAFT_STORAGE_KEY);
+    } catch {
+      // Optional storage
+    }
+    try {
+      navigator.serviceWorker?.controller?.postMessage({
+        type: "CAPIBA_PURGE_SAFE_CHANNEL_DRAFTS"
+      });
+    } catch {
+      // Optional SW
+    }
+    if ($("#signal-summary")) $("#signal-summary").value = "";
+    if ($("#signal-ext-code")) $("#signal-ext-code").value = "";
+    updateSignalSummaryFeedback();
+    await refreshOfflineQueueBar();
+    showToast(
+      `Limpeza protetiva concluída (${res?.purged || 0} rascunho(s) removidos e memória zerada).`
+    );
+  });
   $("#btn-preview-routing")?.addEventListener("click", handlePreviewRouting);
   $("#signal-form")?.addEventListener("submit", handleSubmitSignal);
   $("#btn-sync-offline-queue")?.addEventListener("click", () =>

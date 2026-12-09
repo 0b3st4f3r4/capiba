@@ -176,6 +176,12 @@
                   </svg>
                   <span>Localização &amp; Privacidade</span>
                 </button>
+                <button type="button" id="service-dock-panic-btn" class="service-dock-quick-btn" aria-label="Botão de pânico: apagar chaves, rascunhos e caches locais">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="9" y1="9" x2="15" y2="15"/><line x1="15" y1="9" x2="9" y2="15"/>
+                  </svg>
+                  <span>Limpeza de Pânico</span>
+                </button>
               </div>
             </div>
           </section>
@@ -260,6 +266,16 @@
       </nav>
 
       <div class="app-topbar-right">
+        <button
+          type="button"
+          id="btn-panic-wipe-topbar"
+          class="btn btn-danger btn-sm"
+          aria-label="Botão de pânico: apagar chaves, rascunhos e caches locais (Alt+Shift+X)"
+          aria-keyshortcuts="Alt+Shift+X"
+          title="Limpeza total de pânico: apaga chaves Ed25519, fila offline, caches e sessão (Alt+Shift+X)"
+        >
+          Saída Rápida
+        </button>
         <button
           type="button"
           id="topbar-omnibox-btn"
@@ -879,9 +895,14 @@
         </p>
         <div class="emergency-actions">
           <a class="btn btn-danger btn-sm" href="tel:100">Ligar Disque 100 (Direitos Humanos)</a>
-          <a class="btn btn-secondary btn-sm" href="tel:190">Ligar 190 (Polícia Militar)</a>
+          <a class="btn btn-secondary btn-sm" href="tel:190">Risco físico imediato: 190 (se envolver agente armado local, acione Disque 100 ou Defensoria)</a>
         </div>
       </aside>
+
+      <div id="signal-coercion-warning" class="error-box" hidden role="note" aria-live="polite">
+        <strong>Alerta de território sob risco de coerção ou sombra digital:</strong>
+        evite instalar este aplicativo no aparelho pessoal; prefira modo protetivo, Canal Seguro v2 em memória volátil ou registro em ponto neutro / papel sem marca.
+      </div>
 
       <div class="split-grid">
         <article class="card">
@@ -973,11 +994,58 @@
                   placeholder="Ex.: Falta de atendimento odontológico e fila de 3 meses na UBS da região, afetando famílias do bairro."
                 ></textarea>
                 <div class="form-counter-row">
-                  <span class="field-hint">Nunca cite nomes pessoais, CPF, RG ou telefone.</span>
+                  <span class="field-hint">Nunca cite nomes pessoais, CPF, RG ou telefone. Rascunhos locais ficam apenas em memória se o modo protetivo estiver ativo.</span>
                   <span id="signal-summary-counter">0/500</span>
                 </div>
                 <p id="signal-pii-hint" class="domain-validation-hint invalid" hidden role="status"></p>
               </div>
+
+              <div class="field">
+                <label class="auth-checkbox-row" for="signal-protective-mode">
+                  <input type="checkbox" id="signal-protective-mode" name="protective_mode">
+                  <span><strong>Modo protetivo (embargo +168h):</strong> ocultar da vitrine pública enquanto aguarda proteção de garantidores e não salvar rascunho local</span>
+                </label>
+              </div>
+
+              <details class="form-optional-details" id="signal-safe-channel-details">
+                <summary>Canal Seguro Nativo v2 (Dead-Drop ECDH P-256 + AES-GCM · sem login e sem rascunho)</summary>
+                <div class="form-grid u-mt-sm">
+                  <div class="field">
+                    <label class="auth-checkbox-row" for="signal-safe-channel-mode">
+                      <input type="checkbox" id="signal-safe-channel-mode" name="safe_channel_mode">
+                      <span>Enviar exclusivamente pelo Canal Seguro Nativo v2 (cifragem ponta-a-ponta no navegador, zero cookie/IndexedDB e limpeza imediata de rascunhos)</span>
+                    </label>
+                  </div>
+                  <div class="form-grid two-col">
+                    <div class="field">
+                      <label for="signal-safe-channel-bucket">Super-bucket (0 a 7)</label>
+                      <select id="signal-safe-channel-bucket" name="safe_channel_bucket">
+                        <option value="0">Bucket 0</option>
+                        <option value="1">Bucket 1</option>
+                        <option value="2">Bucket 2</option>
+                        <option value="3">Bucket 3</option>
+                        <option value="4">Bucket 4</option>
+                        <option value="5">Bucket 5</option>
+                        <option value="6">Bucket 6</option>
+                        <option value="7">Bucket 7</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="signal-safe-channel-seed">Semente do destinatário (opcional para calcular bucket do dia)</label>
+                      <input type="text" id="signal-safe-channel-seed" placeholder="Ex.: defensoria-pe-ouvidoria" autocomplete="off">
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="signal-safe-channel-pubkey">Chave pública ECDH P-256 do destinatário (Base64url 65B ou JWK JSON)</label>
+                    <textarea id="signal-safe-channel-pubkey" rows="2" placeholder="Cole a chave pública P-256 do destinatário confiável (Base64url ou JSON JWK)" autocomplete="off"></textarea>
+                  </div>
+                  <div class="btn-row u-mt-0">
+                    <button type="button" id="btn-purge-safe-drafts" class="btn btn-secondary btn-sm">
+                      Limpar rascunhos protetivos e memória volátil agora
+                    </button>
+                  </div>
+                </div>
+              </details>
 
               <details class="form-optional-details">
                 <summary>Detalhes opcionais (equipamento, esfera, protocolo 156 / Fala.BR / SEI)</summary>
@@ -1209,6 +1277,14 @@
             </div>
 
             <div class="field field-span-2">
+              <label class="auth-checkbox-row" for="vault-protective-mode">
+                <input type="checkbox" id="vault-protective-mode" checked>
+                <span><strong>Modo protetivo v2 (cegar território com sal aleatório):</strong> oculta o município no ledger usando <code>territory_commitment</code> e exige guardar o <code>seal_salt_hex</code> offline</span>
+              </label>
+              <span class="field-hint">Recomendado em relatos de retaliação, assédio ou coerção institucional. Em cidades &lt; 5 mil hab. e bairros/distritos, o cegamento é reforçado automaticamente.</span>
+            </div>
+
+            <div class="field field-span-2">
               <div class="btn-row u-mt-0">
                 <button type="submit" id="btn-vault-seal" class="btn btn-primary btn-sm" disabled>
                   Selar Hash no Cofre Temporal (Ed25519 + PQC)
@@ -1355,7 +1431,13 @@
 
   <footer class="app-footer">
     <span>Capiba · Brasil (5.571 municípios) · Rust + Assinatura PQC + Zero build, energia mínima, auditabilidade SHA-256.</span>
-    <span>Conformidade ECA &amp; LGPD · Emergências individuais: Disque 100 / 190.</span>
+    <span>Conformidade ECA &amp; LGPD · Emergências: Disque 100 / Defensoria (190 com cautela se envolver abuso local).</span>
+    <span class="app-footer-license">
+      Software livre sob licença <strong>AGPL-3.0-only</strong> (GNU Affero General Public License v3.0, §13) — Oferta pública e gratuita do
+      <a href="https://github.com/0b3st4f3r4/capiba" target="_blank" rel="noopener noreferrer">Código-Fonte Correspondente (Corresponding Source)</a>
+      · <a href="https://github.com/0b3st4f3r4/capiba/blob/main/LICENSE-AGPL-3.0" target="_blank" rel="noopener noreferrer">Licença AGPL-3.0</a>
+      · Núcleo formal em <code>MIT OR Apache-2.0</code> (<a href="https://github.com/0b3st4f3r4/capiba/blob/main/NOTICE" target="_blank" rel="noopener noreferrer">NOTICE</a>).
+    </span>
   </footer>
 
   <!-- ========================================================================
@@ -1881,6 +1963,12 @@ OPENAI_API_KEY="sk-..."
             </div>
           </div>
           <div class="field u-span-full">
+            <label class="auth-checkbox-row" for="reg-lgpd-consent">
+              <input type="checkbox" id="reg-lgpd-consent" checked required>
+              <span>Concordo com o tratamento de dados estritamente no cofre isolado de identidade (LGPD Arts. 18 e 46 · termo versão <code>lgpd-v1-2026</code>), com direito a portabilidade e exclusão imediata.</span>
+            </label>
+          </div>
+          <div class="field u-span-full">
             <button type="submit" class="btn btn-primary">Criar conta e enviar código 2FA</button>
           </div>
         </form>
@@ -1978,6 +2066,12 @@ OPENAI_API_KEY="sk-..."
                 <input type="text" id="govbr-complete-pep-org" maxlength="160" placeholder="Ex.: Prefeitura do seu município, Câmara Municipal, Secretaria de Saúde">
               </div>
             </div>
+          </div>
+          <div class="field field-span-2">
+            <label class="auth-checkbox-row" for="govbr-complete-lgpd-consent">
+              <input type="checkbox" id="govbr-complete-lgpd-consent" checked required>
+              <span>Concordo com o tratamento no cofre isolado de identidade (LGPD Arts. 18 e 46 · termo versão <code>lgpd-v1-2026</code>).</span>
+            </label>
           </div>
           <div class="btn-row field-span-2">
             <button type="submit" class="btn btn-primary">Concluir cadastro via gov.br</button>
@@ -2140,8 +2234,11 @@ OPENAI_API_KEY="sk-..."
           </form>
           <ul id="active-stays-list" class="item-list u-mt-sm"></ul>
         </div>
-        <div class="btn-row">
-          <button type="button" id="btn-logout" class="btn btn-danger btn-sm">Sair da conta</button>
+        <div class="btn-row u-flex-wrap">
+          <button type="button" id="btn-auth-export-data" class="btn btn-secondary btn-sm">Exportar meus dados (LGPD Art. 18)</button>
+          <button type="button" id="btn-auth-delete-account" class="btn btn-danger btn-sm">Excluir / anonimizar conta (LGPD)</button>
+          <button type="button" id="btn-logout" class="btn btn-secondary btn-sm">Sair da conta (limpar aparelho)</button>
+          <button type="button" id="btn-auth-panic-wipe" class="btn btn-danger btn-sm">Limpeza de Pânico (Apagar Tudo)</button>
         </div>
       </div>
     </div>

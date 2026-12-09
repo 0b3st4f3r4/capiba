@@ -548,3 +548,195 @@
         assert!(!log_json.contains("Vereador"));
         assert!(!log_json.contains("Câmara Municipal"));
     }
+
+    #[test]
+    fn lgpd_consent_export_delete_and_email_challenge_ttl_redaction() {
+        let (id_conn, pub_conn) = setup_dual_dbs_with_territories();
+        let salt = "test-salt-lgpd-art18";
+
+        // 1. Recusa explícita de consentimento LGPD deve falhar com 422
+        let denied = register_citizen(
+            &id_conn,
+            &pub_conn,
+            RegisterCitizenInput {
+                cpf_raw: String::from("52998224725"),
+                password: String::from("SenhaLgpd#2026"),
+                display_name: String::from("Recusou LGPD"),
+                housing_status: String::from("fixed_residence"),
+                cep: Some(String::from("50740-000")),
+                address_street: Some(String::from("Rua da Várzea, 10")),
+                address_neighborhood: String::from("Várzea"),
+                territory_id: Some(String::from("br-pe-recife-varzea")),
+                lgpd_consent_accepted: Some(false),
+                ..Default::default()
+            },
+            salt,
+        )
+        .expect_err("explicitly declined LGPD consent must fail");
+        assert!(matches!(denied, StoreError::Auth { status: 422, .. }));
+
+        // 2. Registro com versão de consentimento explícita + e-mail + estadia
+        let acc = register_citizen_account_only(
+            &id_conn,
+            &pub_conn,
+            RegisterCitizenInput {
+                cpf_raw: String::from("52998224725"),
+                password: String::from("SenhaLgpd#2026"),
+                display_name: String::from("Titular LGPD"),
+                email: Some(String::from("titular.lgpd@exemplo.org")),
+                two_factor_email_enabled: Some(true),
+                housing_status: String::from("fixed_residence"),
+                cep: Some(String::from("50740-000")),
+                address_street: Some(String::from("Rua da Várzea, 100")),
+                address_neighborhood: String::from("Várzea"),
+                territory_id: Some(String::from("br-pe-recife-varzea")),
+                lgpd_consent_version: Some(String::from("lgpd-v2-2026")),
+                lgpd_consent_accepted: Some(true),
+                ..Default::default()
+            },
+            salt,
+        )
+        .expect("register lgpd");
+        assert_eq!(acc.lgpd_consent_version, "lgpd-v2-2026");
+        assert!(acc.lgpd_consent_accepted_at.is_some());
+        assert!(acc.lgpd_consent_revoked_at.is_none());
+
+        let (token, _) = create_session(&id_conn, &acc.id).expect("session");
+        create_temporary_stay(
+            &id_conn,
+            &pub_conn,
+            &acc.id,
+            "br-pe-recife-bv",
+            "work_or_study",
+            None,
+            10,
+        )
+        .expect("stay");
+
+        // 3. Consumo de OTP redige target_email e criação subsequente expurga desafios expirados
+        let ch = create_email_2fa_challenge(
+            &id_conn,
+            &acc.id,
+            "verify_email",
+            "titular.lgpd@exemplo.org",
+            salt,
+        )
+        .expect("otp 1");
+        verify_email_2fa_challenge(&id_conn, &ch.challenge_id, &ch.code, salt).expect("verify otp");
+        let stored_email_after_consume: String = id_conn
+            .query_row(
+                "SELECT target_email FROM citizen_email_challenges WHERE id = ?1",
+                [&ch.challenge_id],
+                |r| r.get(0),
+            )
+            .expect("consumed challenge row");
+        assert_eq!(stored_email_after_consume, "[redacted]");
+
+        // Insere desafio vencido há 2 horas e verifica expurgo automático na criação de novo desafio
+        let expired_ts = (Utc::now() - Duration::hours(2))
+            .format("%Y-%m-%dT%H:%M:%S+00:00")
+            .to_string();
+        id_conn
+            .execute(
+                "INSERT INTO citizen_email_challenges (
+                    id, account_id, purpose, target_email, code_hash,
+                    attempts, max_attempts, expires_at, consumed_at, created_at
+                ) VALUES ('expired-ch-1', ?1, 'login_2fa', 'old@exemplo.org', 'hash', 0, 5, ?2, NULL, ?2)",
+                params![acc.id, expired_ts],
+            )
+            .expect("insert expired challenge");
+        let _ch2 = create_email_2fa_challenge(
+            &id_conn,
+            &acc.id,
+            "login_2fa",
+            "titular.lgpd@exemplo.org",
+            salt,
+        )
+        .expect("otp 2 triggers ttl purge");
+        let expired_left: i64 = id_conn
+            .query_row(
+                "SELECT COUNT(*) FROM citizen_email_challenges WHERE id = 'expired-ch-1'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count expired");
+        assert_eq!(expired_left, 0, "expired email challenge must be purged by TTL");
+
+        // 4. Atualização e revogação de consentimento + exportação (portabilidade JSON Art. 18, V)
+        let policy = ProfileUpdatePolicy::default();
+        let (revoked_acc, _) = update_citizen_profile(
+            &id_conn,
+            &pub_conn,
+            &acc.id,
+            UpdateCitizenProfileInput {
+                revoke_lgpd_consent: Some(true),
+                ..Default::default()
+            },
+            salt,
+            policy,
+        )
+        .expect("revoke consent");
+        assert!(revoked_acc.lgpd_consent_revoked_at.is_some());
+
+        let exported =
+            export_citizen_data(&id_conn, &pub_conn, &acc.id, policy).expect("export lgpd");
+        assert_eq!(exported["schema_version"], "capiba-lgpd-export-v1");
+        assert_eq!(exported["citizen"]["display_name"], "Titular LGPD");
+        assert_eq!(exported["citizen"]["lgpd_consent"]["version"], "lgpd-v2-2026");
+        assert!(exported["citizen"]["lgpd_consent"]["revoked_at"].is_string());
+        assert_eq!(exported["temporary_stays_history"].as_array().unwrap().len(), 1);
+        assert_eq!(exported["profile_update_history"].as_array().unwrap().len(), 1);
+        fn assert_no_secret_keys(v: &serde_json::Value) {
+            match v {
+                serde_json::Value::Object(map) => {
+                    for (k, val) in map {
+                        assert!(
+                            !matches!(
+                                k.as_str(),
+                                "password_hash"
+                                    | "cpf_hash"
+                                    | "email_hash"
+                                    | "address_hash"
+                                    | "token_hash"
+                                    | "code_hash"
+                                    | "pkce_verifier"
+                            ),
+                            "export must never expose secret key {k}"
+                        );
+                        assert_no_secret_keys(val);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for item in arr {
+                        assert_no_secret_keys(item);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_no_secret_keys(&exported);
+
+        // 5. Eliminação / anonimização completa (LGPD Art. 18, VI)
+        let del = delete_citizen_account(&id_conn, &acc.id).expect("delete account");
+        assert_eq!(del["deleted"], true);
+        assert_eq!(del["anonymized"], true);
+        assert!(get_citizen_by_token(&id_conn, &token).expect("lookup").is_none());
+
+        for tbl in [
+            "citizen_accounts",
+            "citizen_sessions",
+            "citizen_temporary_stays",
+            "citizen_profile_updates",
+            "citizen_email_challenges",
+        ] {
+            let col = if tbl == "citizen_accounts" { "id" } else { "account_id" };
+            let cnt: i64 = id_conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {tbl} WHERE {col} = ?1"),
+                    [&acc.id],
+                    |r| r.get(0),
+                )
+                .expect("count after delete");
+            assert_eq!(cnt, 0, "{tbl} must have zero rows after DELETE /api/auth/me");
+        }
+    }

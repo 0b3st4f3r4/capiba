@@ -416,24 +416,34 @@ async fn codd_zero_penalty_null_integrity_non_collapsible_critical_no_cross_cont
                 None,
             )
             .expect("corr saude");
-            let ev_codd_2 = capiba_core::sha256::sha256_hex(b"oficio-codd-2");
+            let ev_codd_2 = capiba_core::sha256::sha256_hex(format!("oficio-codd-2-{i}").as_bytes());
             record_authority_response(
                 &mut conn,
                 &s.signal_id,
                 &s.primary_authority_unit_id,
-                "Abastecimento regularizado na unidade.",
+                &format!("Abastecimento regularizado na unidade ({i})."),
                 Some(&ev_codd_2),
                 true,
             )
             .expect("resp saude");
+            let ev_conf_1 = capiba_core::sha256::sha256_hex(format!("confirm-codd-1-{i}").as_bytes());
+            let ev_conf_2 = capiba_core::sha256::sha256_hex(format!("confirm-codd-2-{i}").as_bytes());
             capiba_store::algedonia_repo::confirm_community_resolution(
                 &mut conn,
                 &s.signal_id,
                 "org-rpa6-ibura-em-rede",
-                "Comunidade confirmou entrega na unidade.",
-                None,
+                &format!("Comunidade confirmou entrega na unidade ({i}) - canal 1."),
+                Some(&ev_conf_1),
             )
-            .expect("confirm saude");
+            .expect("confirm saude 1");
+            capiba_store::algedonia_repo::confirm_community_resolution(
+                &mut conn,
+                &s.signal_id,
+                "org-rpa1-coque-cidadao",
+                &format!("Segunda OSC confirmou regularização ({i}) - canal 2."),
+                Some(&ev_conf_2),
+            )
+            .expect("confirm saude 2");
         }
         // Materialize Salvador snapshot to validate untruncated ranking
         capiba_store::reputation_repo::refresh_territory_stoch_snapshot(&conn, "br-ba-salvador")

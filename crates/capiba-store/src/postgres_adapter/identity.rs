@@ -16,17 +16,18 @@ use tokio_postgres::Row;
 use uuid::Uuid;
 
 use crate::auth_repo::{
-    CitizenAccount, CompleteGovBrRegistrationInput, EMAIL_OTP_MAX_ATTEMPTS,
-    EMAIL_OTP_RESEND_COOLDOWN_SECS, EMAIL_OTP_TTL_SECS, EligibilityResult,
-    EmailOtpChallengeCreated, GOVBR_PENDING_TTL_SECS, GOVBR_STATE_TTL_SECS, GovBrClaimsInput,
-    GovBrLoginOutcome, GovBrOAuthState, MAX_DAILY_ELIGIBILITY_PASSES, MAX_TEMP_STAY_DAYS,
-    ProfileUpdatePolicy, ProfileUpdateQuota, RegisterCitizenInput, SESSION_TTL_DAYS,
-    TemporaryStayOut, TerritorialEligibilityPass, UpdateCitizenProfileInput,
-    append_pass_pep_claim, base64url_encode_no_pad, build_profile_json_from_parts,
-    compute_otp_hash, compute_profile_update_quota_from_timestamps, eligibility_pass_message,
+    CitizenAccount, CompleteGovBrRegistrationInput, DEFAULT_LGPD_CONSENT_VERSION,
+    EMAIL_OTP_MAX_ATTEMPTS, EMAIL_OTP_RESEND_COOLDOWN_SECS, EMAIL_OTP_TTL_SECS,
+    EligibilityResult, EmailOtpChallengeCreated, GOVBR_PENDING_TTL_SECS, GOVBR_STATE_TTL_SECS,
+    GovBrClaimsInput, GovBrLoginOutcome, GovBrOAuthState, IDENTITY_CHALLENGE_TTL_GRACE_SECS,
+    MAX_DAILY_ELIGIBILITY_PASSES, MAX_TEMP_STAY_DAYS, ProfileUpdatePolicy, ProfileUpdateQuota,
+    RegisterCitizenInput, SESSION_TTL_DAYS, TemporaryStayOut, TerritorialEligibilityPass,
+    UpdateCitizenProfileInput, append_pass_pep_claim, base64url_encode_no_pad,
+    build_citizen_export_json_from_parts, build_profile_json_from_parts, compute_otp_hash,
+    compute_profile_update_quota_from_timestamps, eligibility_pass_message,
     generate_random_b64url, generate_session_token, generate_six_digit_otp,
-    normalize_action_scope, normalize_and_validate_public_exposure, sanitize_return_to,
-    scoped_eligibility_pass_message, stay_reason_label,
+    normalize_action_scope, normalize_and_validate_public_exposure, normalize_lgpd_consent_version,
+    sanitize_return_to, scoped_eligibility_pass_message, stay_reason_label,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::utc_now_iso;
@@ -46,6 +47,7 @@ const CITIZEN_ACCOUNT_COLS: &str = "
     housing_status, cep, address_neighborhood, address_city, address_state,
     reference_facility_id, home_territory_id, home_rpa_id,
     public_exposure_status, public_exposure_role, public_exposure_org, public_exposure_relationship,
+    lgpd_consent_version, lgpd_consent_accepted_at, lgpd_consent_revoked_at,
     created_at, updated_at";
 
 const CITIZEN_ACCOUNT_COLS_CA: &str = "
@@ -55,6 +57,7 @@ const CITIZEN_ACCOUNT_COLS_CA: &str = "
     ca.housing_status, ca.cep, ca.address_neighborhood, ca.address_city, ca.address_state,
     ca.reference_facility_id, ca.home_territory_id, ca.home_rpa_id,
     ca.public_exposure_status, ca.public_exposure_role, ca.public_exposure_org, ca.public_exposure_relationship,
+    ca.lgpd_consent_version, ca.lgpd_consent_accepted_at, ca.lgpd_consent_revoked_at,
     ca.created_at, ca.updated_at";
 
 fn row_to_pg_account(r: &Row) -> CitizenAccount {
@@ -83,8 +86,13 @@ fn row_to_pg_account(r: &Row) -> CitizenAccount {
         public_exposure_role: r.get(19),
         public_exposure_org: r.get(20),
         public_exposure_relationship: r.get(21),
-        created_at: r.get(22),
-        updated_at: r.get(23),
+        lgpd_consent_version: r
+            .get::<_, Option<String>>(22)
+            .unwrap_or_else(|| String::from(DEFAULT_LGPD_CONSENT_VERSION)),
+        lgpd_consent_accepted_at: r.get(23),
+        lgpd_consent_revoked_at: r.get(24),
+        created_at: r.get(25),
+        updated_at: r.get(26),
     }
 }
 
@@ -309,10 +317,66 @@ async fn pg_ensure_email_available<C: GenericClient + Sync>(
     Ok(())
 }
 
+async fn pg_purge_expired_identity_records<C: GenericClient + Sync>(
+    id_client: &C,
+) -> StoreResult<usize> {
+    let now = Utc::now();
+    let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+    let grace_cutoff = (now - Duration::seconds(IDENTITY_CHALLENGE_TTL_GRACE_SECS))
+        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string();
+
+    id_client
+        .execute(
+            "UPDATE citizen_email_challenges
+             SET target_email = '[redacted]'
+             WHERE consumed_at IS NOT NULL AND target_email != '[redacted]'",
+            &[],
+        )
+        .await
+        .map_err(|e| pg_err("purge_redact_challenges", e))?;
+
+    let mut removed = 0u64;
+    removed += id_client
+        .execute(
+            "DELETE FROM citizen_email_challenges
+             WHERE expires_at <= $1 OR (consumed_at IS NOT NULL AND consumed_at <= $1)",
+            &[&grace_cutoff],
+        )
+        .await
+        .map_err(|e| pg_err("purge_email_challenges", e))?;
+    removed += id_client
+        .execute(
+            "DELETE FROM govbr_oauth_states
+             WHERE expires_at <= $1 OR (consumed_at IS NOT NULL AND consumed_at <= $1)",
+            &[&grace_cutoff],
+        )
+        .await
+        .map_err(|e| pg_err("purge_govbr_states", e))?;
+    removed += id_client
+        .execute(
+            "DELETE FROM govbr_pending_signups
+             WHERE expires_at <= $1 OR (consumed_at IS NOT NULL AND consumed_at <= $1)",
+            &[&grace_cutoff],
+        )
+        .await
+        .map_err(|e| pg_err("purge_govbr_pending", e))?;
+    removed += id_client
+        .execute(
+            "DELETE FROM citizen_sessions WHERE expires_at <= $1",
+            &[&now_str],
+        )
+        .await
+        .map_err(|e| pg_err("purge_sessions", e))?;
+
+    Ok(usize::try_from(removed).unwrap_or(usize::MAX))
+}
+
 async fn pg_create_session<C: GenericClient + Sync>(
     id_client: &C,
     account_id: &str,
 ) -> StoreResult<(String, String)> {
+    let _ = pg_purge_expired_identity_records(id_client).await;
     let raw_token = generate_session_token();
     let token_hash = sha256_hex(raw_token.as_bytes());
     let now = Utc::now();
@@ -519,6 +583,15 @@ async fn pg_register_citizen_account_only(
         input.public_exposure_org.as_deref(),
         input.public_exposure_relationship.as_deref(),
     )?;
+    if input.lgpd_consent_accepted == Some(false) {
+        return Err(StoreError::Auth {
+            status: 422,
+            message: String::from(
+                "É necessário aceitar o termo de consentimento LGPD para criar a conta.",
+            ),
+        });
+    }
+    let consent_version = normalize_lgpd_consent_version(input.lgpd_consent_version.as_deref())?;
 
     let clean_name = input.display_name.trim();
     if clean_name.chars().count() < 2 {
@@ -661,8 +734,9 @@ async fn pg_register_citizen_account_only(
                 housing_status, cep, address_neighborhood, address_city, address_state,
                 address_hash, reference_facility_id, home_territory_id, home_rpa_id,
                 public_exposure_status, public_exposure_role, public_exposure_org, public_exposure_relationship,
+                lgpd_consent_version, lgpd_consent_accepted_at, lgpd_consent_revoked_at,
                 created_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)",
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, NULL, $25, $26)",
             &[
                 &account_id,
                 &cpf_hash,
@@ -686,6 +760,8 @@ async fn pg_register_citizen_account_only(
                 &exposure.role,
                 &exposure.org,
                 &exposure.relationship,
+                &consent_version,
+                &now_str,
                 &now_str,
                 &now_str,
             ],
@@ -708,6 +784,7 @@ async fn pg_create_email_2fa_challenge<C: GenericClient + Sync>(
     target_email: &str,
     secret_salt: &str,
 ) -> StoreResult<EmailOtpChallengeCreated> {
+    let _ = pg_purge_expired_identity_records(id_client).await;
     if !matches!(purpose, "login_2fa" | "register_verify" | "verify_email") {
         return Err(StoreError::BadRequest(format!(
             "Finalidade de desafio 2FA inválida: {purpose}"
@@ -858,7 +935,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                     });
                 };
                 let account = row_to_pg_account(&r);
-                let stored_pw: String = r.get(24);
+                let stored_pw: String = r.get(27);
                 if !verify_password_argon2id_async(password.to_owned(), stored_pw).await? {
                     return Err(StoreError::Auth {
                         status: 401,
@@ -904,7 +981,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 });
             };
             let account = row_to_pg_account(&r);
-            let stored_pw: String = r.get(24);
+            let stored_pw: String = r.get(27);
             if !verify_password_argon2id_async(password.to_owned(), stored_pw).await? {
                 return Err(StoreError::Auth {
                     status: 401,
@@ -1130,7 +1207,10 @@ impl IdentityVaultStore for PostgresIdentityStore {
 
             id_client
                 .execute(
-                    "UPDATE citizen_email_challenges SET consumed_at = $1 WHERE id = $2",
+                    "UPDATE citizen_email_challenges
+                     SET consumed_at = $1,
+                         target_email = '[redacted]'
+                     WHERE id = $2",
                     &[&now_str, &cid],
                 )
                 .await
@@ -1211,6 +1291,317 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 &anchor_names,
                 quota,
             ))
+        })
+    }
+
+    fn export_citizen_data<'a>(
+        &'a self,
+        account_id: &'a str,
+        policy: ProfileUpdatePolicy,
+    ) -> BoxFuture<'a, StoreResult<Value>> {
+        Box::pin(async move {
+            let id_client = self.id_client().await?;
+            let pub_client = self.pub_client().await?;
+            let acc_sql =
+                format!("SELECT {CITIZEN_ACCOUNT_COLS} FROM citizen_accounts WHERE id = $1");
+            let acc_row = id_client
+                .query_opt(&acc_sql, &[&account_id])
+                .await
+                .map_err(|e| pg_err("export_select_account", e))?
+                .ok_or_else(|| StoreError::Auth {
+                    status: 404,
+                    message: String::from("Conta cidadã não encontrada."),
+                })?;
+            let account = row_to_pg_account(&acc_row);
+
+            let home_t: Option<(String, String, String)> = pub_client
+                .query_opt(
+                    "SELECT id, name, level FROM territories WHERE id = $1",
+                    &[&account.home_territory_id],
+                )
+                .await
+                .map_err(|e| pg_err("export_home_t", e))?
+                .map(|r| (r.get(0), r.get(1), r.get(2)));
+
+            let home_rpa: Option<(String, String, String)> = match account.home_rpa_id.as_deref() {
+                Some(rid) => pub_client
+                    .query_opt(
+                        "SELECT id, name, level FROM territories WHERE id = $1",
+                        &[&rid],
+                    )
+                    .await
+                    .map_err(|e| pg_err("export_home_rpa", e))?
+                    .map(|r| (r.get(0), r.get(1), r.get(2))),
+                None => None,
+            };
+
+            let active_stays =
+                pg_list_active_temporary_stays(&id_client, &pub_client, &account.id).await?;
+            let quota = pg_get_profile_update_quota(&id_client, &account.id, policy).await?;
+            let mut anchor_names = HashMap::new();
+            for st in &active_stays {
+                let anchor_id = st.rpa_id.as_deref().unwrap_or(&st.territory_id);
+                if !anchor_names.contains_key(anchor_id)
+                    && let Some(r) = pub_client
+                        .query_opt("SELECT name FROM territories WHERE id = $1", &[&anchor_id])
+                        .await
+                        .map_err(|e| pg_err("export_anchor_name", e))?
+                {
+                    anchor_names.insert(anchor_id.to_owned(), r.get::<_, String>(0));
+                }
+            }
+            let profile_json = build_profile_json_from_parts(
+                &account,
+                home_t,
+                home_rpa,
+                &active_stays,
+                &anchor_names,
+                quota,
+            );
+
+            let stay_rows = id_client
+                .query(
+                    "SELECT id, territory_id, rpa_id, stay_reason, cep, starts_at, expires_at, active
+                     FROM citizen_temporary_stays
+                     WHERE account_id = $1
+                     ORDER BY created_at DESC",
+                    &[&account_id],
+                )
+                .await
+                .map_err(|e| pg_err("export_stays", e))?;
+            let mut all_stays: Vec<TemporaryStayOut> = stay_rows
+                .into_iter()
+                .map(|r| TemporaryStayOut {
+                    id: r.get(0),
+                    territory_id: r.get(1),
+                    territory_name: None,
+                    rpa_id: r.get(2),
+                    stay_reason: r.get(3),
+                    cep: r.get(4),
+                    starts_at: r.get(5),
+                    expires_at: r.get(6),
+                    active: r.get::<_, i32>(7) != 0,
+                })
+                .collect();
+            for stay in &mut all_stays {
+                stay.territory_name = pub_client
+                    .query_opt(
+                        "SELECT name FROM territories WHERE id = $1",
+                        &[&stay.territory_id],
+                    )
+                    .await
+                    .map_err(|e| pg_err("export_stay_terr_name", e))?
+                    .map(|r| r.get(0));
+            }
+
+            let upd_rows = id_client
+                .query(
+                    "SELECT id, changed_fields_json, created_at
+                     FROM citizen_profile_updates
+                     WHERE account_id = $1
+                     ORDER BY created_at DESC",
+                    &[&account_id],
+                )
+                .await
+                .map_err(|e| pg_err("export_updates", e))?;
+            let profile_updates: Vec<Value> = upd_rows
+                .into_iter()
+                .map(|r| {
+                    let id: String = r.get(0);
+                    let fields_raw: String = r.get(1);
+                    let created_at: String = r.get(2);
+                    let fields_val = serde_json::from_str::<Value>(&fields_raw)
+                        .unwrap_or(Value::String(fields_raw));
+                    json!({
+                        "id": id,
+                        "changed_fields": fields_val,
+                        "created_at": created_at,
+                    })
+                })
+                .collect();
+
+            let pass_rows = id_client
+                .query(
+                    "SELECT epoch_day, issued_count
+                     FROM territorial_pass_daily_counters
+                     WHERE account_id = $1
+                     ORDER BY epoch_day DESC",
+                    &[&account_id],
+                )
+                .await
+                .map_err(|e| pg_err("export_passes", e))?;
+            let pass_daily_counters: Vec<Value> = pass_rows
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "epoch_day": r.get::<_, i64>(0),
+                        "issued_count": r.get::<_, i64>(1),
+                    })
+                })
+                .collect();
+
+            let sess_rows = id_client
+                .query(
+                    "SELECT created_at, expires_at
+                     FROM citizen_sessions
+                     WHERE account_id = $1
+                     ORDER BY created_at DESC",
+                    &[&account_id],
+                )
+                .await
+                .map_err(|e| pg_err("export_sessions", e))?;
+            let sessions_meta: Vec<Value> = sess_rows
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "created_at": r.get::<_, String>(0),
+                        "expires_at": r.get::<_, String>(1),
+                    })
+                })
+                .collect();
+
+            let ch_rows = id_client
+                .query(
+                    "SELECT purpose, attempts::BIGINT, expires_at, consumed_at, created_at
+                     FROM citizen_email_challenges
+                     WHERE account_id = $1
+                     ORDER BY created_at DESC",
+                    &[&account_id],
+                )
+                .await
+                .map_err(|e| pg_err("export_challenges", e))?;
+            let email_challenges_meta: Vec<Value> = ch_rows
+                .into_iter()
+                .map(|r| {
+                    json!({
+                        "purpose": r.get::<_, String>(0),
+                        "attempts": r.get::<_, i64>(1),
+                        "expires_at": r.get::<_, String>(2),
+                        "consumed_at": r.get::<_, Option<String>>(3),
+                        "created_at": r.get::<_, String>(4),
+                    })
+                })
+                .collect();
+
+            let now_str = utc_now_iso();
+            Ok(build_citizen_export_json_from_parts(
+                profile_json,
+                &all_stays,
+                profile_updates,
+                pass_daily_counters,
+                sessions_meta,
+                email_challenges_meta,
+                &now_str,
+            ))
+        })
+    }
+
+    fn delete_citizen_account<'a>(
+        &'a self,
+        account_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Value>> {
+        Box::pin(async move {
+            let mut id_client = self.id_client().await?;
+            let exists = id_client
+                .query_opt(
+                    "SELECT id FROM citizen_accounts WHERE id = $1",
+                    &[&account_id],
+                )
+                .await
+                .map_err(|e| pg_err("delete_check_account", e))?;
+            if exists.is_none() {
+                return Err(StoreError::Auth {
+                    status: 404,
+                    message: String::from("Conta cidadã não encontrada."),
+                });
+            }
+
+            let now_str = utc_now_iso();
+            let anon_cpf_hash = format!("deleted:{account_id}:{now_str}");
+            let tx = id_client
+                .transaction()
+                .await
+                .map_err(|e| pg_err("delete_tx_begin", e))?;
+            tx.execute(
+                "DELETE FROM citizen_sessions WHERE account_id = $1",
+                &[&account_id],
+            )
+            .await
+            .map_err(|e| pg_err("delete_sessions", e))?;
+            tx.execute(
+                "DELETE FROM citizen_temporary_stays WHERE account_id = $1",
+                &[&account_id],
+            )
+            .await
+            .map_err(|e| pg_err("delete_stays", e))?;
+            tx.execute(
+                "DELETE FROM citizen_profile_updates WHERE account_id = $1",
+                &[&account_id],
+            )
+            .await
+            .map_err(|e| pg_err("delete_updates", e))?;
+            tx.execute(
+                "DELETE FROM territorial_pass_daily_counters WHERE account_id = $1",
+                &[&account_id],
+            )
+            .await
+            .map_err(|e| pg_err("delete_passes", e))?;
+            tx.execute(
+                "DELETE FROM citizen_email_challenges WHERE account_id = $1",
+                &[&account_id],
+            )
+            .await
+            .map_err(|e| pg_err("delete_challenges", e))?;
+            tx.execute(
+                "UPDATE citizen_accounts
+                 SET cpf_hash = $1,
+                     cpf_masked = '***.***.***-**',
+                     display_name = 'Conta Eliminada',
+                     email = NULL,
+                     email_hash = NULL,
+                     email_masked = NULL,
+                     email_verified = 0,
+                     two_factor_email_enabled = 0,
+                     govbr_sub = NULL,
+                     govbr_level = NULL,
+                     govbr_linked_at = NULL,
+                     password_hash = '[deleted]',
+                     cep = NULL,
+                     address_neighborhood = 'Anonimizado',
+                     address_hash = NULL,
+                     reference_facility_id = NULL,
+                     public_exposure_status = 'none',
+                     public_exposure_role = NULL,
+                     public_exposure_org = NULL,
+                     public_exposure_relationship = NULL,
+                     lgpd_consent_revoked_at = $2,
+                     updated_at = $2
+                 WHERE id = $3",
+                &[&anon_cpf_hash, &now_str, &account_id],
+            )
+            .await
+            .map_err(|e| pg_err("delete_anonymize", e))?;
+            tx.execute("DELETE FROM citizen_accounts WHERE id = $1", &[&account_id])
+                .await
+                .map_err(|e| pg_err("delete_account", e))?;
+            tx.commit()
+                .await
+                .map_err(|e| pg_err("delete_tx_commit", e))?;
+
+            Ok(json!({
+                "deleted": true,
+                "anonymized": true,
+                "account_id": account_id,
+                "legal_basis": "LGPD Art. 18, VI / IX",
+                "deleted_at": now_str,
+            }))
+        })
+    }
+
+    fn purge_expired_identity_records<'a>(&'a self) -> BoxFuture<'a, StoreResult<usize>> {
+        Box::pin(async move {
+            let id_client = self.id_client().await?;
+            pg_purge_expired_identity_records(&id_client).await
         })
     }
 
@@ -1554,6 +1945,33 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 changed_fields.push("public_exposure_details");
             }
 
+            let now_str = utc_now_iso();
+            let (next_consent_version, next_consent_accepted_at, next_consent_revoked_at) =
+                if input.revoke_lgpd_consent == Some(true) {
+                    if current.lgpd_consent_revoked_at.is_none() {
+                        changed_fields.push("lgpd_consent_revoked");
+                    }
+                    (
+                        current.lgpd_consent_version.clone(),
+                        current.lgpd_consent_accepted_at.clone(),
+                        Some(now_str.clone()),
+                    )
+                } else if let Some(ref raw_ver) = input.lgpd_consent_version {
+                    let ver = normalize_lgpd_consent_version(Some(raw_ver))?;
+                    if ver != current.lgpd_consent_version
+                        || current.lgpd_consent_revoked_at.is_some()
+                    {
+                        changed_fields.push("lgpd_consent_version");
+                    }
+                    (ver, Some(now_str.clone()), None)
+                } else {
+                    (
+                        current.lgpd_consent_version.clone(),
+                        current.lgpd_consent_accepted_at.clone(),
+                        current.lgpd_consent_revoked_at.clone(),
+                    )
+                };
+
             if changed_fields.is_empty() {
                 return Err(StoreError::Auth {
                     status: 422,
@@ -1577,7 +1995,6 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 });
             }
 
-            let now_str = utc_now_iso();
             let ev_i32 = i32::from(next_email_verified);
             let two_fa_i32 = i32::from(next_two_factor);
             id_client
@@ -1603,8 +2020,11 @@ impl IdentityVaultStore for PostgresIdentityStore {
                          public_exposure_role = $18,
                          public_exposure_org = $19,
                          public_exposure_relationship = $20,
-                         updated_at = $21
-                     WHERE id = $22",
+                         lgpd_consent_version = $21,
+                         lgpd_consent_accepted_at = $22,
+                         lgpd_consent_revoked_at = $23,
+                         updated_at = $24
+                     WHERE id = $25",
                     &[
                         &next_name,
                         &next_email,
@@ -1626,6 +2046,9 @@ impl IdentityVaultStore for PostgresIdentityStore {
                         &next_exposure.role,
                         &next_exposure.org,
                         &next_exposure.relationship,
+                        &next_consent_version,
+                        &next_consent_accepted_at,
+                        &next_consent_revoked_at,
                         &now_str,
                         &account_id,
                     ],
@@ -1890,6 +2313,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
     ) -> BoxFuture<'a, StoreResult<GovBrOAuthState>> {
         Box::pin(async move {
             let id_client = self.id_client().await?;
+            let _ = pg_purge_expired_identity_records(&id_client).await;
             let state = generate_random_b64url(24);
             let nonce = generate_random_b64url(24);
             let pkce_verifier = generate_random_b64url(32);
@@ -2025,6 +2449,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
             };
 
             let id_client = self.id_client().await?;
+            let _ = pg_purge_expired_identity_records(&id_client).await;
             let leg_str = legacy_hmac.as_str();
             let sql = format!(
                 "SELECT {CITIZEN_ACCOUNT_COLS} FROM citizen_accounts
@@ -2246,6 +2671,16 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 input.public_exposure_org.as_deref(),
                 input.public_exposure_relationship.as_deref(),
             )?;
+            if input.lgpd_consent_accepted == Some(false) {
+                return Err(StoreError::Auth {
+                    status: 422,
+                    message: String::from(
+                        "É necessário aceitar o termo de consentimento LGPD para concluir o cadastro.",
+                    ),
+                });
+            }
+            let consent_version =
+                normalize_lgpd_consent_version(input.lgpd_consent_version.as_deref())?;
 
             let final_name = input
                 .display_name
@@ -2386,8 +2821,9 @@ impl IdentityVaultStore for PostgresIdentityStore {
                         housing_status, cep, address_neighborhood, address_city, address_state,
                         address_hash, reference_facility_id, home_territory_id, home_rpa_id,
                         public_exposure_status, public_exposure_role, public_exposure_org, public_exposure_relationship,
+                        lgpd_consent_version, lgpd_consent_accepted_at, lgpd_consent_revoked_at,
                         created_at, updated_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)",
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, NULL, $29, $30)",
                     &[
                         &account_id,
                         &cpf_hash,
@@ -2415,6 +2851,8 @@ impl IdentityVaultStore for PostgresIdentityStore {
                         &exposure.role,
                         &exposure.org,
                         &exposure.relationship,
+                        &consent_version,
+                        &now_str,
                         &now_str,
                         &now_str,
                     ],

@@ -3,11 +3,13 @@ const API_READ_CACHE = "capiba-api-readonly-v1";
 const HERO_IMAGE_CACHE = "capiba-hero-images-v1";
 const MAX_HERO_CACHE_ENTRIES = 40;
 const DTN_DB_NAME = "capiba_offline_db";
+const DEVICE_CRYPTO_DB_NAME = "capiba_device_crypto_db";
 const DTN_DB_VERSION = 1;
 const DTN_STORE_NAME = "pending_signals";
 const DTN_SYNC_TAG = "capiba-dtn-sync";
 
 let configuredApiOrigin = "";
+let ephemeralMode = false;
 
 const APP_SHELL_ASSETS = [
   "./",
@@ -97,7 +99,19 @@ function isHeroImagePath(pathname) {
   );
 }
 
+function isConfidentialApiPath(pathname) {
+  return (
+    pathname.startsWith("/api/safe-channel/") ||
+    pathname.startsWith("/api/auth/") ||
+    pathname.startsWith("/api/vault/") ||
+    pathname.startsWith("/api/signals")
+  );
+}
+
 function isDtnCatalogReadPath(pathname) {
+  if (isConfidentialApiPath(pathname) || pathname.endsWith("/dossier")) {
+    return false;
+  }
   return (
     pathname === "/api/domains" ||
     pathname === "/api/states" ||
@@ -145,8 +159,23 @@ self.addEventListener("message", (event) => {
     self.skipWaiting();
   } else if (event.data.type === "CAPIBA_SET_API_ORIGIN") {
     configuredApiOrigin = normalizeOrigin(event.data.apiBaseUrl);
+  } else if (event.data.type === "CAPIBA_SET_EPHEMERAL_MODE") {
+    ephemeralMode = Boolean(event.data.enabled);
+    if (ephemeralMode) {
+      event.waitUntil(
+        Promise.allSettled([
+          caches.delete(API_READ_CACHE),
+          purgeProtectiveDtnDraftsInSw()
+        ])
+      );
+    }
   } else if (event.data.type === "CAPIBA_CLEAR_AUTH_CACHE") {
     event.waitUntil(caches.delete(API_READ_CACHE));
+  } else if (event.data.type === "CAPIBA_PURGE_SAFE_CHANNEL_DRAFTS") {
+    event.waitUntil(purgeProtectiveDtnDraftsInSw());
+  } else if (event.data.type === "CAPIBA_WIPE_ALL") {
+    ephemeralMode = true;
+    event.waitUntil(wipeAllSwSurfaces({ unregister: Boolean(event.data.unregister) }));
   }
 });
 
@@ -249,8 +278,17 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  if (url.pathname.startsWith("/api/safe-channel/")) {
-    event.respondWith(fetch(request, { cache: "no-store" }));
+  if (isConfidentialApiPath(url.pathname)) {
+    event.respondWith(
+      fetch(request, { cache: "no-store" }).catch(() => jsonOfflineResponse())
+    );
+    return;
+  }
+
+  if (ephemeralMode) {
+    event.respondWith(
+      fetch(request, { cache: "no-store" }).catch(() => jsonOfflineResponse())
+    );
     return;
   }
 
@@ -374,6 +412,56 @@ async function updatePendingDtnItem(record) {
   });
 }
 
+async function purgeProtectiveDtnDraftsInSw() {
+  let items;
+  try {
+    items = await readPendingDtnItems();
+  } catch {
+    return 0;
+  }
+  let purged = 0;
+  for (const item of items) {
+    if (
+      item?.protective_mode ||
+      item?.payload?.protective_mode ||
+      item?.channel === "safe_channel"
+    ) {
+      await deletePendingDtnItem(item.id).catch(() => {});
+      purged += 1;
+    }
+  }
+  return purged;
+}
+
+function deleteIndexedDbByName(dbName) {
+  return new Promise((resolve) => {
+    if (typeof self.indexedDB === "undefined" || typeof self.indexedDB.deleteDatabase !== "function") {
+      resolve();
+      return;
+    }
+    try {
+      const req = self.indexedDB.deleteDatabase(dbName);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+      req.onblocked = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function wipeAllSwSurfaces({ unregister = false } = {}) {
+  const keys = await caches.keys().catch(() => []);
+  await Promise.allSettled(keys.map((k) => caches.delete(k)));
+  await Promise.allSettled([
+    deleteIndexedDbByName(DTN_DB_NAME),
+    deleteIndexedDbByName(DEVICE_CRYPTO_DB_NAME)
+  ]);
+  if (unregister && self.registration && typeof self.registration.unregister === "function") {
+    await self.registration.unregister().catch(() => false);
+  }
+}
+
 async function flushSignedDtnQueueInBackground() {
   let items;
   try {
@@ -388,6 +476,14 @@ async function flushSignedDtnQueueInBackground() {
   let synced = 0;
 
   for (const item of items) {
+    // Nunca sincronizar em background rascunhos protetivos ou de Canal Seguro
+    if (
+      item?.protective_mode ||
+      item?.payload?.protective_mode ||
+      item?.channel === "safe_channel"
+    ) {
+      continue;
+    }
     const env = item?.signed_envelope;
     if (
       item?.envelope_expired ||

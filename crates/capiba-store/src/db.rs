@@ -271,6 +271,18 @@ fn ensure_identity_idempotent_columns(conn: &Connection) -> StoreResult<()> {
             "public_exposure_relationship",
             "ALTER TABLE citizen_accounts ADD COLUMN public_exposure_relationship TEXT CHECK (public_exposure_relationship IS NULL OR public_exposure_relationship IN ('spouse_partner', 'first_degree_family', 'other_relative', 'close_associate', 'business_partner'))",
         ),
+        (
+            "lgpd_consent_version",
+            "ALTER TABLE citizen_accounts ADD COLUMN lgpd_consent_version TEXT NOT NULL DEFAULT 'lgpd-v1-2026'",
+        ),
+        (
+            "lgpd_consent_accepted_at",
+            "ALTER TABLE citizen_accounts ADD COLUMN lgpd_consent_accepted_at TEXT",
+        ),
+        (
+            "lgpd_consent_revoked_at",
+            "ALTER TABLE citizen_accounts ADD COLUMN lgpd_consent_revoked_at TEXT",
+        ),
     ];
     for &(col_name, ddl) in additions {
         if !cols.iter().any(|c| c == col_name) {

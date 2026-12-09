@@ -455,3 +455,101 @@ fn pre_election_window_90d_detects_surge_vs_baseline_without_mutating_triad() {
     assert_eq!(calm.signals_in_90d_window, 2);
     assert!(!calm.pre_election_surge_alert);
 }
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn contractor_profile_and_rankings_enforce_sumula_227_pre_quorum_suppression() {
+    use crate::algedonia_repo::{
+        ContractSubjectTargetInput, SubmitSignalInput, SubmitSignalWithTargetInput,
+        corroborate_signal, submit_signal_with_target,
+    };
+    let mut conn = crate::db::open_connection(std::path::Path::new(":memory:")).expect("mem");
+    crate::db::init_schema(&conn).expect("schema");
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO policy_domains (code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description) VALUES
+            ('saneamento', 'Saneamento', '17', '512', 1, 'Saneamento');
+         INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+            ('br-pe-rec', NULL, 'municipality', 'Recife', '2026-01-01T00:00:00Z');
+         INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, active, can_receive_direct_dispatch, sla_days, created_at) VALUES
+            ('au-pref', 'Prefeitura Recife', 'executive', 'executive_head', 'municipal', 1, 1, 15, '2026-01-01T00:00:00Z');
+         INSERT INTO authority_territories (authority_unit_id, territory_id) VALUES ('au-pref', 'br-pe-rec');
+         INSERT INTO competence_routing_rules (id, policy_domain_code, demand_nature, federative_sphere, target_unit_kind, target_scope_level, authority_unit_id, raci_role, activation_stage, include_top_k_legislators, notes) VALUES
+            ('r-san-1', 'saneamento', 'service_or_infrastructure_gap', 'municipal', 'executive_head', 'municipal', 'au-pref', 'primary_executor', 1, 0, 'Executivo');
+         INSERT INTO community_orgs (id, name, territory_id, org_type, verification_status, created_at) VALUES
+            ('osc-san', 'OSC Saneamento', 'br-pe-rec', 'osc', 'verified', '2026-01-01T00:00:00Z');
+         INSERT INTO contractors (id, cnpj, legal_name, entity_kind, source_name, cnpj_root_8, created_at) VALUES
+            ('ctr-rep', '98765432000110', 'Saneadora Teste SA', 'empresa_privada', 'PNCP', '98765432', '2026-01-01T00:00:00Z');
+         INSERT INTO public_contracts (id, contract_number, contractor_id, authority_unit_id, territory_id, policy_domain_code, object_summary, initial_value_cents, start_date, status, source_name, updated_at) VALUES
+            ('ct-rep', 'CT-REP-01', 'ctr-rep', 'au-pref', 'br-pe-rec', 'saneamento', 'Obra esgoto', 90000000, '2026-01-01', 'active', 'PNCP', '2026-01-01T00:00:00Z');",
+    )
+    .expect("seed");
+
+    let rec = submit_signal_with_target(
+        &mut conn,
+        &SubmitSignalWithTargetInput {
+            base: SubmitSignalInput {
+                territory_id: String::from("br-pe-rec"),
+                summary: String::from("Acusação pré-quórum contra Saneadora Teste SA."),
+                severity: 4,
+                reporter_pseudonym_hash: String::from("rep-ctr-1"),
+                policy_domain_code: Some(String::from("saneamento")),
+                demand_nature: String::from("service_or_infrastructure_gap"),
+                location_verification_status: String::from("not_provided"),
+                ..Default::default()
+            },
+            subject: ContractSubjectTargetInput {
+                target_subject_kind: Some(String::from("public_contract")),
+                contract_id: Some(String::from("ct-rep")),
+                ..Default::default()
+            },
+        },
+        None,
+    )
+    .expect("submit");
+    corroborate_signal(
+        &mut conn,
+        &rec.signal_id,
+        "community_org",
+        "osc-san-hash",
+        Some("osc-san"),
+        None,
+        None,
+    )
+    .expect("corroborate");
+
+    // signal_ids_for_entity now finds contract-linked signals even without contract_facilities
+    let linked = signal_ids_for_entity(&conn, "contractor", "ctr-rep").expect("linked");
+    assert_eq!(linked, vec![rec.signal_id.clone()]);
+
+    // Pre-quorum (< 5 actors & < 48h, no S3*) -> profile & rankings must NOT expose summary or counts!
+    let profile_pre =
+        crate::reputation_repo::get_entity_reputation_profile(&conn, "contractor", "ctr-rep", None)
+            .expect("profile pre");
+    assert_eq!(profile_pre.reputation.total_signals, 0);
+    assert!(
+        profile_pre.recent_signals.is_empty(),
+        "pre-quorum contract signal must not leak in contractor recent_signals"
+    );
+    let ranks_pre = crate::reputation_repo::get_reputation_rankings(
+        &conn,
+        "contractor",
+        None,
+        20,
+        None,
+    )
+    .expect("rankings pre");
+    assert_eq!(ranks_pre[0].reputation.total_signals, 0);
+
+    // Verified S3* divergence lifts Súmula 227 suppression
+    conn.execute(
+        "INSERT INTO field_audits_s3star (id, territory_id, contract_id, finding_status, summary, created_at)
+         VALUES ('fa-rep-1', 'br-pe-rec', 'ct-rep', 'irregularity_found', 'Irregularidade verificada em campo.', '2026-01-02T00:00:00Z')",
+        [],
+    )
+    .expect("insert s3*");
+    let profile_post =
+        crate::reputation_repo::get_entity_reputation_profile(&conn, "contractor", "ctr-rep", None)
+            .expect("profile post");
+    assert_eq!(profile_post.reputation.total_signals, 1);
+    assert_eq!(profile_post.recent_signals.len(), 1);
+}

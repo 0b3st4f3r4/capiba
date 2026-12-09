@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::header::{HeaderValue, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, HeaderValue, PRAGMA, SET_COOKIE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use capiba_etl::brazil::{
@@ -111,6 +111,8 @@ pub async fn auth_register_handler(
         public_exposure_role: body.public_exposure_role,
         public_exposure_org: body.public_exposure_org,
         public_exposure_relationship: body.public_exposure_relationship,
+        lgpd_consent_version: body.lgpd_consent_version,
+        lgpd_consent_accepted: body.lgpd_consent_accepted,
     };
 
     if require_2fa {
@@ -350,6 +352,8 @@ pub async fn auth_update_profile_handler(
                 public_exposure_role: body.public_exposure_role,
                 public_exposure_org: body.public_exposure_org,
                 public_exposure_relationship: body.public_exposure_relationship,
+                lgpd_consent_version: body.lgpd_consent_version,
+                revoke_lgpd_consent: body.revoke_lgpd_consent,
                 current_password: body.current_password,
                 new_password: body.new_password,
             },
@@ -379,6 +383,51 @@ pub async fn auth_logout_handler(
         build_clear_session_cookie(state.security.hsts_enabled),
     );
     Ok((resp_headers, Json(json!({ "logged_out": logged_out }))))
+}
+
+/// Portabilidade de dados do titular em formato JSON (LGPD Art. 18, V).
+pub async fn auth_export_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<(HeaderMap, Json<Value>)> {
+    let token = extract_session_token(&headers);
+    let acc = require_citizen_async(&state, token.as_deref()).await?;
+    let id_store = state.require_identity_store()?;
+    let exported = id_store
+        .export_citizen_data(&acc.id, state.profile_update_policy)
+        .await?;
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, max-age=0"),
+    );
+    resp_headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    resp_headers.insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"capiba-dados-titular.json\""),
+    );
+    Ok((resp_headers, Json(exported)))
+}
+
+/// Eliminação/anonimização integral da conta e revogação de consentimento (LGPD Art. 18, VI e IX).
+pub async fn auth_delete_me_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<(HeaderMap, Json<Value>)> {
+    let token = extract_session_token(&headers);
+    let acc = require_citizen_async(&state, token.as_deref()).await?;
+    let id_store = state.require_identity_store()?;
+    let outcome = id_store.delete_citizen_account(&acc.id).await?;
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, max-age=0"),
+    );
+    resp_headers.insert(
+        SET_COOKIE,
+        build_clear_session_cookie(state.security.hsts_enabled),
+    );
+    Ok((resp_headers, Json(outcome)))
 }
 
 pub async fn auth_issue_eligibility_pass_handler(
@@ -844,6 +893,8 @@ pub async fn auth_govbr_complete_registration_handler(
                 public_exposure_role: body.public_exposure_role,
                 public_exposure_org: body.public_exposure_org,
                 public_exposure_relationship: body.public_exposure_relationship,
+                lgpd_consent_version: body.lgpd_consent_version,
+                lgpd_consent_accepted: body.lgpd_consent_accepted,
             },
             &state.identity_pepper,
         )
@@ -1037,4 +1088,189 @@ pub async fn auto_city_location_handler(
             "Não foi possível identificar automaticamente um município brasileiro para esta posição. Escolha sua cidade no seletor do topo.",
         ),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use serde_json::{Value, json};
+    use tower::ServiceExt as _;
+
+    use crate::create_router;
+    use crate::state::AppState;
+
+    #[tokio::test]
+    async fn lgpd_export_and_delete_me_routes_enforce_portability_erasure_and_consent() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_auth_lgpd_route_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let db_path = tmp.join("pub.db");
+        let id_path = tmp.join("id.db");
+        let custody_path = tmp.join("custody.redb");
+        let static_dir = tmp.join("static");
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+        let state = AppState::new_with_paths(
+            db_path.clone(),
+            id_path,
+            custody_path,
+            static_dir,
+            web_dir,
+            String::from("test-auth-lgpd-salt"),
+            String::from("test-auth-lgpd-pepper"),
+            "test-auth-lgpd-seed",
+        )
+        .expect("AppState");
+
+        {
+            let conn = capiba_store::db::open_connection(&db_path).expect("open pub db");
+            conn.execute(
+                "INSERT OR IGNORE INTO territories (id, parent_id, level, name, ibge_code, metadata_json, created_at)
+                 VALUES ('br', NULL, 'country', 'Brasil', NULL, '{}', '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '26', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z'),
+                        ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '{\"uf\":\"PE\"}', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .expect("seed territories");
+        }
+
+        let app = create_router(state);
+
+        // 1. Unauthenticated export & delete must return 401
+        let resp_unauth_exp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/auth/export")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unauth_exp.status(), StatusCode::UNAUTHORIZED);
+
+        let resp_unauth_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/auth/me")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unauth_del.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Register with versioned LGPD consent
+        let reg_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/register")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "cpf": "52998224725",
+                    "password": "LgpdRoutePass#2026",
+                    "display_name": "Cidadao Portabilidade",
+                    "housing_status": "fixed_residence",
+                    "cep": "50030-230",
+                    "address_street": "Rua do Bom Jesus, 10",
+                    "address_neighborhood": "Recife",
+                    "territory_id": "br-pe-recife",
+                    "lgpd_consent_version": "lgpd-v2-2026",
+                    "lgpd_consent_accepted": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let reg_resp = app.clone().oneshot(reg_req).await.unwrap();
+        assert_eq!(reg_resp.status(), StatusCode::CREATED);
+        let reg_bytes = axum::body::to_bytes(reg_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let reg_json: Value = serde_json::from_slice(&reg_bytes).unwrap();
+        let tok = reg_json["access_token"].as_str().unwrap().to_owned();
+        assert_eq!(
+            reg_json["citizen"]["lgpd_consent"]["version"],
+            "lgpd-v2-2026"
+        );
+
+        // 3. GET /api/auth/export returns full JSON portability bundle with no-store
+        let exp_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/auth/export")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let exp_resp = app.clone().oneshot(exp_req).await.unwrap();
+        assert_eq!(exp_resp.status(), StatusCode::OK);
+        let exp_cc = exp_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(exp_cc.contains("no-store"));
+        let exp_cd = exp_resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(exp_cd.contains("capiba-dados-titular.json"));
+        let exp_bytes = axum::body::to_bytes(exp_resp.into_body(), 1024 * 128)
+            .await
+            .unwrap();
+        let exp_json: Value = serde_json::from_slice(&exp_bytes).unwrap();
+        assert_eq!(exp_json["schema_version"], "capiba-lgpd-export-v1");
+        assert_eq!(exp_json["citizen"]["display_name"], "Cidadao Portabilidade");
+        assert_eq!(
+            exp_json["citizen"]["lgpd_consent"]["version"],
+            "lgpd-v2-2026"
+        );
+
+        // 4. DELETE /api/auth/me deletes & anonymizes account and invalidates session token
+        let del_req = Request::builder()
+            .method(Method::DELETE)
+            .uri("/api/auth/me")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let del_resp = app.clone().oneshot(del_req).await.unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let del_cookie = del_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(del_cookie.contains("Max-Age=0"));
+        let del_bytes = axum::body::to_bytes(del_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let del_json: Value = serde_json::from_slice(&del_bytes).unwrap();
+        assert_eq!(del_json["deleted"], true);
+        assert_eq!(del_json["anonymized"], true);
+
+        // Token must now be rejected with 401
+        let after_me = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/auth/me")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_me.status(), StatusCode::UNAUTHORIZED);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -897,10 +897,16 @@ pub(crate) fn signal_ids_for_entity(
         "contractor" => {
             let mut stmt = conn.prepare(
                 "SELECT DISTINCT s.id
-                 FROM public_contracts pc
-                 JOIN contract_facilities cf ON cf.contract_id = pc.id
-                 JOIN algedonic_signals s ON s.facility_id = cf.facility_id
-                 WHERE pc.contractor_id = ?1",
+                 FROM algedonic_signals s
+                 WHERE s.contractor_id = ?1
+                    OR s.contract_id IN (SELECT id FROM public_contracts WHERE contractor_id = ?1)
+                    OR s.concession_id IN (SELECT id FROM regulated_concessions WHERE contractor_id = ?1)
+                    OR s.facility_id IN (
+                        SELECT cf.facility_id
+                        FROM contract_facilities cf
+                        JOIN public_contracts pc ON pc.id = cf.contract_id
+                        WHERE pc.contractor_id = ?1
+                    )",
             )?;
             let ids = stmt
                 .query_map([entity_id], |r| r.get(0))?

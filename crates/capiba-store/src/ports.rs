@@ -878,6 +878,19 @@ pub trait IdentityVaultStore: Send + Sync {
         policy: ProfileUpdatePolicy,
     ) -> BoxFuture<'a, StoreResult<Value>>;
 
+    fn export_citizen_data<'a>(
+        &'a self,
+        account_id: &'a str,
+        policy: ProfileUpdatePolicy,
+    ) -> BoxFuture<'a, StoreResult<Value>>;
+
+    fn delete_citizen_account<'a>(
+        &'a self,
+        account_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Value>>;
+
+    fn purge_expired_identity_records<'a>(&'a self) -> BoxFuture<'a, StoreResult<usize>>;
+
     fn update_citizen_profile<'a>(
         &'a self,
         account_id: &'a str,

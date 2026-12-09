@@ -69,9 +69,11 @@ async fn unauthenticated_mutations_blocked_operator_guards_and_cors_allowlist() 
     .expect("state");
     state.operator_public_keys_hex = vec![op_pk_hex.clone()];
 
-    // Also register an authority Ed25519 pubkey in official_channels_json
+    // Also register an authority Ed25519 pubkey in official_channels_json and OSC Ed25519 pubkey
     let auth_sk = SigningKey::from_bytes(&[88u8; 32]);
     let auth_pk_hex = hex::encode(auth_sk.verifying_key().to_bytes());
+    let osc_sk = SigningKey::from_bytes(&[89u8; 32]);
+    let osc_pk_hex = hex::encode(osc_sk.verifying_key().to_bytes());
     {
         let conn = capiba_store::db::open_connection(&db_path).expect("open db");
         conn.execute(
@@ -79,6 +81,11 @@ async fn unauthenticated_mutations_blocked_operator_guards_and_cors_allowlist() 
             [json!({ "public_key_hex": auth_pk_hex }).to_string()],
         )
         .expect("set auth pubkey");
+        conn.execute(
+            "UPDATE community_orgs SET public_key_pem = ?1 WHERE id = 'org-rpa6-ibura-em-rede'",
+            [osc_pk_hex.as_str()],
+        )
+        .expect("set osc pubkey");
     }
 
     let app = create_router(state);
@@ -334,18 +341,18 @@ async fn unauthenticated_mutations_blocked_operator_guards_and_cors_allowlist() 
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // 6. /respond rejects citizen without official protocol ref (403), accepts authority Ed25519 sig
-    // First corroborate via operator OSC sig so signal reaches alert_ready
-    let corr_nonce = "corr-op-1";
+    // First corroborate via OSC's own Ed25519 sig so signal reaches alert_ready
+    let corr_nonce = "corr-osc-1";
     let corr_msg = format!("capiba:corroborate-org:v1|{signal_id}|org-rpa6-ibura-em-rede|{corr_nonce}");
-    let corr_sig = hex::encode(op_sk.sign(corr_msg.as_bytes()).to_bytes());
+    let corr_sig = hex::encode(osc_sk.sign(corr_msg.as_bytes()).to_bytes());
     let (st, _, _) = send(
         &app,
         Method::POST,
         &format!("/api/signals/{signal_id}/corroborate"),
         None,
         &[
-            ("x-capiba-operator-pubkey", &op_pk_hex),
-            ("x-capiba-operator-sig", &corr_sig),
+            ("x-capiba-org-pubkey", &osc_pk_hex),
+            ("x-capiba-org-signature", &corr_sig),
             ("x-capiba-nonce", corr_nonce),
         ],
         Some(json!({

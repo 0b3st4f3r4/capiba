@@ -19,7 +19,8 @@ use uuid::Uuid;
 #[cfg(feature = "sqlite")]
 use super::{
     CitizenAccount, EMAIL_OTP_MAX_ATTEMPTS, EMAIL_OTP_RESEND_COOLDOWN_SECS, EMAIL_OTP_TTL_SECS,
-    MAX_DAILY_ELIGIBILITY_PASSES, check_territory_eligibility, row_to_account,
+    IDENTITY_CHALLENGE_TTL_GRACE_SECS, MAX_DAILY_ELIGIBILITY_PASSES, check_territory_eligibility,
+    row_to_account,
 };
 use crate::error::{StoreError, StoreResult};
 #[cfg(feature = "sqlite")]
@@ -357,6 +358,43 @@ pub(crate) fn compute_otp_hash(challenge_id: &str, code: &str, secret_salt: &str
 }
 
 #[cfg(feature = "sqlite")]
+pub fn purge_expired_identity_records(id_conn: &Connection) -> StoreResult<usize> {
+    let now = Utc::now();
+    let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+    let grace_cutoff = (now - Duration::seconds(IDENTITY_CHALLENGE_TTL_GRACE_SECS))
+        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string();
+
+    id_conn.execute(
+        "UPDATE citizen_email_challenges
+         SET target_email = '[redacted]'
+         WHERE consumed_at IS NOT NULL AND target_email != '[redacted]'",
+        [],
+    )?;
+    let mut removed = 0usize;
+    removed += id_conn.execute(
+        "DELETE FROM citizen_email_challenges
+         WHERE expires_at <= ?1 OR (consumed_at IS NOT NULL AND consumed_at <= ?1)",
+        [&grace_cutoff],
+    )?;
+    removed += id_conn.execute(
+        "DELETE FROM govbr_oauth_states
+         WHERE expires_at <= ?1 OR (consumed_at IS NOT NULL AND consumed_at <= ?1)",
+        [&grace_cutoff],
+    )?;
+    removed += id_conn.execute(
+        "DELETE FROM govbr_pending_signups
+         WHERE expires_at <= ?1 OR (consumed_at IS NOT NULL AND consumed_at <= ?1)",
+        [&grace_cutoff],
+    )?;
+    removed += id_conn.execute(
+        "DELETE FROM citizen_sessions WHERE expires_at <= ?1",
+        [&now_str],
+    )?;
+    Ok(removed)
+}
+
+#[cfg(feature = "sqlite")]
 pub fn create_email_2fa_challenge(
     id_conn: &Connection,
     account_id: &str,
@@ -364,6 +402,7 @@ pub fn create_email_2fa_challenge(
     target_email: &str,
     secret_salt: &str,
 ) -> StoreResult<EmailOtpChallengeCreated> {
+    let _ = purge_expired_identity_records(id_conn);
     if !matches!(purpose, "login_2fa" | "register_verify" | "verify_email") {
         return Err(StoreError::BadRequest(format!(
             "Finalidade de desafio 2FA inválida: {purpose}"
@@ -583,7 +622,10 @@ pub fn verify_email_2fa_challenge(
     }
 
     id_conn.execute(
-        "UPDATE citizen_email_challenges SET consumed_at = ?1 WHERE id = ?2",
+        "UPDATE citizen_email_challenges
+         SET consumed_at = ?1,
+             target_email = '[redacted]'
+         WHERE id = ?2",
         params![now_str, challenge_id.trim()],
     )?;
 

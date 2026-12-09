@@ -456,34 +456,25 @@ async fn run_community_contest_or_confirm(
             org_id,
             nonce.unwrap_or("")
         );
-        if state.identity_store.is_some() {
-            authorize_operator_or_citizen_async(
-                state,
-                headers,
-                !state.operator_public_keys_hex.is_empty(),
+        let (profile, _pk_norm) = verify_mediated_entity_ed25519(
+            state,
+            headers,
+            MediatedAuthChallenge {
+                entity_id: org_id,
+                body_pk: actor_pubkey_hex,
                 nonce,
-                None,
-                "osc-attest",
-                op_msg.as_bytes(),
-            )
-            .await?;
-        } else if !has_operator_headers(headers)
-            || verify_operator_headers_async(
-                state,
-                headers,
-                nonce,
-                None,
-                "osc-attest",
-                op_msg.as_bytes(),
-            )
-            .await?
-            .is_none()
-        {
-            return Err(StoreError::Auth {
-                status: 401,
-                message: String::from("Assinatura de operador obrigatória neste papel de nó."),
-            });
-        }
+                sig_hex: actor_signature_hex,
+                cap_prefix: if action_kind == "contest" {
+                    "osc-contest"
+                } else {
+                    "osc-confirm"
+                },
+                canonical_msg: op_msg.as_bytes(),
+            },
+        )
+        .await
+        .map_err(|e| e.0)?;
+        let eff_org_id = profile.entity_id.as_str();
 
         let entry = if action_kind == "contest" {
             let contested = contested_authority_id
@@ -498,7 +489,7 @@ async fn run_community_contest_or_confirm(
                 .oltp
                 .contest_authority_response(
                     signal_id,
-                    org_id,
+                    eff_org_id,
                     contested,
                     summary,
                     evidence_hash,
@@ -510,7 +501,7 @@ async fn run_community_contest_or_confirm(
                 .oltp
                 .confirm_community_resolution(
                     signal_id,
-                    org_id,
+                    eff_org_id,
                     summary,
                     evidence_hash,
                     Some(&outbox_ctx),
@@ -519,13 +510,22 @@ async fn run_community_contest_or_confirm(
         };
         let mut out = serde_json::to_value(LedgerEventApiOut::from(entry))?;
         if let Some(obj) = out.as_object_mut() {
+            let is_pending_quorum = obj
+                .get("event_type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|et| et == "resolution_confirm_quorum_pending");
+            let channels_n = obj
+                .get("payload")
+                .and_then(|p| p.get("quorum_count"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(if is_pending_quorum { 1 } else { 2 });
             obj.insert(
                 String::from("single_channel_j1_diagnostic"),
-                serde_json::Value::Bool(true),
+                serde_json::Value::Bool(channels_n < 2),
             );
             obj.insert(
                 String::from("independent_channels_n"),
-                serde_json::json!(1),
+                serde_json::json!(channels_n),
             );
         }
         Ok(out)
@@ -999,41 +999,88 @@ pub async fn retract_signal_handler(
             oid,
             nonce.as_deref().unwrap_or("")
         );
-        let (actor_kind, ref_hash) = if verify_operator_headers_async(
+        let (profile, pk_norm) = verify_mediated_entity_ed25519(
             &state,
             &headers,
-            nonce.as_deref(),
-            body.actor_signature_hex.as_deref(),
-            "osc-retract",
-            op_msg.as_bytes(),
+            MediatedAuthChallenge {
+                entity_id: oid,
+                body_pk: body.actor_pubkey_hex.as_deref(),
+                nonce: nonce.as_deref(),
+                sig_hex: body.actor_signature_hex.as_deref(),
+                cap_prefix: "osc-retract",
+                canonical_msg: op_msg.as_bytes(),
+            },
         )
-        .await?
-        .is_some()
-        {
-            (String::from("operator"), None)
+        .await?;
+        let mediated_pseudonym = sha256_hex(
+            format!("mediated:{}:{}", profile.entity_id, sig_ctx.territory_id).as_bytes(),
+        );
+        let is_origin_or_corroborator = if sig_ctx.reporter_pseudonym_hash == mediated_pseudonym {
+            true
         } else {
-            let (profile, pk_norm) = verify_mediated_entity_ed25519(
-                &state,
-                &headers,
-                MediatedAuthChallenge {
-                    entity_id: oid,
-                    body_pk: body.actor_pubkey_hex.as_deref(),
-                    nonce: nonce.as_deref(),
-                    sig_hex: body.actor_signature_hex.as_deref(),
-                    cap_prefix: "osc-retract",
-                    canonical_msg: op_msg.as_bytes(),
-                },
-            )
-            .await?;
-            let _ = profile;
-            (String::from("osc"), Some(pk_norm))
+            let db = state.civic_sql_db()?;
+            let sid_c = signal_id.clone();
+            let eid_c = profile.entity_id.clone();
+            let med_p_c = mediated_pseudonym.clone();
+            tokio::task::spawn_blocking(move || -> capiba_store::error::StoreResult<bool> {
+                let intake = db
+                    .query_opt(
+                        "SELECT COUNT(*) FROM authority_events
+                         WHERE signal_id = ?1
+                           AND event_kind = 'mediated_intake'
+                           AND (community_org_id = ?2 OR authority_unit_id = ?2)",
+                        &[
+                            capiba_store::sql_db::SqlParam::from(sid_c.as_str()),
+                            capiba_store::sql_db::SqlParam::from(eid_c.as_str()),
+                        ],
+                    )?
+                    .and_then(|r| r.get_i64(0).ok())
+                    .unwrap_or(0);
+                if intake > 0 {
+                    return Ok(true);
+                }
+                let corr = db
+                    .query_opt(
+                        "SELECT COUNT(*) FROM signal_corroborations
+                         WHERE signal_id = ?1
+                           AND (community_org_id = ?2 OR corroborator_ref_hash = ?3)",
+                        &[
+                            capiba_store::sql_db::SqlParam::from(sid_c.as_str()),
+                            capiba_store::sql_db::SqlParam::from(eid_c.as_str()),
+                            capiba_store::sql_db::SqlParam::from(med_p_c.as_str()),
+                        ],
+                    )?
+                    .and_then(|r| r.get_i64(0).ok())
+                    .unwrap_or(0);
+                Ok(corr > 0)
+            })
+            .await
+            .map_err(|e| {
+                ApiError(StoreError::BadRequest(format!(
+                    "Erro ao verificar vínculo da OSC com o sinal: {e}"
+                )))
+            })??
         };
+        if !is_origin_or_corroborator {
+            return Err(StoreError::Auth {
+                status: 403,
+                message: format!(
+                    "Retratação recusada: a entidade '{}' não originou nem corroborou este sinal.",
+                    profile.entity_id
+                ),
+            }
+            .into());
+        }
         RetractSignalInput {
             signal_id: signal_id.clone(),
             summary: body.summary,
-            actor_kind,
-            community_org_id: Some((*oid).to_owned()),
-            actor_ref_hash: ref_hash,
+            actor_kind: if profile.is_community_org {
+                String::from("osc")
+            } else {
+                String::from("mediated_institutional")
+            },
+            community_org_id: Some(profile.entity_id),
+            actor_ref_hash: Some(pk_norm),
             actor_nullifier: None,
         }
     } else {

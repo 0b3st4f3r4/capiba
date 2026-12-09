@@ -977,10 +977,10 @@ export async function deriveSafeChannelPassphraseKey(
   } else if (typeof salt === "string" && salt.trim()) {
     saltBytes = base64UrlToBytes(salt) || new TextEncoder().encode(salt.trim());
   } else {
-    const saltSeed = new TextEncoder().encode(
-      `capiba:safe-channel:pbkdf2-salt:v2|${wordList.slice(0, 6).join("|")}`
-    );
-    saltBytes = new Uint8Array(await subtle.digest("SHA-256", saltSeed));
+    if (typeof crypto === "undefined" || typeof crypto.getRandomValues !== "function") {
+      throw new Error("CSPRNG (crypto.getRandomValues) obrigatório para gerar sal PBKDF2.");
+    }
+    saltBytes = crypto.getRandomValues(new Uint8Array(16));
   }
 
   const passMaterial = new TextEncoder().encode(
@@ -1065,7 +1065,10 @@ export function recoverSafeChannelSecret2of3(shareA, shareB) {
   };
 }
 
-export async function sendSafeChannelMessage(packet, { borrowedDevice = true, baseUrl = "" } = {}) {
+export async function sendSafeChannelMessage(
+  packet,
+  { borrowedDevice = true, baseUrl = "", wipeImmediately = false } = {}
+) {
   if (!packet || typeof packet !== "object") {
     throw new Error("Pacote do Canal Seguro ausente.");
   }
@@ -1083,7 +1086,9 @@ export async function sendSafeChannelMessage(packet, { borrowedDevice = true, ba
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(packet)
   });
-  if (borrowedDevice) {
+  if (wipeImmediately) {
+    wipeSafeChannelMemory();
+  } else if (borrowedDevice) {
     scheduleBorrowedDeviceAutoPurge(SAFE_CHANNEL_BORROWED_TTL_MS);
   }
   if (!resp.ok) throw new Error(`Falha ao enviar pacote no Canal Seguro (HTTP ${resp.status}).`);

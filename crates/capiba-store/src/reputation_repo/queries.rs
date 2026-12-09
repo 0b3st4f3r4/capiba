@@ -503,7 +503,12 @@ pub fn get_reputation_rankings_with_status(
                     contracts.first().map(|c| c.territory_id.clone())
                 };
                 let first_terr = matched_terr;
-                let sids = signal_ids_for_entity(conn, "contractor", &cid)?;
+                let raw_sids = signal_ids_for_entity(conn, "contractor", &cid)?;
+                let sids = crate::algedonia_repo::filter_sumula227_visible_signal_ids_sqlite(
+                    conn,
+                    &raw_sids,
+                    true,
+                )?;
                 let m = compute_metrics_for_signals(conn, &sids, &now_str, mq, true, None)?;
                 let total_brl =
                     contracts.iter().map(|c| c.total_value_cents).sum::<i64>() as f64 / 100.0;
@@ -944,10 +949,15 @@ pub fn get_entity_reputation_profile(
     } else {
         None
     };
-    let sids = if let Some(ref attr) = mandate_attr {
+    let raw_sids = if let Some(ref attr) = mandate_attr {
         attr.signal_ids.clone()
     } else {
         signal_ids_for_entity(conn, entity_type, entity_id)?
+    };
+    let sids = if entity_type == "contractor" {
+        crate::algedonia_repo::filter_sumula227_visible_signal_ids_sqlite(conn, &raw_sids, true)?
+    } else {
+        raw_sids
     };
     let auth_filter = match entity_type {
         "authority" => Some(entity_id),
@@ -980,18 +990,25 @@ pub fn get_entity_reputation_profile(
         obj.insert(String::from("subunit_dispersion"), disp);
     }
 
+    let visible_recent_sids = crate::algedonia_repo::filter_sumula227_visible_signal_ids_sqlite(
+        conn,
+        &sids,
+        entity_type == "contractor",
+    )?;
     let mut recent_signals = Vec::new();
-    if !sids.is_empty() {
-        let sids_json = encode_sql_id_list(&sids)?;
+    if !visible_recent_sids.is_empty() {
+        let sids_json = encode_sql_id_list(&visible_recent_sids)?;
         let sql = format!(
             "SELECT s.id, s.protocol_code, s.summary, s.trust_tier, s.severity,
                     s.algedonic_score_x100, s.current_escalation_stage, s.created_at,
                     s.external_protocol_channel, s.external_protocol_code,
                     t.name AS territory_name,
-                    COALESCE((SELECT COUNT(*) FROM signal_corroborations sc WHERE sc.signal_id = s.id), 0) AS adherents
+                    COALESCE((SELECT COUNT(*) FROM signal_corroborations sc WHERE sc.signal_id = s.id), 0) AS adherents,
+                    s.territory_id, COALESCE(s.embargo_status, 'none') AS embargo_status
              FROM algedonic_signals s
              LEFT JOIN territories t ON t.id = s.territory_id
              WHERE s.id IN ({JSON_ARRAY_SUBQUERY_SQL})
+               AND s.trust_tier != 'retracted'
              ORDER BY s.algedonic_score_x100 DESC, s.created_at DESC
              LIMIT 20"
         );
@@ -1013,6 +1030,8 @@ pub fn get_entity_reputation_profile(
                     "external_protocol_code": r.get::<_, Option<String>>(9)?,
                     "territory_name": r.get::<_, Option<String>>(10)?,
                     "adherents": r.get::<_, i64>(11)?,
+                    "territory_id": r.get::<_, String>(12)?,
+                    "embargo_status": r.get::<_, String>(13)?,
                 }))
             })?
             .collect::<Result<Vec<_>, _>>()?;

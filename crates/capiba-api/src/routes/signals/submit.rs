@@ -7,6 +7,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
+use capiba_core::algedonia::SignalTargetSubjectKind;
 use capiba_core::cpf::pseudonymize_actor;
 use capiba_core::sha256::sha256_hex;
 use capiba_store::algedonia_repo::{
@@ -19,6 +20,7 @@ use capiba_store::auth_repo::{
 };
 use capiba_store::error::StoreError;
 use capiba_store::geo_repo::parse_device_coords;
+use capiba_store::sql_db::SqlParam;
 use uuid::Uuid;
 
 use crate::dto::{
@@ -27,13 +29,86 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ApiResult};
 use crate::security::{
-    authorize_operator_or_citizen_async, has_operator_headers, header_str,
-    require_scoped_pass_nullifier, verify_and_consume_ephemeral_pass_async,
-    verify_operator_headers_async,
+    header_str, require_scoped_pass_nullifier, verify_and_consume_ephemeral_pass_async,
 };
 use crate::state::{AppState, extract_session_token, require_citizen_async};
 
 use super::{MediatedAuthChallenge, unix_now_secs_u64, verify_mediated_entity_ed25519};
+
+pub(super) fn contract_subject_nullifier_scope(
+    target_subject_kind: Option<&str>,
+    concession_id: Option<&str>,
+    contract_id: Option<&str>,
+    contractor_id: Option<&str>,
+    cnpj_root_8: Option<&str>,
+    contractor_cnpj: Option<&str>,
+    facility_id: Option<&str>,
+) -> Option<String> {
+    let clean = |opt: Option<&str>| {
+        opt.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    if let Some(conc_id) = clean(concession_id) {
+        return Some(format!("sumula227:concession:{conc_id}"));
+    }
+    if let Some(cid) = clean(contract_id) {
+        return Some(format!("sumula227:contract:{cid}"));
+    }
+    if let Some(ctid) = clean(contractor_id) {
+        return Some(format!("sumula227:contractor:{ctid}"));
+    }
+    if let Some(r8) = clean(cnpj_root_8) {
+        let digits: String = r8.bytes().filter(u8::is_ascii_digit).map(char::from).collect();
+        if !digits.is_empty() {
+            return Some(format!("sumula227:cnpj_root:{digits}"));
+        }
+    }
+    if let Some(cnpj) = clean(contractor_cnpj) {
+        let digits: String = cnpj.bytes().filter(u8::is_ascii_digit).map(char::from).collect();
+        if !digits.is_empty() {
+            return Some(format!("sumula227:cnpj:{digits}"));
+        }
+    }
+    if target_subject_kind
+        .and_then(SignalTargetSubjectKind::parse)
+        .is_some_and(|k| k.is_contract_or_concession())
+        && let Some(fid) = clean(facility_id)
+    {
+        return Some(format!("sumula227:facility:{fid}"));
+    }
+    None
+}
+
+async fn load_signal_subject_nullifier_scope(
+    state: &AppState,
+    signal_id: &str,
+) -> Result<Option<String>, StoreError> {
+    let db = state.civic_sql_db()?;
+    let sid = signal_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let Some(row) = db.query_opt(
+            "SELECT target_subject_kind, concession_id, contract_id, contractor_id,
+                    cnpj_root_8, contractor_cnpj, facility_id
+             FROM algedonic_signals WHERE id = ?1",
+            &[SqlParam::from(sid.as_str())],
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(contract_subject_nullifier_scope(
+            row.get_opt_string(0)?.as_deref(),
+            row.get_opt_string(1)?.as_deref(),
+            row.get_opt_string(2)?.as_deref(),
+            row.get_opt_string(3)?.as_deref(),
+            row.get_opt_string(4)?.as_deref(),
+            row.get_opt_string(5)?.as_deref(),
+            row.get_opt_string(6)?.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|e| StoreError::BadRequest(format!("Erro ao consultar alvo contratual do sinal: {e}")))?
+}
 
 pub async fn preview_routing_handler(
     State(state): State<AppState>,
@@ -265,11 +340,21 @@ pub async fn create_signal_handler(
     };
 
     let signal_id = Uuid::new_v4().to_string();
+    let subject_scope = contract_subject_nullifier_scope(
+        body.target_subject_kind.as_deref(),
+        body.concession_id.as_deref(),
+        body.contract_id.as_deref(),
+        body.contractor_id.as_deref(),
+        body.cnpj_root_8.as_deref(),
+        body.contractor_cnpj.as_deref(),
+        body.facility_id.as_deref(),
+    );
+    let corr_scope = subject_scope.unwrap_or_else(|| format!("corroborate:{signal_id}"));
     let author_corroborate_nullifier = author_account_id.as_deref().map(|acc_id| {
         state.keypair.derive_action_nullifier_with_pepper(
             state.nullifier_pepper(),
             acc_id,
-            &format!("corroborate:{signal_id}"),
+            &corr_scope,
         )
     });
     let author_attest_nullifier = author_account_id.as_deref().map(|acc_id| {
@@ -351,6 +436,7 @@ async fn resolve_citizen_corroborate_actor(
     reporter_hash: &str,
 ) -> ApiResult<(String, Option<String>, bool)> {
     let corr_scope = format!("corroborate:{signal_id}");
+    let subject_scope = load_signal_subject_nullifier_scope(state, signal_id).await?;
     if let Some(pass) = eligibility_pass {
         let local_pk = state.keypair.public_key_info();
         if !verify_territorial_eligibility_pass_against_trusted(
@@ -372,10 +458,10 @@ async fn resolve_citizen_corroborate_actor(
             ))
             .into());
         }
-        let nullifier = require_scoped_pass_nullifier(pass, &corr_scope)?;
+        let pass_nullifier = require_scoped_pass_nullifier(pass, &corr_scope)?;
         let nonce_str = nonce.unwrap_or("");
         let msg = format!("capiba:corroborate:v1|{}|{}", signal_id, nonce_str);
-        let _ephem_pk = verify_and_consume_ephemeral_pass_async(
+        let ephem_pk = verify_and_consume_ephemeral_pass_async(
             state,
             pass,
             sig_territory,
@@ -385,7 +471,28 @@ async fn resolve_citizen_corroborate_actor(
             msg.as_bytes(),
         )
         .await?;
-        Ok((ah, Some(nullifier), pass.actor_pep_declared))
+        let eff_nullifier = if let Some(ref subj) = subject_scope
+            && let Some(sealed) = pass
+                .author_handle_sealed
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Some(acc_id) = state.keypair.unseal_account_handle_with_pepper(
+                state.nullifier_pepper(),
+                sealed,
+                sig_territory,
+                &ephem_pk,
+            )
+        {
+            state.keypair.derive_action_nullifier_with_pepper(
+                state.nullifier_pepper(),
+                &acc_id,
+                subj,
+            )
+        } else {
+            pass_nullifier
+        };
+        Ok((ah, Some(eff_nullifier), pass.actor_pep_declared))
     } else {
         let citizen = require_citizen_async(state, token).await?;
         let pep_declared = citizen.is_publicly_exposed();
@@ -402,10 +509,11 @@ async fn resolve_citizen_corroborate_actor(
             }
             .into());
         }
+        let eff_scope = subject_scope.as_deref().unwrap_or(&corr_scope);
         let nullifier = state.keypair.derive_action_nullifier_with_pepper(
             state.nullifier_pepper(),
             &citizen.id,
-            &corr_scope,
+            eff_scope,
         );
         Ok((
             pseudonymize_actor(&format!("acct:{}", citizen.id), sig_territory, &state.salt),
@@ -509,48 +617,40 @@ pub async fn corroborate_handler(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("");
+                .ok_or_else(|| {
+                    StoreError::BadRequest(String::from(
+                        "community_org_id obrigatório para corroboração por OSC.",
+                    ))
+                })?;
             let op_msg = format!(
                 "capiba:corroborate-org:v1|{}|{}|{}",
                 signal_id,
                 org_id,
                 nonce.as_deref().unwrap_or("")
             );
-            if state.identity_store.is_some() {
-                authorize_operator_or_citizen_async(
-                    &state,
-                    &headers,
-                    !state.operator_public_keys_hex.is_empty(),
-                    nonce.as_deref(),
-                    sig_hex.as_deref(),
-                    "corroborate-org",
-                    op_msg.as_bytes(),
-                )
-                .await?;
-            } else if !has_operator_headers(&headers)
-                || verify_operator_headers_async(
-                    &state,
-                    &headers,
-                    nonce.as_deref(),
-                    sig_hex.as_deref(),
-                    "corroborate-org",
-                    op_msg.as_bytes(),
-                )
-                .await?
-                .is_none()
-            {
-                return Err(StoreError::Auth {
-                    status: 401,
-                    message: String::from("Assinatura de operador obrigatória neste papel de nó."),
-                }
-                .into());
-            }
+            let (profile, _pk_norm) = verify_mediated_entity_ed25519(
+                &state,
+                &headers,
+                MediatedAuthChallenge {
+                    entity_id: org_id,
+                    body_pk: body.actor_pubkey_hex.as_deref(),
+                    nonce: nonce.as_deref(),
+                    sig_hex: sig_hex.as_deref(),
+                    cap_prefix: "corroborate-org",
+                    canonical_msg: op_msg.as_bytes(),
+                },
+            )
+            .await?;
             (
-                pseudonymize_actor(&format!("org:{org_id}"), &sig_territory, &state.salt),
+                pseudonymize_actor(
+                    &format!("org:{}", profile.entity_id),
+                    &sig_territory,
+                    &state.salt,
+                ),
                 None,
                 false,
                 body.corroborator_type.clone(),
-                body.community_org_id.clone(),
+                Some(profile.entity_id),
             )
         };
 
@@ -637,7 +737,6 @@ pub async fn add_authority_handler(
     AxumPath(signal_id): AxumPath<String>,
     Json(body): Json<AddAuthorityReq>,
 ) -> ApiResult<(StatusCode, Json<LedgerEventApiOut>)> {
-    let use_operator_only = !state.role.has_identity_db() && has_operator_headers(&headers);
     let nonce = header_str(&headers, "x-capiba-nonce");
     let msg = format!(
         "capiba:add-authority:v1|{}|{}|{}",
@@ -645,36 +744,19 @@ pub async fn add_authority_handler(
         body.authority_unit_id,
         nonce.as_deref().unwrap_or("")
     );
-    if use_operator_only {
-        if verify_operator_headers_async(
-            &state,
-            &headers,
-            nonce.as_deref(),
-            None,
-            "add-authority",
-            msg.as_bytes(),
-        )
-        .await?
-        .is_none()
-        {
-            return Err(StoreError::Auth {
-                status: 401,
-                message: String::from("Assinatura de operador obrigatória neste papel de nó."),
-            }
-            .into());
-        }
-    } else {
-        authorize_operator_or_citizen_async(
-            &state,
-            &headers,
-            false,
-            nonce.as_deref(),
-            None,
-            "add-authority",
-            msg.as_bytes(),
-        )
-        .await?;
-    }
+    let (profile, _pk_norm) = verify_mediated_entity_ed25519(
+        &state,
+        &headers,
+        MediatedAuthChallenge {
+            entity_id: &body.added_by_org_id,
+            body_pk: None,
+            nonce: nonce.as_deref(),
+            sig_hex: None,
+            cap_prefix: "add-authority",
+            canonical_msg: msg.as_bytes(),
+        },
+    )
+    .await?;
 
     let outbox_ctx = state.outbox_ctx();
     let entry = state
@@ -684,7 +766,7 @@ pub async fn add_authority_handler(
             &body.authority_unit_id,
             &body.raci_role,
             body.activation_stage,
-            &body.added_by_org_id,
+            &profile.entity_id,
             &body.justification,
             Some(&outbox_ctx),
         )

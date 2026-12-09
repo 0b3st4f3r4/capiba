@@ -104,12 +104,21 @@ pub fn ensure_valid_transition(
         SignalTransitionAction::EscalateOverdue => {
             if matches!(
                 current_tier,
-                "flagged_anomaly"
-                    | "logged"
-                    | "mediated_institutional"
-                    | "resolved_confirmed"
-                    | "retracted"
-            ) || !matches!(
+                "flagged_anomaly" | "resolved_confirmed" | "retracted"
+            ) {
+                return Err(StoreError::Conflict(format!(
+                    "Transição inválida: escalonamento recusado no estado '{current_tier}'."
+                )));
+            }
+            if matches!(current_tier, "logged" | "mediated_institutional") {
+                if !vital_halt {
+                    return Err(StoreError::Conflict(format!(
+                        "Transição inválida: escalonamento recusado no estado '{current_tier}' sem parada algedônica vital."
+                    )));
+                }
+                return Ok(());
+            }
+            if !matches!(
                 current_tier,
                 "corroborated"
                     | "alert_ready"
@@ -483,9 +492,10 @@ pub(crate) fn normalize_target_subject_fields(
     })
 }
 
-/// Anti-sabotage / Súmula 227 STJ public vitrine suppression for unverified signals targeting
-/// `public_contract` or `concession_operator`: suppresses `logged`/`flagged_anomaly` signals
-/// until dual quorum (`K >= 5`, `>= 48h`, and `>= 2` distinct locations for continuous/concession)
+/// Anti-sabotage / Súmula 227 STJ public vitrine suppression for signals targeting
+/// `public_contract` or `concession_operator`: suppresses retracted signals and any pre-quorum
+/// state (`logged`/`flagged_anomaly`/`mediated_institutional` or `!dual_quorum_met`) until dual
+/// quorum (`K >= 5`, `>= 48h`, and `>= 2` distinct locations for continuous/concession)
 /// OR a verified System 3* divergence (`irregularity_found` / `access_denied`).
 #[must_use]
 pub fn is_contract_subject_suppressed_pre_quorum(
@@ -497,20 +507,29 @@ pub fn is_contract_subject_suppressed_pre_quorum(
     is_continuous_or_concession: bool,
     has_verified_s3star_divergence: bool,
 ) -> bool {
-    if !matches!(target_subject_kind, "public_contract" | "concession_operator") {
+    let Some(subject_kind) =
+        capiba_core::algedonia::SignalTargetSubjectKind::parse(target_subject_kind)
+    else {
+        return false;
+    };
+    if !subject_kind.is_contract_or_concession() {
         return false;
     }
-    if !matches!(trust_tier, "logged" | "flagged_anomaly") {
-        return false;
+    if trust_tier.trim().eq_ignore_ascii_case("retracted") {
+        return true;
     }
-    if has_verified_s3star_divergence {
-        return false;
-    }
-    let quorum_ok = distinct_participants_k >= CONTRACT_SUBJECT_MIN_QUORUM_K
-        && elapsed_hours >= CONTRACT_SUBJECT_MIN_WINDOW_HOURS
-        && (!is_continuous_or_concession
-            || distinct_locations >= CONTRACT_SUBJECT_MIN_DISTINCT_LOCATIONS);
-    !quorum_ok
+    let elapsed_window_secs = elapsed_hours.max(0).saturating_mul(3_600);
+    capiba_core::algedonia::is_contract_subject_suppressed_from_metrics(
+        capiba_core::algedonia::DualQuorumInput {
+            subject_kind,
+            is_continuous_or_concession,
+            distinct_nullifiers: distinct_participants_k,
+            distinct_locations,
+            elapsed_window_secs,
+            has_verified_s3star_divergence,
+        },
+        trust_tier,
+    )
 }
 
 
@@ -541,7 +560,8 @@ pub use transitions::{
 #[cfg(feature = "sqlite")]
 pub use transitions::{
     confirm_community_resolution, contest_authority_response, escalate_overdue_signal,
-    record_authority_response, submit_community_attestation, sweep_overdue_response_reviews,
+    record_authority_response, submit_community_attestation, sweep_expired_protective_embargoes,
+    sweep_overdue_response_reviews,
 };
 #[cfg(feature = "sqlite")]
 pub(crate) use transitions::activate_escalation_stage;
@@ -1812,6 +1832,249 @@ pub fn generate_verifiable_dossier(
 
 
 #[cfg(feature = "sqlite")]
+struct Sumula227CandidateRow {
+    sig_id: String,
+    kind: String,
+    tier: String,
+    created_at: String,
+    contract_id: Option<String>,
+    concession_id: Option<String>,
+    contractor_id: Option<String>,
+    facility_id: Option<String>,
+}
+
+#[cfg(feature = "sqlite")]
+fn has_s3star_divergence_for_subject_sqlite(
+    conn: &Connection,
+    contract_id: Option<&str>,
+    facility_id: Option<&str>,
+    concession_id: Option<&str>,
+    contractor_id: Option<&str>,
+) -> StoreResult<bool> {
+    let found: i64 = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM field_audits_s3star fa
+            LEFT JOIN public_contracts pc ON pc.id = fa.contract_id
+            LEFT JOIN regulated_concessions rc ON rc.contractor_id = pc.contractor_id
+            WHERE fa.finding_status IN ('irregularity_found', 'access_denied')
+              AND (
+                  (?1 IS NOT NULL AND fa.contract_id = ?1)
+                  OR (?2 IS NOT NULL AND fa.facility_id = ?2)
+                  OR (?3 IS NOT NULL AND rc.id = ?3)
+                  OR (?4 IS NOT NULL AND pc.contractor_id = ?4)
+              )
+        )",
+        params![contract_id, facility_id, concession_id, contractor_id],
+        |r| r.get(0),
+    )?;
+    Ok(found != 0)
+}
+
+#[cfg(feature = "sqlite")]
+fn is_sumula227_candidate_suppressed_sqlite(
+    conn: &Connection,
+    cand: &Sumula227CandidateRow,
+    now: DateTime<Utc>,
+    suppress_contractor_pre_quorum: bool,
+) -> StoreResult<bool> {
+    let tier = cand.tier.trim();
+    if tier.eq_ignore_ascii_case("retracted")
+        && (suppress_contractor_pre_quorum
+            || matches!(
+                cand.kind.trim(),
+                "public_contract" | "concession_operator"
+            ))
+    {
+        return Ok(true);
+    }
+    let Some(subject_kind) = capiba_core::algedonia::SignalTargetSubjectKind::parse(&cand.kind)
+    else {
+        return Ok(false);
+    };
+    let has_s3_div = has_s3star_divergence_for_subject_sqlite(
+        conn,
+        cand.contract_id.as_deref(),
+        cand.facility_id.as_deref(),
+        cand.concession_id.as_deref(),
+        cand.contractor_id.as_deref(),
+    )?;
+    if !subject_kind.is_contract_or_concession() {
+        if suppress_contractor_pre_quorum
+            && !has_s3_div
+            && matches!(
+                tier,
+                "logged" | "flagged_anomaly" | "mediated_institutional"
+            )
+        {
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    let elapsed_secs = DateTime::parse_from_rfc3339(&cand.created_at)
+        .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds().max(0))
+        .unwrap_or(0);
+
+    let is_continuous = subject_kind == capiba_core::algedonia::SignalTargetSubjectKind::ConcessionOperator
+        || cand.concession_id.is_some()
+        || if let Some(ref cid) = cand.contract_id {
+            let meta_opt: Option<String> = conn
+                .query_row(
+                    "SELECT metadata_json FROM public_contracts WHERE id = ?1",
+                    [cid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let fac_cnt: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM contract_facilities WHERE contract_id = ?1",
+                [cid],
+                |r| r.get(0),
+            )?;
+            fac_cnt >= 2
+                || meta_opt.as_deref().is_some_and(|m| {
+                    m.contains("\"continuous\":true")
+                        || m.contains("\"continuous\": true")
+                        || m.contains("\"is_continuous\":true")
+                })
+        } else {
+            false
+        };
+
+    let (k_distinct, distinct_locs): (i64, i64) = if let Some(ref conc_id) = cand.concession_id {
+        let k: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT actor_key) FROM (
+                SELECT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash) AS actor_key
+                FROM algedonic_signals WHERE concession_id = ?1 AND trust_tier != 'retracted'
+                UNION
+                SELECT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash) AS actor_key
+                FROM signal_corroborations sc
+                JOIN algedonic_signals s ON s.id = sc.signal_id
+                WHERE s.concession_id = ?1 AND s.trust_tier != 'retracted'
+            )",
+            [conc_id],
+            |r| r.get(0),
+        )?;
+        let locs: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT CASE WHEN facility_id IS NOT NULL THEN 'f:' || facility_id ELSE 't:' || territory_id END)
+             FROM algedonic_signals WHERE concession_id = ?1 AND trust_tier != 'retracted'",
+            [conc_id],
+            |r| r.get(0),
+        )?;
+        (k, locs)
+    } else if let Some(ref cid) = cand.contract_id {
+        let k: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT actor_key) FROM (
+                SELECT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash) AS actor_key
+                FROM algedonic_signals WHERE contract_id = ?1 AND trust_tier != 'retracted'
+                UNION
+                SELECT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash) AS actor_key
+                FROM signal_corroborations sc
+                JOIN algedonic_signals s ON s.id = sc.signal_id
+                WHERE s.contract_id = ?1 AND s.trust_tier != 'retracted'
+            )",
+            [cid],
+            |r| r.get(0),
+        )?;
+        let locs: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT CASE WHEN facility_id IS NOT NULL THEN 'f:' || facility_id ELSE 't:' || territory_id END)
+             FROM algedonic_signals WHERE contract_id = ?1 AND trust_tier != 'retracted'",
+            [cid],
+            |r| r.get(0),
+        )?;
+        (k, locs)
+    } else if let Some(ref ctid) = cand.contractor_id {
+        let k: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT actor_key) FROM (
+                SELECT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash) AS actor_key
+                FROM algedonic_signals WHERE contractor_id = ?1 AND trust_tier != 'retracted'
+                UNION
+                SELECT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash) AS actor_key
+                FROM signal_corroborations sc
+                JOIN algedonic_signals s ON s.id = sc.signal_id
+                WHERE s.contractor_id = ?1 AND s.trust_tier != 'retracted'
+            )",
+            [ctid],
+            |r| r.get(0),
+        )?;
+        let locs: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT CASE WHEN facility_id IS NOT NULL THEN 'f:' || facility_id ELSE 't:' || territory_id END)
+             FROM algedonic_signals WHERE contractor_id = ?1 AND trust_tier != 'retracted'",
+            [ctid],
+            |r| r.get(0),
+        )?;
+        (k, locs)
+    } else {
+        let k: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT actor_key) FROM (
+                SELECT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash) AS actor_key
+                FROM algedonic_signals WHERE id = ?1 AND trust_tier != 'retracted'
+                UNION
+                SELECT COALESCE(action_nullifier, corroborator_ref_hash) AS actor_key
+                FROM signal_corroborations WHERE signal_id = ?1
+            )",
+            [&cand.sig_id],
+            |r| r.get(0),
+        )?;
+        (k, 1)
+    };
+
+    let decision = capiba_core::algedonia::evaluate_anti_sabotage_dual_quorum(
+        capiba_core::algedonia::DualQuorumInput {
+            subject_kind,
+            is_continuous_or_concession: is_continuous,
+            distinct_nullifiers: k_distinct,
+            distinct_locations: distinct_locs,
+            elapsed_window_secs: elapsed_secs,
+            has_verified_s3star_divergence: has_s3_div,
+        },
+    );
+    Ok(decision.is_suppressed_for(subject_kind, tier))
+}
+
+#[cfg(feature = "sqlite")]
+pub(crate) fn filter_sumula227_visible_signal_ids_sqlite(
+    conn: &Connection,
+    signal_ids: &[String],
+    suppress_contractor_pre_quorum: bool,
+) -> StoreResult<Vec<String>> {
+    if signal_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sids_json = crate::routing_repo::encode_sql_id_list(signal_ids)?;
+    let sql = format!(
+        "SELECT s.id, s.target_subject_kind, s.trust_tier, s.created_at,
+                s.contract_id, s.concession_id, s.contractor_id, s.facility_id
+         FROM algedonic_signals s
+         WHERE s.id IN ({})",
+        crate::routing_repo::JSON_ARRAY_SUBQUERY_SQL
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let candidates: Vec<Sumula227CandidateRow> = stmt
+        .query_map([&sids_json], |r| {
+            Ok(Sumula227CandidateRow {
+                sig_id: r.get(0)?,
+                kind: r.get(1)?,
+                tier: r.get(2)?,
+                created_at: r.get(3)?,
+                contract_id: r.get(4)?,
+                concession_id: r.get(5)?,
+                contractor_id: r.get(6)?,
+                facility_id: r.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let now = Utc::now();
+    let mut visible = Vec::with_capacity(candidates.len());
+    for cand in &candidates {
+        if !is_sumula227_candidate_suppressed_sqlite(conn, cand, now, suppress_contractor_pre_quorum)? {
+            visible.push(cand.sig_id.clone());
+        }
+    }
+    Ok(visible)
+}
+
+#[cfg(feature = "sqlite")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn list_signals_page_filtered(
     conn: &Connection,
@@ -1854,158 +2117,32 @@ pub(crate) fn list_signals_page_filtered(
 
     let candidate_sql = format!(
         "SELECT s.id, s.target_subject_kind, s.trust_tier, s.created_at,
-                s.contract_id, s.concession_id, s.facility_id, s.territory_id
+                s.contract_id, s.concession_id, s.contractor_id, s.facility_id
          FROM algedonic_signals s{where_sql}
-           {} s.target_subject_kind IN ('public_contract', 'concession_operator')
-           AND s.trust_tier IN ('logged', 'flagged_anomaly')",
+           {} s.target_subject_kind IN ('public_contract', 'concession_operator')",
         if clauses.is_empty() { " WHERE" } else { " AND" }
     );
-    struct SuppressionCandidate {
-        sig_id: String,
-        kind: String,
-        tier: String,
-        created_at: String,
-        contract_id: Option<String>,
-        concession_id: Option<String>,
-        facility_id: Option<String>,
-        territory_id: String,
-    }
     let mut cand_stmt = conn.prepare(&candidate_sql)?;
-    let candidates: Vec<SuppressionCandidate> = cand_stmt
+    let candidates: Vec<Sumula227CandidateRow> = cand_stmt
         .query_map(params_from_iter(bind.iter()), |r| {
-            Ok(SuppressionCandidate {
+            Ok(Sumula227CandidateRow {
                 sig_id: r.get(0)?,
                 kind: r.get(1)?,
                 tier: r.get(2)?,
                 created_at: r.get(3)?,
                 contract_id: r.get(4)?,
                 concession_id: r.get(5)?,
-                facility_id: r.get(6)?,
-                territory_id: r.get(7)?,
+                contractor_id: r.get(6)?,
+                facility_id: r.get(7)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
     let now = Utc::now();
     let mut suppressed_ids: Vec<String> = Vec::new();
-    for SuppressionCandidate {
-        sig_id,
-        kind,
-        tier,
-        created_at,
-        contract_id,
-        concession_id,
-        facility_id,
-        territory_id,
-    } in candidates
-    {
-        let elapsed_hours = DateTime::parse_from_rfc3339(&created_at)
-            .map(|dt| (now - dt.with_timezone(&Utc)).num_hours())
-            .unwrap_or(0);
-
-        let has_s3_div: bool = conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM field_audits_s3star fa
-                WHERE fa.finding_status IN ('irregularity_found', 'access_denied')
-                  AND (
-                      (?1 IS NOT NULL AND fa.contract_id = ?1)
-                      OR (?2 IS NOT NULL AND fa.facility_id = ?2)
-                  )
-            )",
-            params![contract_id, facility_id],
-            |r| r.get::<_, i64>(0),
-        )? != 0;
-
-        let is_continuous = if kind == "concession_operator" || concession_id.is_some() {
-            true
-        } else if let Some(ref cid) = contract_id {
-            let meta_opt: Option<String> = conn
-                .query_row(
-                    "SELECT metadata_json FROM public_contracts WHERE id = ?1",
-                    [cid],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let fac_cnt: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM contract_facilities WHERE contract_id = ?1",
-                [cid],
-                |r| r.get(0),
-            )?;
-            fac_cnt >= 2
-                || meta_opt.as_deref().is_some_and(|m| {
-                    m.contains("\"continuous\":true")
-                        || m.contains("\"continuous\": true")
-                        || m.contains("\"is_continuous\":true")
-                })
-        } else {
-            false
-        };
-
-        let (k_distinct, distinct_locs): (i64, i64) = if let Some(ref conc_id) = concession_id {
-            let k_authors: i64 = conn.query_row(
-                "SELECT COUNT(DISTINCT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash))
-                 FROM algedonic_signals WHERE concession_id = ?1 AND trust_tier != 'retracted'",
-                [conc_id],
-                |r| r.get(0),
-            )?;
-            let k_corr: i64 = conn.query_row(
-                "SELECT COUNT(DISTINCT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash))
-                 FROM signal_corroborations sc
-                 JOIN algedonic_signals s ON s.id = sc.signal_id
-                 WHERE s.concession_id = ?1 AND s.trust_tier != 'retracted'",
-                [conc_id],
-                |r| r.get(0),
-            )?;
-            let locs: i64 = conn.query_row(
-                "SELECT COUNT(DISTINCT CASE WHEN facility_id IS NOT NULL THEN 'f:' || facility_id ELSE 't:' || territory_id END)
-                 FROM algedonic_signals WHERE concession_id = ?1 AND trust_tier != 'retracted'",
-                [conc_id],
-                |r| r.get(0),
-            )?;
-            (k_authors.saturating_add(k_corr), locs)
-        } else if let Some(ref cid) = contract_id {
-            let k_authors: i64 = conn.query_row(
-                "SELECT COUNT(DISTINCT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash))
-                 FROM algedonic_signals WHERE contract_id = ?1 AND trust_tier != 'retracted'",
-                [cid],
-                |r| r.get(0),
-            )?;
-            let k_corr: i64 = conn.query_row(
-                "SELECT COUNT(DISTINCT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash))
-                 FROM signal_corroborations sc
-                 JOIN algedonic_signals s ON s.id = sc.signal_id
-                 WHERE s.contract_id = ?1 AND s.trust_tier != 'retracted'",
-                [cid],
-                |r| r.get(0),
-            )?;
-            let locs: i64 = conn.query_row(
-                "SELECT COUNT(DISTINCT CASE WHEN facility_id IS NOT NULL THEN 'f:' || facility_id ELSE 't:' || territory_id END)
-                 FROM algedonic_signals WHERE contract_id = ?1 AND trust_tier != 'retracted'",
-                [cid],
-                |r| r.get(0),
-            )?;
-            (k_authors.saturating_add(k_corr), locs)
-        } else {
-            let k_corr: i64 = conn.query_row(
-                "SELECT COUNT(DISTINCT COALESCE(action_nullifier, corroborator_ref_hash))
-                 FROM signal_corroborations WHERE signal_id = ?1",
-                [&sig_id],
-                |r| r.get(0),
-            )?;
-            let _ = &territory_id;
-            (1_i64.saturating_add(k_corr), 1)
-        };
-
-        if is_contract_subject_suppressed_pre_quorum(
-            &kind,
-            &tier,
-            k_distinct,
-            elapsed_hours,
-            distinct_locs,
-            is_continuous,
-            has_s3_div,
-        ) {
-            suppressed_ids.push(sig_id);
+    for cand in &candidates {
+        if is_sumula227_candidate_suppressed_sqlite(conn, cand, now, false)? {
+            suppressed_ids.push(cand.sig_id.clone());
         }
     }
 

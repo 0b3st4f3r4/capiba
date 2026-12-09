@@ -177,6 +177,8 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
     let org_rpa2_pk_hex = hex::encode(org_rpa2_sk.verifying_key().to_bytes());
     let org_rpa3_sk = SigningKey::from_bytes(&[74u8; 32]);
     let org_rpa3_pk_hex = hex::encode(org_rpa3_sk.verifying_key().to_bytes());
+    let org_rpa6_sk = SigningKey::from_bytes(&[75u8; 32]);
+    let org_rpa6_pk_hex = hex::encode(org_rpa6_sk.verifying_key().to_bytes());
     {
         let conn = open_connection(&db_path).expect("open db");
         let ch_raw: String = conn
@@ -197,6 +199,7 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
             ("org-rpa1-coque-cidadao", &org_rpa1_pk_hex),
             ("org-rpa2-norte-vivo", &org_rpa2_pk_hex),
             ("org-rpa3-morros-unidos", &org_rpa3_pk_hex),
+            ("org-rpa6-ibura-em-rede", &org_rpa6_pk_hex),
         ] {
             let affected = conn
                 .execute(
@@ -761,11 +764,21 @@ async fn citizen_quorum_contests_confirms_and_audits_s3star_without_synthetic_os
     .await;
     assert_eq!(st_ss, StatusCode::CREATED, "session signal failed: {sess_sig}");
     let sig_sess_id = sess_sig["signal_id"].as_str().unwrap().to_owned();
-    let (st_sc, _) = send(
+    let sess_corr_nonce = "org-rpa6-sess-corr-1";
+    let sess_corr_msg = format!(
+        "capiba:corroborate-org:v1|{sig_sess_id}|org-rpa6-ibura-em-rede|{sess_corr_nonce}"
+    );
+    let sess_corr_sig = hex::encode(org_rpa6_sk.sign(sess_corr_msg.as_bytes()).to_bytes());
+    let (st_sc, _) = send_with_headers(
         &app,
         Method::POST,
         &format!("/api/signals/{sig_sess_id}/corroborate"),
         Some(&tok_w1),
+        &[
+            ("x-capiba-org-pubkey", &org_rpa6_pk_hex),
+            ("x-capiba-org-signature", &sess_corr_sig),
+            ("x-capiba-nonce", sess_corr_nonce),
+        ],
         Some(json!({
             "corroborator_type": "community_org",
             "community_org_id": "org-rpa6-ibura-em-rede",

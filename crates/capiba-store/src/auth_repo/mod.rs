@@ -38,6 +38,23 @@ pub const EMAIL_OTP_MAX_ATTEMPTS: i64 = 5;
 pub const EMAIL_OTP_RESEND_COOLDOWN_SECS: i64 = 30;
 pub const GOVBR_STATE_TTL_SECS: i64 = 600;
 pub const GOVBR_PENDING_TTL_SECS: i64 = 900;
+pub const DEFAULT_LGPD_CONSENT_VERSION: &str = "lgpd-v1-2026";
+pub const IDENTITY_CHALLENGE_TTL_GRACE_SECS: i64 = 3600;
+
+pub(crate) fn normalize_lgpd_consent_version(raw: Option<&str>) -> StoreResult<String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(String::from(DEFAULT_LGPD_CONSENT_VERSION));
+    };
+    if trimmed.chars().count() > 64 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(StoreError::Auth {
+            status: 422,
+            message: String::from(
+                "Versão de consentimento LGPD inválida (máx. 64 caracteres, sem controle).",
+            ),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
 
 /// Configurable policy via `.env` controlling citizen profile update frequency.
 ///
@@ -119,6 +136,8 @@ pub struct UpdateCitizenProfileInput {
     pub public_exposure_role: Option<String>,
     pub public_exposure_org: Option<String>,
     pub public_exposure_relationship: Option<String>,
+    pub lgpd_consent_version: Option<String>,
+    pub revoke_lgpd_consent: Option<bool>,
     pub current_password: Option<String>,
     pub new_password: Option<String>,
 }
@@ -327,6 +346,9 @@ pub struct CitizenAccount {
     pub public_exposure_role: Option<String>,
     pub public_exposure_org: Option<String>,
     pub public_exposure_relationship: Option<String>,
+    pub lgpd_consent_version: String,
+    pub lgpd_consent_accepted_at: Option<String>,
+    pub lgpd_consent_revoked_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -370,6 +392,8 @@ pub struct RegisterCitizenInput {
     pub public_exposure_role: Option<String>,
     pub public_exposure_org: Option<String>,
     pub public_exposure_relationship: Option<String>,
+    pub lgpd_consent_version: Option<String>,
+    pub lgpd_consent_accepted: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -504,6 +528,7 @@ pub(crate) fn generate_session_token() -> String {
 
 #[cfg(feature = "sqlite")]
 pub(super) fn create_session(conn: &Connection, account_id: &str) -> StoreResult<(String, String)> {
+    let _ = challenges::purge_expired_identity_records(conn);
     let now = Utc::now();
     let now_str = now.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
     let expires_at = (now + Duration::days(SESSION_TTL_DAYS))
@@ -554,6 +579,11 @@ pub(super) fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<CitizenA
         public_exposure_role: r.get("public_exposure_role")?,
         public_exposure_org: r.get("public_exposure_org")?,
         public_exposure_relationship: r.get("public_exposure_relationship")?,
+        lgpd_consent_version: r
+            .get::<_, Option<String>>("lgpd_consent_version")?
+            .unwrap_or_else(|| String::from(DEFAULT_LGPD_CONSENT_VERSION)),
+        lgpd_consent_accepted_at: r.get("lgpd_consent_accepted_at")?,
+        lgpd_consent_revoked_at: r.get("lgpd_consent_revoked_at")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
     })
@@ -621,6 +651,15 @@ pub fn register_citizen_account_only(
         input.public_exposure_org.as_deref(),
         input.public_exposure_relationship.as_deref(),
     )?;
+    if input.lgpd_consent_accepted == Some(false) {
+        return Err(StoreError::Auth {
+            status: 422,
+            message: String::from(
+                "É necessário aceitar o termo de consentimento LGPD para criar a conta.",
+            ),
+        });
+    }
+    let consent_version = normalize_lgpd_consent_version(input.lgpd_consent_version.as_deref())?;
 
     let clean_name = input.display_name.trim();
     if clean_name.chars().count() < 2 {
@@ -763,8 +802,9 @@ pub fn register_citizen_account_only(
             housing_status, cep, address_neighborhood, address_city, address_state,
             address_hash, reference_facility_id, home_territory_id, home_rpa_id,
             public_exposure_status, public_exposure_role, public_exposure_org, public_exposure_relationship,
+            lgpd_consent_version, lgpd_consent_accepted_at, lgpd_consent_revoked_at,
             created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, NULL, ?25, ?26)",
         params![
             account_id,
             cpf_hash,
@@ -788,6 +828,8 @@ pub fn register_citizen_account_only(
             exposure.role,
             exposure.org,
             exposure.relationship,
+            consent_version,
+            now_str,
             now_str,
             now_str
         ],
@@ -1511,6 +1553,31 @@ pub fn update_citizen_profile(
         changed_fields.push("public_exposure_details");
     }
 
+    let now_str = utc_now_iso();
+    let (next_consent_version, next_consent_accepted_at, next_consent_revoked_at) =
+        if input.revoke_lgpd_consent == Some(true) {
+            if current.lgpd_consent_revoked_at.is_none() {
+                changed_fields.push("lgpd_consent_revoked");
+            }
+            (
+                current.lgpd_consent_version.clone(),
+                current.lgpd_consent_accepted_at.clone(),
+                Some(now_str.clone()),
+            )
+        } else if let Some(ref raw_ver) = input.lgpd_consent_version {
+            let ver = normalize_lgpd_consent_version(Some(raw_ver))?;
+            if ver != current.lgpd_consent_version || current.lgpd_consent_revoked_at.is_some() {
+                changed_fields.push("lgpd_consent_version");
+            }
+            (ver, Some(now_str.clone()), None)
+        } else {
+            (
+                current.lgpd_consent_version.clone(),
+                current.lgpd_consent_accepted_at.clone(),
+                current.lgpd_consent_revoked_at.clone(),
+            )
+        };
+
     if changed_fields.is_empty() {
         return Err(StoreError::Auth {
             status: 422,
@@ -1534,7 +1601,6 @@ pub fn update_citizen_profile(
         });
     }
 
-    let now_str = utc_now_iso();
     id_conn.execute(
         "UPDATE citizen_accounts
          SET display_name = ?1,
@@ -1557,8 +1623,11 @@ pub fn update_citizen_profile(
              public_exposure_role = ?18,
              public_exposure_org = ?19,
              public_exposure_relationship = ?20,
-             updated_at = ?21
-         WHERE id = ?22",
+             lgpd_consent_version = ?21,
+             lgpd_consent_accepted_at = ?22,
+             lgpd_consent_revoked_at = ?23,
+             updated_at = ?24
+         WHERE id = ?25",
         params![
             next_name,
             next_email,
@@ -1580,6 +1649,9 @@ pub fn update_citizen_profile(
             next_exposure.role,
             next_exposure.org,
             next_exposure.relationship,
+            next_consent_version,
+            next_consent_accepted_at,
+            next_consent_revoked_at,
             now_str,
             account_id
         ],
@@ -1675,8 +1747,8 @@ pub use challenges::{
 pub use challenges::{
     create_email_2fa_challenge, issue_territorial_eligibility_pass,
     issue_territorial_eligibility_pass_scoped,
-    issue_territorial_eligibility_pass_scoped_with_pepper, resend_email_2fa_challenge,
-    verify_email_2fa_challenge,
+    issue_territorial_eligibility_pass_scoped_with_pepper, purge_expired_identity_records,
+    resend_email_2fa_challenge, verify_email_2fa_challenge,
 };
 #[cfg(feature = "postgres")]
 pub(crate) use challenges::{
@@ -1805,9 +1877,262 @@ pub(crate) fn build_profile_json_from_parts(
         "eligible_regions": eligible_regions,
         "active_temporary_stays": stays_json,
         "profile_update_quota": quota,
+        "lgpd_consent": {
+            "version": account.lgpd_consent_version,
+            "accepted_at": account.lgpd_consent_accepted_at,
+            "revoked_at": account.lgpd_consent_revoked_at,
+        },
         "created_at": account.created_at,
         "updated_at": account.updated_at,
     })
+}
+
+pub(crate) fn build_citizen_export_json_from_parts(
+    profile_json: Value,
+    all_stays: &[TemporaryStayOut],
+    profile_updates: Vec<Value>,
+    pass_daily_counters: Vec<Value>,
+    sessions_meta: Vec<Value>,
+    email_challenges_meta: Vec<Value>,
+    exported_at: &str,
+) -> Value {
+    let stays_export: Vec<Value> = all_stays
+        .iter()
+        .map(|st| {
+            json!({
+                "id": st.id,
+                "territory_id": st.territory_id,
+                "territory_name": st.territory_name,
+                "rpa_id": st.rpa_id,
+                "stay_reason": st.stay_reason,
+                "stay_reason_label": stay_reason_label(&st.stay_reason),
+                "cep": st.cep,
+                "starts_at": st.starts_at,
+                "expires_at": st.expires_at,
+                "active": st.active,
+            })
+        })
+        .collect();
+    json!({
+        "schema_version": "capiba-lgpd-export-v1",
+        "legal_basis": "LGPD Art. 18, V (Portabilidade de dados)",
+        "exported_at": exported_at,
+        "citizen": profile_json,
+        "temporary_stays_history": stays_export,
+        "profile_update_history": profile_updates,
+        "territorial_pass_daily_counters": pass_daily_counters,
+        "sessions_metadata": sessions_meta,
+        "email_challenges_metadata": email_challenges_meta,
+        "privacy_notice": "Segredos criptográficos e hashes unidirecionais (password_hash, cpf_hash, email_hash, address_hash, token_hash, code_hash) não são exportados por segurança (LGPD Art. 46). Sinais públicos no ledger usam chaves efêmeras desvinculadas da conta.",
+    })
+}
+
+#[cfg(feature = "sqlite")]
+pub fn export_citizen_data(
+    id_conn: &Connection,
+    pub_conn: &Connection,
+    account_id: &str,
+    policy: ProfileUpdatePolicy,
+) -> StoreResult<Value> {
+    let account: CitizenAccount = id_conn
+        .query_row(
+            "SELECT * FROM citizen_accounts WHERE id = ?1",
+            [account_id],
+            row_to_account,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::Auth {
+            status: 404,
+            message: String::from("Conta cidadã não encontrada."),
+        })?;
+
+    let profile_json = build_citizen_profile_json_with_policy(id_conn, pub_conn, &account, policy)?;
+
+    let mut stay_stmt = id_conn.prepare(
+        "SELECT id, territory_id, rpa_id, stay_reason, cep, starts_at, expires_at, active
+         FROM citizen_temporary_stays
+         WHERE account_id = ?1
+         ORDER BY created_at DESC",
+    )?;
+    let mut all_stays = stay_stmt
+        .query_map([account_id], |r| {
+            Ok(TemporaryStayOut {
+                id: r.get(0)?,
+                territory_id: r.get(1)?,
+                territory_name: None,
+                rpa_id: r.get(2)?,
+                stay_reason: r.get(3)?,
+                cep: r.get(4)?,
+                starts_at: r.get(5)?,
+                expires_at: r.get(6)?,
+                active: r.get::<_, i64>(7)? != 0,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for stay in &mut all_stays {
+        stay.territory_name = pub_conn
+            .query_row(
+                "SELECT name FROM territories WHERE id = ?1",
+                [&stay.territory_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+    }
+
+    let mut upd_stmt = id_conn.prepare(
+        "SELECT id, changed_fields_json, created_at
+         FROM citizen_profile_updates
+         WHERE account_id = ?1
+         ORDER BY created_at DESC",
+    )?;
+    let profile_updates = upd_stmt
+        .query_map([account_id], |r| {
+            let id: String = r.get(0)?;
+            let fields_raw: String = r.get(1)?;
+            let created_at: String = r.get(2)?;
+            let fields_val = serde_json::from_str::<Value>(&fields_raw)
+                .unwrap_or(Value::String(fields_raw));
+            Ok(json!({
+                "id": id,
+                "changed_fields": fields_val,
+                "created_at": created_at,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut pass_stmt = id_conn.prepare(
+        "SELECT epoch_day, issued_count
+         FROM territorial_pass_daily_counters
+         WHERE account_id = ?1
+         ORDER BY epoch_day DESC",
+    )?;
+    let pass_daily_counters = pass_stmt
+        .query_map([account_id], |r| {
+            Ok(json!({
+                "epoch_day": r.get::<_, i64>(0)?,
+                "issued_count": r.get::<_, i64>(1)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut sess_stmt = id_conn.prepare(
+        "SELECT created_at, expires_at
+         FROM citizen_sessions
+         WHERE account_id = ?1
+         ORDER BY created_at DESC",
+    )?;
+    let sessions_meta = sess_stmt
+        .query_map([account_id], |r| {
+            Ok(json!({
+                "created_at": r.get::<_, String>(0)?,
+                "expires_at": r.get::<_, String>(1)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut ch_stmt = id_conn.prepare(
+        "SELECT purpose, attempts, expires_at, consumed_at, created_at
+         FROM citizen_email_challenges
+         WHERE account_id = ?1
+         ORDER BY created_at DESC",
+    )?;
+    let email_challenges_meta = ch_stmt
+        .query_map([account_id], |r| {
+            Ok(json!({
+                "purpose": r.get::<_, String>(0)?,
+                "attempts": r.get::<_, i64>(1)?,
+                "expires_at": r.get::<_, String>(2)?,
+                "consumed_at": r.get::<_, Option<String>>(3)?,
+                "created_at": r.get::<_, String>(4)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let now_str = utc_now_iso();
+    Ok(build_citizen_export_json_from_parts(
+        profile_json,
+        &all_stays,
+        profile_updates,
+        pass_daily_counters,
+        sessions_meta,
+        email_challenges_meta,
+        &now_str,
+    ))
+}
+
+#[cfg(feature = "sqlite")]
+pub fn delete_citizen_account(id_conn: &Connection, account_id: &str) -> StoreResult<Value> {
+    let exists: Option<String> = id_conn
+        .query_row(
+            "SELECT id FROM citizen_accounts WHERE id = ?1",
+            [account_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(StoreError::Auth {
+            status: 404,
+            message: String::from("Conta cidadã não encontrada."),
+        });
+    }
+
+    let now_str = utc_now_iso();
+    let anon_cpf_hash = format!("deleted:{account_id}:{now_str}");
+    let tx = id_conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM citizen_sessions WHERE account_id = ?1", [account_id])?;
+    tx.execute(
+        "DELETE FROM citizen_temporary_stays WHERE account_id = ?1",
+        [account_id],
+    )?;
+    tx.execute(
+        "DELETE FROM citizen_profile_updates WHERE account_id = ?1",
+        [account_id],
+    )?;
+    tx.execute(
+        "DELETE FROM territorial_pass_daily_counters WHERE account_id = ?1",
+        [account_id],
+    )?;
+    tx.execute(
+        "DELETE FROM citizen_email_challenges WHERE account_id = ?1",
+        [account_id],
+    )?;
+    tx.execute(
+        "UPDATE citizen_accounts
+         SET cpf_hash = ?1,
+             cpf_masked = '***.***.***-**',
+             display_name = 'Conta Eliminada',
+             email = NULL,
+             email_hash = NULL,
+             email_masked = NULL,
+             email_verified = 0,
+             two_factor_email_enabled = 0,
+             govbr_sub = NULL,
+             govbr_level = NULL,
+             govbr_linked_at = NULL,
+             password_hash = '[deleted]',
+             cep = NULL,
+             address_neighborhood = 'Anonimizado',
+             address_hash = NULL,
+             reference_facility_id = NULL,
+             public_exposure_status = 'none',
+             public_exposure_role = NULL,
+             public_exposure_org = NULL,
+             public_exposure_relationship = NULL,
+             lgpd_consent_revoked_at = ?2,
+             updated_at = ?2
+         WHERE id = ?3",
+        params![anon_cpf_hash, now_str, account_id],
+    )?;
+    tx.execute("DELETE FROM citizen_accounts WHERE id = ?1", [account_id])?;
+    tx.commit()?;
+
+    Ok(json!({
+        "deleted": true,
+        "anonymized": true,
+        "account_id": account_id,
+        "legal_basis": "LGPD Art. 18, VI / IX",
+        "deleted_at": now_str,
+    }))
 }
 
 #[cfg(feature = "sqlite")]

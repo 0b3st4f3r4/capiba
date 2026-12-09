@@ -72,43 +72,52 @@ pub async fn safe_channel_post_handler(
     Json(body): Json<SafeChannelPostReq>,
 ) -> ApiResult<(HeaderMap, Json<DeadDropEntryOut>)> {
     let mut input = body.inner;
-    let has_hmac = input
+    let token_src = input
+        .box_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            body.quota_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    let quota_seed = if let Some(raw_tok) = token_src {
+        if raw_tok.len() > 128
+            || !raw_tok
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(StoreError::BadRequest(String::from(
+                "Identificador de cota inválido para canal seguro.",
+            ))
+            .into());
+        }
+        raw_tok
+    } else if let Some(client_hmac) = input
         .box_quota_hmac
         .as_deref()
         .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    if !has_hmac {
-        let token_src = input
-            .box_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                body.quota_token
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            });
-        if let Some(raw_tok) = token_src {
-            if raw_tok.len() > 128
-                || !raw_tok
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
-                return Err(StoreError::BadRequest(String::from(
-                    "Identificador de cota inválido para canal seguro.",
-                ))
-                .into());
-            }
-            input.box_quota_hmac = Some(derive_server_box_quota_hmac(
-                &state.salt,
-                input.day_epoch,
-                &raw_tok,
-            ));
+        .filter(|s| !s.is_empty())
+    {
+        if client_hmac.len() > 128 || !client_hmac.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(StoreError::BadRequest(String::from(
+                "box_quota_hmac inválido para dead-drop.",
+            ))
+            .into());
         }
-    }
+        format!("client_hmac:{}", client_hmac.to_ascii_lowercase())
+    } else {
+        format!("anon_bucket:{}", input.super_bucket)
+    };
+    input.box_quota_hmac = Some(derive_server_box_quota_hmac(
+        &state.salt,
+        input.day_epoch,
+        &quota_seed,
+    ));
     input.box_id = None;
 
     let db = state.civic_sql_db()?;

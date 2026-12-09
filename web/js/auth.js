@@ -2,8 +2,17 @@
 
 import { $, closeModalDialog, nav, openModalDialog, showToast, state } from "./state.js";
 import { escapeHtml, formatDateTime } from "./format.js";
-import { apiRequest, resolveApiUrl } from "./api.js";
+import {
+  apiRequest,
+  clearLocalPseudonymId,
+  deleteCitizenAccount,
+  exportCitizenData,
+  resolveApiUrl
+} from "./api.js";
 import { clearCachedEligibilityPasses } from "./device-crypto.js";
+import { clearPendingSignals, purgeSafeChannelDrafts } from "../offline-queue.js";
+import { wipeSafeChannelMemory } from "./solar-ephemeris.js";
+import { wipeVaultMemory } from "./vault.js";
 import {
   buildPassBrokerAuthorizeUrl,
   getCachedBrokeredPass,
@@ -603,6 +612,8 @@ export async function handleRegisterSubmit(ev) {
         territory_id,
         reference_facility_id:
           housing_status !== "fixed_residence" ? $("#reg-ref-facility")?.value || null : null,
+        lgpd_consent_version: "lgpd-v1-2026",
+        lgpd_consent_accepted: $("#reg-lgpd-consent")?.checked !== false,
         ...pepFields
       }
     });
@@ -711,6 +722,8 @@ export async function handleCompleteGovBrRegistrationSubmit(ev) {
           housing_status !== "fixed_residence"
             ? $("#govbr-complete-ref-facility")?.value || null
             : null,
+        lgpd_consent_version: "lgpd-v1-2026",
+        lgpd_consent_accepted: $("#govbr-complete-lgpd-consent")?.checked !== false,
         ...pepFields
       }
     });
@@ -889,20 +902,194 @@ export async function handleCancelStay(stayId) {
   }
 }
 
+function deleteIndexedDbSafe(dbName) {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === "undefined" || typeof indexedDB.deleteDatabase !== "function") {
+      resolve(false);
+      return;
+    }
+    try {
+      const req = indexedDB.deleteDatabase(dbName);
+      req.onsuccess = () => resolve(true);
+      req.onerror = () => resolve(false);
+      req.onblocked = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function clearDomSensitiveInputs() {
+  for (const sel of [
+    "#login-cpf",
+    "#login-password",
+    "#reg-cpf",
+    "#reg-password",
+    "#reg-name",
+    "#reg-email",
+    "#reg-street",
+    "#reg-cep",
+    "#edit-current-password",
+    "#edit-new-password",
+    "#signal-summary",
+    "#signal-ext-code",
+    "#signal-safe-channel-pubkey",
+    "#signal-safe-channel-seed",
+    "#omnibox-deepseek-key"
+  ]) {
+    const el = $(sel);
+    if (el) el.value = "";
+  }
+}
+
+export async function wipeAllLocalSurfaces({ unregisterSw = false } = {}) {
+  // 1. Memória volátil e chaves em RAM
+  try {
+    await clearCachedEligibilityPasses();
+  } catch {
+    // Best-effort
+  }
+  wipeSafeChannelMemory();
+  wipeVaultMemory();
+  state.deviceLocation = null;
+  state.lastDossier = null;
+  state.selectedSignalId = null;
+  pendingTwoFactor = null;
+  pendingProfileVerifyChallengeId = "";
+  pendingGovBrToken = "";
+
+  // 2 & 3. IndexedDB: chaves/seed_hex Ed25519 (capiba_device_crypto_db) + fila/rascunhos (capiba_offline_db)
+  try {
+    await purgeSafeChannelDrafts();
+    await clearPendingSignals();
+  } catch {
+    // Best-effort
+  }
+  await Promise.allSettled([
+    deleteIndexedDbSafe("capiba_device_crypto_db"),
+    deleteIndexedDbSafe("capiba_offline_db")
+  ]);
+
+  // 4. localStorage (pseudônimo, município ativo, preferências, override API)
+  clearLocalPseudonymId();
+  try {
+    for (const k of [
+      "capiba_citizen_token",
+      "capiba_api_base_url",
+      "capiba_active_municipality",
+      "capiba_my_places_v1"
+    ]) {
+      window.localStorage.removeItem(k);
+    }
+    window.localStorage.clear();
+  } catch {
+    // Best-effort
+  }
+
+  // 5. sessionStorage (rascunhos em claro e chaves BYOK)
+  try {
+    window.sessionStorage.removeItem("capiba_signal_draft");
+    window.sessionStorage.clear();
+  } catch {
+    // Best-effort
+  }
+
+  // 6 & 7. Caches Shell/API/Hero e unregister opcional do Service Worker
+  try {
+    navigator.serviceWorker?.controller?.postMessage({
+      type: "CAPIBA_WIPE_ALL",
+      unregister: Boolean(unregisterSw)
+    });
+    navigator.serviceWorker?.controller?.postMessage({ type: "CAPIBA_CLEAR_AUTH_CACHE" });
+  } catch {
+    // Optional SW cleanup
+  }
+  if (typeof caches !== "undefined" && typeof caches.keys === "function") {
+    try {
+      const keys = await caches.keys();
+      await Promise.allSettled(keys.map((k) => caches.delete(k)));
+    } catch {
+      // Best-effort
+    }
+  }
+  if (
+    unregisterSw &&
+    typeof navigator !== "undefined" &&
+    navigator.serviceWorker &&
+    typeof navigator.serviceWorker.getRegistrations === "function"
+  ) {
+    try {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.allSettled(regs.map((r) => r.unregister()));
+    } catch {
+      // Best-effort
+    }
+  }
+
+  clearDomSensitiveInputs();
+  setAuthSession(null);
+}
+
 export async function handleLogout() {
   try {
     await apiRequest("/api/auth/logout", { method: "POST" });
   } catch {
     // ignore network errors on logout
   }
-  clearCachedEligibilityPasses();
-  try {
-    navigator.serviceWorker?.controller?.postMessage({ type: "CAPIBA_CLEAR_AUTH_CACHE" });
-  } catch {
-    // Optional SW cleanup
+  await wipeAllLocalSurfaces({ unregisterSw: false });
+  showToast("Você saiu da conta e todos os rastros locais foram apagados.");
+}
+
+export async function handlePanicWipe() {
+  if (state.citizen) {
+    try {
+      await apiRequest("/api/auth/logout", { method: "POST", timeoutMs: 2500 });
+    } catch {
+      // Never block panic wipe on network
+    }
   }
-  setAuthSession(null);
-  showToast("Você saiu da conta.");
+  await wipeAllLocalSurfaces({ unregisterSw: true });
+  closeModalDialog($("#auth-drawer"));
+  closeModalDialog($("#city-drawer"));
+  closeModalDialog($("#omnibox-dialog"));
+  showToast("Limpeza de pânico concluída: chaves, rascunhos, caches e Service Worker removidos.");
+}
+
+export async function handleExportCitizenData() {
+  try {
+    const data = await exportCitizenData();
+    const blob = new Blob([JSON.stringify(data, null, 2)], {
+      type: "application/json;charset=utf-8"
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `capiba-dados-titular-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast("Portabilidade LGPD exportada com sucesso (.json).");
+  } catch (err) {
+    showToast(`Erro ao exportar dados: ${err.message}`);
+  }
+}
+
+export async function handleDeleteCitizenAccount() {
+  if (typeof window !== "undefined" && typeof window.confirm === "function") {
+    const ok = window.confirm(
+      "Confirmar exclusão e anonimização definitiva da sua conta cidadã (LGPD Art. 18, VI)? Todos os dados pessoais e sessões serão eliminados."
+    );
+    if (!ok) return;
+  }
+  try {
+    await deleteCitizenAccount();
+    await wipeAllLocalSurfaces({ unregisterSw: false });
+    closeModalDialog($("#auth-drawer"));
+    showToast("Conta eliminada e dados anonimizados conforme a LGPD.");
+  } catch (err) {
+    showToast(`Erro ao excluir conta: ${err.message}`);
+  }
 }
 
 export function requestCrossOriginEligibilityPass({
@@ -1028,4 +1215,15 @@ export function bindAuthEvents() {
   $("#update-profile-form")?.addEventListener("submit", handleUpdateProfileSubmit);
   $("#temp-stay-form")?.addEventListener("submit", handleCreateStaySubmit);
   $("#btn-logout")?.addEventListener("click", handleLogout);
+  $("#btn-auth-export-data")?.addEventListener("click", handleExportCitizenData);
+  $("#btn-auth-delete-account")?.addEventListener("click", handleDeleteCitizenAccount);
+  $("#btn-auth-panic-wipe")?.addEventListener("click", handlePanicWipe);
+  $("#btn-panic-wipe-topbar")?.addEventListener("click", handlePanicWipe);
+  $("#service-dock-panic-btn")?.addEventListener("click", handlePanicWipe);
+  document.addEventListener("keydown", (ev) => {
+    if (ev.altKey && ev.shiftKey && String(ev.key || "").toLowerCase() === "x") {
+      ev.preventDefault();
+      handlePanicWipe();
+    }
+  });
 }

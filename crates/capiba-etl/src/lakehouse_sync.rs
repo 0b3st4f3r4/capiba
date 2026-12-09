@@ -2634,15 +2634,65 @@ pub async fn sync_lakehouse_from_db_with_embedder(
         }
     }
 
-    // 4c. SanitizedSignals: sinais públicos coletivos já validados por ECA/LGPD
+    // 4c. SanitizedSignals: sinais públicos coletivos já validados por ECA/LGPD,
+    // excluindo logged, retracted, flagged_anomaly, mediated_institutional, embargoed_pending_guarantor e small_cell.
     {
+        let terr_rows = db
+            .query_rows_async("SELECT id, parent_id, level FROM territories", &[])
+            .await?;
+        let mut children_by_parent: HashMap<String, Vec<String>> = HashMap::new();
+        let mut level_by_tid: HashMap<String, String> = HashMap::new();
+        for r in &terr_rows {
+            let tid = r.get_string(0)?;
+            if let Some(pid) = r.get_opt_string(1)? {
+                children_by_parent.entry(pid).or_default().push(tid.clone());
+            }
+            level_by_tid.insert(tid, r.get_string(2)?);
+        }
+
+        let pop_rows = db
+            .query_rows_async(
+                "SELECT territory_id, metric_value_x10000
+                 FROM territory_indicators
+                 WHERE metric_key = 'populacao_total'
+                 ORDER BY reference_year DESC",
+                &[],
+            )
+            .await?;
+        let mut pop_by_tid: HashMap<String, i64> = HashMap::new();
+        for r in &pop_rows {
+            let tid = r.get_string(0)?;
+            let pop = (r.get_i64(1)? / 10_000).max(0);
+            pop_by_tid.entry(tid).or_insert(pop);
+        }
+
+        let eligible_count_rows = db
+            .query_rows_async(
+                "SELECT territory_id, COUNT(*)
+                 FROM algedonic_signals
+                 WHERE trust_tier NOT IN ('logged', 'flagged_anomaly', 'retracted')
+                   AND COALESCE(embargo_status, 'none') != 'embargoed_pending_guarantor'
+                 GROUP BY territory_id",
+                &[],
+            )
+            .await?;
+        let mut eligible_direct_by_tid: HashMap<String, i64> = HashMap::new();
+        for r in &eligible_count_rows {
+            eligible_direct_by_tid.insert(r.get_string(0)?, r.get_i64(1)?);
+        }
+
+        let mut suppressed_by_tid: HashMap<String, bool> = HashMap::new();
         let raw_rows = db
             .query_rows_async(
                 "SELECT s.id, s.protocol_code, s.territory_id, t.name, t.parent_id, t.metadata_json,
                         s.policy_domain_code, s.summary, s.trust_tier, s.severity, s.created_at
                  FROM algedonic_signals s
                  JOIN territories t ON t.id = s.territory_id
-                 WHERE s.trust_tier != 'flagged_anomaly'
+                 WHERE s.trust_tier IN (
+                     'corroborated', 'alert_ready', 'dispatched',
+                     'response_under_review', 'resolved_confirmed', 'reopened', 'escalated'
+                 )
+                   AND COALESCE(s.embargo_status, 'none') != 'embargoed_pending_guarantor'
                  ORDER BY s.id ASC",
                 &[],
             )
@@ -2651,6 +2701,36 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             let sid = r.get_string(0)?;
             let proto = r.get_string(1)?;
             let tid = r.get_string(2)?;
+            let is_small_cell = *suppressed_by_tid.entry(tid.clone()).or_insert_with(|| {
+                let mut k_eligible = 0_i64;
+                let mut visited: HashSet<String> = HashSet::new();
+                let mut queue: std::collections::VecDeque<(String, usize)> =
+                    std::collections::VecDeque::new();
+                queue.push_back((tid.clone(), 0));
+                visited.insert(tid.clone());
+                while let Some((cur, depth)) = queue.pop_front() {
+                    k_eligible += eligible_direct_by_tid.get(&cur).copied().unwrap_or(0);
+                    if depth < 16
+                        && let Some(children) = children_by_parent.get(&cur)
+                    {
+                        for child in children {
+                            if visited.insert(child.clone()) {
+                                queue.push_back((child.clone(), depth + 1));
+                            }
+                        }
+                    }
+                }
+                let pop_opt = pop_by_tid.get(&tid).copied();
+                let level = level_by_tid.get(&tid).map(String::as_str);
+                capiba_core::privacy::requires_small_cell_suppression_for_level(
+                    pop_opt,
+                    k_eligible,
+                    level,
+                )
+            });
+            if is_small_cell {
+                continue;
+            }
             let tname = r.get_string(3)?;
             let pid = r.get_opt_string(4)?;
             let meta = r.get_opt_string(5)?;
@@ -2663,8 +2743,10 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             let yr = parse_year_prefix(&created_at);
             let prov = match tier.as_str() {
                 "corroborated" | "alert_ready" | "dispatched" | "response_under_review"
-                | "resolved_confirmed" | "escalated" => EvidenceProvenanceClass::CorroboratedField,
-                _ => EvidenceProvenanceClass::UnverifiedLead,
+                | "resolved_confirmed" | "reopened" | "escalated" => {
+                    EvidenceProvenanceClass::CorroboratedField
+                }
+                _ => continue,
             };
             let raw = format!(
                 "Sinal algedonico em {tname} ({uf}, dominio {dom}, severidade {sev}, nivel {tier}): {summary}"

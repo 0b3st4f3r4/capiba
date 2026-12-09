@@ -32,9 +32,9 @@ use crate::auth_repo::{
     build_citizen_profile_json_with_policy, cancel_temporary_stay, check_territory_eligibility,
     complete_govbr_registration, consume_govbr_oauth_state, create_email_2fa_challenge,
     create_govbr_oauth_state, create_session_for_account, create_temporary_stay,
-    get_citizen_by_token, get_govbr_pending_signup_preview,
-    issue_territorial_eligibility_pass_scoped_with_pepper, register_citizen,
-    register_citizen_account_only,
+    delete_citizen_account, export_citizen_data, get_citizen_by_token,
+    get_govbr_pending_signup_preview, issue_territorial_eligibility_pass_scoped_with_pepper,
+    purge_expired_identity_records, register_citizen, register_citizen_account_only,
     resend_email_2fa_challenge, resolve_or_prepare_govbr_login, revoke_session,
     update_citizen_profile, verify_citizen_credentials, verify_email_2fa_challenge,
 };
@@ -2574,6 +2574,29 @@ impl IdentityVaultStore for SqliteIdentityStore {
         Box::pin(self.run_dual_read(move |id_conn, pub_conn| {
             build_citizen_profile_json_with_policy(id_conn, pub_conn, &acc, policy)
         }))
+    }
+
+    fn export_citizen_data<'a>(
+        &'a self,
+        account_id: &'a str,
+        policy: ProfileUpdatePolicy,
+    ) -> BoxFuture<'a, StoreResult<Value>> {
+        let aid = account_id.to_owned();
+        Box::pin(self.run_dual_read(move |id_conn, pub_conn| {
+            export_citizen_data(id_conn, pub_conn, &aid, policy)
+        }))
+    }
+
+    fn delete_citizen_account<'a>(
+        &'a self,
+        account_id: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Value>> {
+        let aid = account_id.to_owned();
+        Box::pin(self.run_id_write(move |id_conn| delete_citizen_account(id_conn, &aid)))
+    }
+
+    fn purge_expired_identity_records<'a>(&'a self) -> BoxFuture<'a, StoreResult<usize>> {
+        Box::pin(self.run_id_write(purge_expired_identity_records))
     }
 
     fn update_citizen_profile<'a>(

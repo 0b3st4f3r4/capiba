@@ -178,6 +178,40 @@ pub fn record_authority_response(
         false,
     )?;
 
+    if let Some(ev_hash) = norm_ev {
+        let dup_ev: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM authority_events
+             WHERE authority_unit_id = ?1
+               AND signal_id != ?2
+               AND event_kind = 'authority_response'
+               AND response_kind = 'substantive_response'
+               AND evidence_hash IS NOT NULL
+               AND LOWER(evidence_hash) = ?3",
+            params![authority_unit_id, signal_id, ev_hash],
+            |r| r.get(0),
+        )?;
+        if dup_ev > 0 {
+            return Err(StoreError::Conflict(String::from(
+                "evidence_hash já utilizado por esta autoridade em outro sinal; informe comprovação específica para este protocolo (anti-boilerplate Decisão 2-A).",
+            )));
+        }
+        let dup_sum: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM authority_events
+             WHERE authority_unit_id = ?1
+               AND signal_id != ?2
+               AND event_kind = 'authority_response'
+               AND response_kind = 'substantive_response'
+               AND LOWER(TRIM(summary)) = LOWER(TRIM(?3))",
+            params![authority_unit_id, signal_id, clean_summary.as_str()],
+            |r| r.get(0),
+        )?;
+        if dup_sum > 0 {
+            return Err(StoreError::Conflict(String::from(
+                "Resposta substantiva repete texto idêntico de outro protocolo desta autoridade (anti-boilerplate Decisão 2-A).",
+            )));
+        }
+    }
+
     let response_kind = if norm_ev.is_some() {
         "substantive_response"
     } else {
@@ -559,13 +593,11 @@ pub fn escalate_overdue_signal(
         )?;
         let elig =
             evaluate_mediated_halt_eligibility(&inst_claims, cit_cnt, AlgedoniaConfig::default());
-        let needs_collusion_block = current_tier == "mediated_institutional"
-            || (is_mediated_origin && !elig.has_citizen_or_external_corroboration)
-            || (elig.suas_ct_same_municipality_collusion_blocked
-                && !elig.has_citizen_or_external_corroboration);
-        if needs_collusion_block {
+        if elig.suas_ct_same_municipality_collusion_blocked
+            && !elig.has_citizen_or_external_corroboration
+        {
             vital_halt = false;
-            if elig.suas_ct_same_municipality_collusion_blocked && !sla_overdue {
+            if !sla_overdue {
                 return Err(StoreError::Conflict(String::from(
                     "Guarda anti-colusão (DEC-033): SUAS e Conselho Tutelar do mesmo município não contam como fontes independentes para Parada Algedônica sem corroboração cidadã ou externa.",
                 )));
@@ -668,6 +700,12 @@ pub fn confirm_community_resolution(
     evidence_hash: Option<&str>,
 ) -> StoreResult<LedgerEntryOut> {
     let clean_summary = sanitize_signal_text(summary_raw)?;
+    let norm_ev = validate_substantive_evidence_hash(evidence_hash, clean_summary.as_str())?
+        .ok_or_else(|| {
+            StoreError::BadRequest(String::from(
+                "evidence_hash SHA-256 (64 hex) distinto é obrigatório para confirmar resolução (Decisão 2-A).",
+            ))
+        })?;
     let tx = conn.transaction()?;
 
     ensure_verified_active_osc(&tx, community_org_id)?;
@@ -693,40 +731,130 @@ pub fn confirm_community_resolution(
         false,
     )?;
 
+    let dup_auth_or_confirm_ev: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM authority_events
+         WHERE signal_id = ?1
+           AND event_kind IN ('authority_response', 'community_resolution_confirmed')
+           AND evidence_hash IS NOT NULL
+           AND LOWER(evidence_hash) = ?2",
+        params![signal_id, norm_ev],
+        |r| r.get(0),
+    )?;
+    if dup_auth_or_confirm_ev > 0 {
+        return Err(StoreError::Conflict(String::from(
+            "evidence_hash de confirmação deve ser distinto da resposta da autoridade e de confirmações anteriores (Decisão 2-A).",
+        )));
+    }
+    let dup_citizen_ev: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM signal_community_attestations
+         WHERE signal_id = ?1
+           AND action_kind = 'confirm_resolution'
+           AND evidence_hash IS NOT NULL
+           AND LOWER(evidence_hash) = ?2",
+        params![signal_id, norm_ev],
+        |r| r.get(0),
+    )?;
+    if dup_citizen_ev > 0 {
+        return Err(StoreError::Conflict(String::from(
+            "evidence_hash já utilizado em confirmação anterior neste sinal (Decisão 2-A).",
+        )));
+    }
+    let mut prior_osc_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut pending_stmt = tx.prepare(
+        "SELECT payload_json FROM audit_ledger
+         WHERE entity_id = ?1 AND event_type = 'resolution_confirm_quorum_pending'",
+    )?;
+    let pending_payloads: Vec<String> = pending_stmt
+        .query_map([signal_id], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(pending_stmt);
+    for p_raw in pending_payloads {
+        if let Ok(pv) = serde_json::from_str::<serde_json::Value>(&p_raw) {
+            if pv
+                .get("evidence_hash")
+                .and_then(|v| v.as_str())
+                .is_some_and(|h| h.eq_ignore_ascii_case(&norm_ev))
+            {
+                return Err(StoreError::Conflict(String::from(
+                    "evidence_hash já utilizado em confirmação anterior neste sinal (Decisão 2-A).",
+                )));
+            }
+            if let Some(oid) = pv.get("community_org_id").and_then(|v| v.as_str()) {
+                prior_osc_ids.insert(oid.to_owned());
+            }
+        }
+    }
+    let same_osc_confirmed_ae: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM authority_events
+         WHERE signal_id = ?1
+           AND event_kind = 'community_resolution_confirmed'
+           AND community_org_id = ?2",
+        params![signal_id, community_org_id],
+        |r| r.get(0),
+    )?;
+    if same_osc_confirmed_ae > 0 || prior_osc_ids.contains(community_org_id) {
+        return Err(StoreError::Conflict(String::from(
+            "Esta OSC já registrou confirmação de resolução para este sinal; quórum exige n >= 2 canais distintos.",
+        )));
+    }
+
     let subject = sha256(signal_id.as_bytes());
     let witness = SignedWitness {
         issuer: sha256(community_org_id.as_bytes()),
         subject,
         epoch: stage.max(1) as u64,
         conductance_millionths: SCALE,
-        digest: sha256(
-            format!(
-                "confirm_resolution|{}|{}",
-                clean_summary.as_str(),
-                evidence_hash.unwrap_or("")
-            )
-            .as_bytes(),
-        ),
+        digest: sha256(format!("confirm_resolution|{}|{}", clean_summary.as_str(), norm_ev).as_bytes()),
     };
     let refs = [(&witness, ExilePhase::Active)];
     cross_witness_reconcile(&subject, witness.epoch, &refs)
         .map_err(|e| StoreError::Conflict(format!("Falha CRDT cross_witness_reconcile: {e:?}")))?;
 
-    let now_str = utc_now_iso();
-    let entry = apply_community_resolution_confirm(
-        &tx,
-        signal_id,
-        stage,
-        &primary_auth_id,
-        Some(community_org_id),
-        clean_summary.as_str(),
-        evidence_hash,
-        "verified_real_osc",
-        1,
-        false,
-        0,
-        &now_str,
+    let prior_osc_confirms = i64::try_from(prior_osc_ids.len()).unwrap_or(0);
+    let citizen_confirms: i64 = tx.query_row(
+        "SELECT COUNT(DISTINCT COALESCE(action_nullifier, actor_pubkey_hex))
+         FROM signal_community_attestations
+         WHERE signal_id = ?1 AND action_kind = 'confirm_resolution'",
+        [signal_id],
+        |r| r.get(0),
     )?;
+    let total_channels = prior_osc_confirms.saturating_add(citizen_confirms).saturating_add(1);
+    let now_str = utc_now_iso();
+
+    let entry = if total_channels < 2 {
+        append_event(
+            &tx,
+            "resolution_confirm_quorum_pending",
+            signal_id,
+            &json!({
+                "community_org_id": community_org_id,
+                "primary_authority_unit_id": primary_auth_id,
+                "stage": stage,
+                "summary": clean_summary.as_str(),
+                "evidence_hash": norm_ev,
+                "quorum_count": total_channels,
+                "quorum_required": 2,
+                "previous_tier": current_tier,
+                "trust_tier": current_tier,
+            }),
+            Some(&now_str),
+        )?
+    } else {
+        apply_community_resolution_confirm(
+            &tx,
+            signal_id,
+            stage,
+            &primary_auth_id,
+            Some(community_org_id),
+            clean_summary.as_str(),
+            Some(norm_ev.as_str()),
+            "verified_osc_quorum",
+            usize::try_from(total_channels).unwrap_or(2),
+            false,
+            0,
+            &now_str,
+        )?
+    };
     tx.commit()?;
     Ok(entry)
 }
@@ -992,9 +1120,34 @@ pub fn submit_community_attestation(
         .filter(|issuer| !equivocating_issuers.contains(issuer))
         .collect();
 
-    let quorum_count = valid_for_action.len();
+    let prior_osc_confirms: usize = if input.action_kind == "confirm_resolution" {
+        let mut osc_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut p_stmt = tx.prepare(
+            "SELECT payload_json FROM audit_ledger
+             WHERE entity_id = ?1 AND event_type = 'resolution_confirm_quorum_pending'",
+        )?;
+        let payloads: Vec<String> = p_stmt
+            .query_map([&input.signal_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(p_stmt);
+        for p_raw in payloads {
+            if let Ok(pv) = serde_json::from_str::<serde_json::Value>(&p_raw)
+                && let Some(oid) = pv.get("community_org_id").and_then(|v| v.as_str())
+            {
+                osc_ids.insert(oid.to_owned());
+            }
+        }
+        osc_ids.len()
+    } else {
+        0
+    };
+    let quorum_count = valid_for_action.len().saturating_add(prior_osc_confirms);
     let pep_quorum_count = pep_issuers.len();
-    let mut quorum_required = COMMUNITY_QUORUM_THRESHOLD;
+    let mut quorum_required = if input.action_kind == "confirm_resolution" && prior_osc_confirms > 0 {
+        2
+    } else {
+        COMMUNITY_QUORUM_THRESHOLD
+    };
     let mut quorum_kind = "citizen_witness_quorum";
     if input.action_kind == "contest" {
         let has_sector_council: bool = tx.query_row(
@@ -1145,6 +1298,133 @@ pub fn sweep_overdue_response_reviews(
             escalated_signal_ids.push(sid);
         }
     }
+    Ok(OverdueReviewSweepOut {
+        swept_count: escalated_signal_ids.len(),
+        escalated_signal_ids,
+    })
+}
+
+/// Automatically escalates signals whose 168h protective embargo (`embargoed_pending_guarantor`)
+/// has expired (`protective_embargo_until <= now`) to `auto_escalated_168h` and activates
+/// higher-stage guarantor/oversight authorities (MP/TCE/DPE), while keeping small-cell/embargo
+/// public redaction active (`routes/privacy.rs`).
+#[cfg(feature = "sqlite")]
+pub fn sweep_expired_protective_embargoes(
+    conn: &mut Connection,
+    territory_id: Option<&str>,
+    limit: usize,
+) -> StoreResult<OverdueReviewSweepOut> {
+    let now_str = utc_now_iso();
+    let lim = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
+    let ids: Vec<String> = if let Some(tid) = territory_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let sql = format!(
+            "SELECT id FROM algedonic_signals
+             WHERE territory_id IN ({TERRITORY_SUBTREE_SQL})
+               AND embargo_status = 'embargoed_pending_guarantor'
+               AND protective_embargo_until IS NOT NULL
+               AND protective_embargo_until <= ?2
+               AND trust_tier NOT IN ('resolved_confirmed', 'retracted')
+             ORDER BY protective_embargo_until ASC LIMIT ?3"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        stmt.query_map(params![tid, now_str, lim], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM algedonic_signals
+             WHERE embargo_status = 'embargoed_pending_guarantor'
+               AND protective_embargo_until IS NOT NULL
+               AND protective_embargo_until <= ?1
+               AND trust_tier NOT IN ('resolved_confirmed', 'retracted')
+             ORDER BY protective_embargo_until ASC LIMIT ?2",
+        )?;
+        stmt.query_map(params![now_str, lim], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?
+    };
+
+    let mut escalated_signal_ids = Vec::with_capacity(ids.len());
+    for sid in ids {
+        let tx = conn.transaction()?;
+        let row: Option<(i64, String, String, String, String, i64)> = tx
+            .query_row(
+                "SELECT current_escalation_stage, primary_authority_unit_id, trust_tier,
+                        territory_id, protocol_code, severity
+                 FROM algedonic_signals
+                 WHERE id = ?1 AND embargo_status = 'embargoed_pending_guarantor'",
+                [&sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((current_stage, primary_auth_id, current_tier, sig_tid, pcode, severity)) = row else {
+            continue;
+        };
+        let next_stage = (current_stage + 1).clamp(2, 4);
+        let activated_units = activate_escalation_stage(&tx, &sid, next_stage, &now_str)?;
+        let next_tier = match current_tier.as_str() {
+            "corroborated" | "alert_ready" | "dispatched" | "response_under_review" | "reopened" => {
+                "escalated"
+            }
+            other => other,
+        };
+        let event_id = Uuid::new_v4().to_string();
+        let summary = "Embargo protetivo de 168h expirado sem despacho de garantidor; escalonamento automático protegido para esfera de controle.";
+
+        tx.execute(
+            "INSERT INTO authority_events (
+                id, signal_id, authority_unit_id, community_org_id,
+                event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
+             ) VALUES (?1, ?2, ?3, NULL, 'escalated', ?4, ?5, NULL, 0, ?6)",
+            params![event_id, sid, primary_auth_id, next_stage, summary, now_str],
+        )?;
+        tx.execute(
+            "UPDATE algedonic_signals
+             SET embargo_status = 'auto_escalated_168h',
+                 current_escalation_stage = ?1,
+                 trust_tier = ?2,
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![next_stage, next_tier, now_str, sid],
+        )?;
+
+        let dedup_seed = format!("sig|{sid}|embargo_auto_168h|stage{next_stage}");
+        let title = format!("Embargo 168h escalonado automaticamente · {pcode} (Estágio {next_stage})");
+        let _ = crate::notifications_repo::record_algedonic_notification(
+            &tx,
+            &crate::notifications_repo::NewAlgedonicNotification {
+                dedup_seed: &dedup_seed,
+                territory_id: Some(&sig_tid),
+                category: "signal_lifecycle",
+                polarity: "pain",
+                severity: severity.max(4),
+                title: &title,
+                summary,
+                source_code: Some("algedonia_signals"),
+                entity_type: Some("signal"),
+                entity_id: Some(&sid),
+                payload_sha256: None,
+                metadata_json: "{}",
+                created_at: &now_str,
+            },
+        );
+        append_event(
+            &tx,
+            "signal_embargo_auto_escalated_168h",
+            &sid,
+            &json!({
+                "authority_event_id": event_id,
+                "previous_stage": current_stage,
+                "new_stage": next_stage,
+                "previous_tier": current_tier,
+                "trust_tier": next_tier,
+                "embargo_status": "auto_escalated_168h",
+                "activated_authority_units": activated_units,
+            }),
+            Some(&now_str),
+        )?;
+        tx.commit()?;
+        escalated_signal_ids.push(sid);
+    }
+
     Ok(OverdueReviewSweepOut {
         swept_count: escalated_signal_ids.len(),
         escalated_signal_ids,

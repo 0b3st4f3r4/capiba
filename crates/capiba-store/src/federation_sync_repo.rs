@@ -2379,14 +2379,24 @@ mod tests {
         )
         .expect("contest on node_a");
 
+        let ev_confirm_b1 = sha256_hex(b"termo-confirm-node-b-1");
+        let ev_confirm_b2 = sha256_hex(b"termo-confirm-node-b-2");
         confirm_community_resolution(
             &mut node_b,
             &sig.signal_id,
             "org-2",
-            "Prefeitura alega resolução.",
-            None,
+            "Prefeitura alega resolução (canal 1).",
+            Some(&ev_confirm_b1),
         )
-        .expect("confirm on node_b");
+        .expect("confirm 1 on node_b");
+        confirm_community_resolution(
+            &mut node_b,
+            &sig.signal_id,
+            "org-3",
+            "Comunidade local confirma conclusão (canal 2).",
+            Some(&ev_confirm_b2),
+        )
+        .expect("confirm 2 on node_b");
 
         // Now sync BOTH directions:
         // 1) node_a (contest) -> node_b (already resolved_confirmed)

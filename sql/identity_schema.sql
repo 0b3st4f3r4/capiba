@@ -53,6 +53,9 @@ CREATE TABLE IF NOT EXISTS citizen_accounts (
             'business_partner'
         )
     ),
+    lgpd_consent_version TEXT NOT NULL DEFAULT 'lgpd-v1-2026',
+    lgpd_consent_accepted_at TEXT,
+    lgpd_consent_revoked_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -69,6 +72,7 @@ CREATE TABLE IF NOT EXISTS citizen_sessions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_citizen_sessions_account ON citizen_sessions(account_id);
+CREATE INDEX IF NOT EXISTS idx_citizen_sessions_expires ON citizen_sessions(expires_at);
 
 -- 3. Estadias Temporárias / Viagens / Deslocamentos (direito de sinalização fora da região base)
 CREATE TABLE IF NOT EXISTS citizen_temporary_stays (
@@ -134,6 +138,26 @@ CREATE TABLE IF NOT EXISTS citizen_email_challenges (
 
 CREATE INDEX IF NOT EXISTS idx_email_challenges_account_created
     ON citizen_email_challenges(account_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_email_challenges_expires
+    ON citizen_email_challenges(expires_at, consumed_at);
+
+-- Redige e-mail em claro após consumo do OTP e aplica limpeza automática por TTL (LGPD Art. 15/16/46)
+CREATE TRIGGER IF NOT EXISTS trg_email_challenges_redact_consumed
+AFTER UPDATE OF consumed_at ON citizen_email_challenges
+WHEN NEW.consumed_at IS NOT NULL AND NEW.target_email != '[redacted]'
+BEGIN
+    UPDATE citizen_email_challenges
+    SET target_email = '[redacted]'
+    WHERE id = NEW.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_email_challenges_ttl_cleanup
+AFTER INSERT ON citizen_email_challenges
+BEGIN
+    DELETE FROM citizen_email_challenges
+    WHERE expires_at <= strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', '-1 hour')
+       OR (consumed_at IS NOT NULL AND consumed_at <= strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', '-1 hour'));
+END;
 
 -- 7. Estados CSRF + PKCE do fluxo OAuth2/OIDC Login Único Gov.br
 CREATE TABLE IF NOT EXISTS govbr_oauth_states (
@@ -145,6 +169,17 @@ CREATE TABLE IF NOT EXISTS govbr_oauth_states (
     consumed_at TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_govbr_states_expires
+    ON govbr_oauth_states(expires_at, consumed_at);
+
+CREATE TRIGGER IF NOT EXISTS trg_govbr_states_ttl_cleanup
+AFTER INSERT ON govbr_oauth_states
+BEGIN
+    DELETE FROM govbr_oauth_states
+    WHERE expires_at <= strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', '-1 hour')
+       OR (consumed_at IS NOT NULL AND consumed_at <= strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', '-1 hour'));
+END;
 
 -- 8. Cadastros pendentes oriundos do Login Único Gov.br aguardando vínculo territorial
 CREATE TABLE IF NOT EXISTS govbr_pending_signups (
@@ -162,6 +197,17 @@ CREATE TABLE IF NOT EXISTS govbr_pending_signups (
     consumed_at TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_govbr_pending_expires
+    ON govbr_pending_signups(expires_at, consumed_at);
+
+CREATE TRIGGER IF NOT EXISTS trg_govbr_pending_ttl_cleanup
+AFTER INSERT ON govbr_pending_signups
+BEGIN
+    DELETE FROM govbr_pending_signups
+    WHERE expires_at <= strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', '-1 hour')
+       OR (consumed_at IS NOT NULL AND consumed_at <= strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', '-1 hour'));
+END;
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version TEXT PRIMARY KEY,

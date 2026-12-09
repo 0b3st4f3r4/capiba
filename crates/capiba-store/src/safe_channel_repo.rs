@@ -16,6 +16,7 @@ pub const MAX_DEAD_DROP_PADDED_LEN: i64 = 4096;
 pub const VALID_DEAD_DROP_PADDED_LENS: [i64; 5] = [128, 512, 1024, 2048, 4096];
 pub const MAX_DEAD_DROP_FEED_LIMIT: usize = 64;
 pub const MAX_DEAD_DROP_BUCKET_CAPACITY: i64 = 64;
+pub const MAX_DEAD_DROP_PER_BOX_EPOCH: i64 = 8;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppendDeadDropInput {
@@ -135,6 +136,28 @@ pub fn append_dead_drop_db(
 
     let epoch_marker = format!("epoch:{}", input.day_epoch);
     let bucket_seq = db.in_transaction(|tx| {
+        if !box_quota_hmac.is_empty() {
+            let box_cnt = tx
+                .query_opt(
+                    "SELECT COUNT(*) FROM protected_signal_dead_drops
+                     WHERE box_quota_hmac = ?1 AND day_epoch = ?2",
+                    &[
+                        SqlParam::from(box_quota_hmac.as_str()),
+                        SqlParam::from(input.day_epoch),
+                    ],
+                )?
+                .and_then(|r| r.get_i64(0).ok())
+                .unwrap_or(0);
+            if box_cnt >= MAX_DEAD_DROP_PER_BOX_EPOCH {
+                return Err(StoreError::Auth {
+                    status: 429,
+                    message: format!(
+                        "Cota diária do canal seguro excedida para esta caixa nesta época ({MAX_DEAD_DROP_PER_BOX_EPOCH} pacotes)."
+                    ),
+                });
+            }
+        }
+
         let next_row = tx
             .query_opt(
                 "SELECT COALESCE(MAX(bucket_seq), 0) + 1 AS next_seq
@@ -318,5 +341,63 @@ mod tests {
         assert_eq!(feed.entries.len(), 64);
         assert_eq!(feed.entries.first().map(|e| e.bucket_seq), Some(3));
         assert_eq!(feed.entries.last().map(|e| e.bucket_seq), Some(66));
+    }
+
+    #[test]
+    fn dead_drop_enforces_box_quota_hmac_count_against_fifo_64_flood() {
+        let db = CivicSqlDb::open_sqlite(std::path::Path::new(":memory:")).expect("open mem db");
+        db.init_schema().expect("init schema");
+
+        // Victim submits 1 legitimate message into bucket 5 under victim box quota
+        let victim_hmac = hmac_sha256_hex(b"salt", b"victim_box:20791");
+        let victim_entry = append_dead_drop_db(
+            &db,
+            &AppendDeadDropInput {
+                super_bucket: 5,
+                day_epoch: 20_791,
+                box_id: None,
+                box_quota_hmac: Some(victim_hmac),
+                payload_b64: String::from("dmljdGltX3BheWxvYWQ="),
+                padded_len: 128,
+            },
+        )
+        .expect("victim append");
+
+        // Attacker with one box_quota_hmac cannot flood past MAX_DEAD_DROP_PER_BOX_EPOCH (8 < 64)
+        let attacker_hmac = hmac_sha256_hex(b"salt", b"attacker_box:20791");
+        for i in 0..MAX_DEAD_DROP_PER_BOX_EPOCH {
+            append_dead_drop_db(
+                &db,
+                &AppendDeadDropInput {
+                    super_bucket: 5,
+                    day_epoch: 20_791,
+                    box_id: None,
+                    box_quota_hmac: Some(attacker_hmac.clone()),
+                    payload_b64: format!("YXR0YWNrX3tpfQ==_{i}"),
+                    padded_len: 128,
+                },
+            )
+            .expect("within daily box quota");
+        }
+        let flood_err = append_dead_drop_db(
+            &db,
+            &AppendDeadDropInput {
+                super_bucket: 5,
+                day_epoch: 20_791,
+                box_id: None,
+                box_quota_hmac: Some(attacker_hmac),
+                payload_b64: String::from("Zmxvb2RfOV9ibG9ja2Vk"),
+                padded_len: 128,
+            },
+        )
+        .expect_err("9th packet in same box_quota_hmac + day_epoch must be rate-limited");
+        assert!(matches!(flood_err, StoreError::Auth { status: 429, .. }));
+
+        // Victim message was NOT evicted by FIFO-64!
+        let feed = fetch_dead_drop_feed_db(&db, 5, 0, 64).expect("fetch feed");
+        assert!(
+            feed.entries.iter().any(|e| e.bucket_seq == victim_entry.bucket_seq),
+            "victim dead-drop must survive attacker quota block"
+        );
     }
 }

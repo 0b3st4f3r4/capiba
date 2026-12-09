@@ -44,27 +44,26 @@ struct Sumula227Candidate {
     created_at: String,
     contract_id: Option<String>,
     concession_id: Option<String>,
+    contractor_id: Option<String>,
     facility_id: Option<String>,
 }
 
-fn check_sumula227_candidate_db(db: &CivicSqlDb, cand: &Sumula227Candidate) -> StoreResult<bool> {
+fn check_sumula227_candidate_db(
+    db: &CivicSqlDb,
+    cand: &Sumula227Candidate,
+    suppress_contractor_pre_quorum: bool,
+) -> StoreResult<bool> {
+    let tier = cand.trust_tier.trim();
+    if tier.eq_ignore_ascii_case("retracted")
+        && (suppress_contractor_pre_quorum
+            || SignalTargetSubjectKind::parse(&cand.target_subject_kind)
+                .is_some_and(|k| k.is_contract_or_concession()))
+    {
+        return Ok(true);
+    }
     let Some(subject_kind) = SignalTargetSubjectKind::parse(&cand.target_subject_kind) else {
         return Ok(false);
     };
-    if !subject_kind.is_contract_or_concession() {
-        return Ok(false);
-    }
-    if !matches!(
-        cand.trust_tier.trim(),
-        "logged" | "flagged_anomaly" | "mediated_institutional"
-    ) {
-        return Ok(false);
-    }
-
-    let now = Utc::now();
-    let elapsed_secs = DateTime::parse_from_rfc3339(&cand.created_at)
-        .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds().max(0))
-        .unwrap_or(0);
 
     let mut has_s3_div = false;
     if let Some(ref cid) = cand.contract_id {
@@ -111,6 +110,39 @@ fn check_sumula227_candidate_db(db: &CivicSqlDb, cand: &Sumula227Candidate) -> S
             has_s3_div = true;
         }
     }
+    if !has_s3_div && let Some(ref ctid) = cand.contractor_id {
+        let cnt = db
+            .query_opt(
+                "SELECT COUNT(*) FROM field_audits_s3star fa
+                 JOIN public_contracts pc ON pc.id = fa.contract_id
+                 WHERE pc.contractor_id = ?1
+                   AND fa.finding_status IN ('irregularity_found', 'access_denied')",
+                &[SqlParam::from(ctid.as_str())],
+            )?
+            .and_then(|r| r.get_i64(0).ok())
+            .unwrap_or(0);
+        if cnt > 0 {
+            has_s3_div = true;
+        }
+    }
+
+    if !subject_kind.is_contract_or_concession() {
+        if suppress_contractor_pre_quorum
+            && !has_s3_div
+            && matches!(
+                tier,
+                "logged" | "flagged_anomaly" | "mediated_institutional"
+            )
+        {
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    let now = Utc::now();
+    let elapsed_secs = DateTime::parse_from_rfc3339(&cand.created_at)
+        .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds().max(0))
+        .unwrap_or(0);
 
     let is_continuous_or_concession =
         subject_kind == SignalTargetSubjectKind::ConcessionOperator
@@ -140,20 +172,17 @@ fn check_sumula227_candidate_db(db: &CivicSqlDb, cand: &Sumula227Candidate) -> S
             };
 
     let (distinct_nullifiers, distinct_locations) = if let Some(ref conc_id) = cand.concession_id {
-        let k_authors = db
+        let k = db
             .query_opt(
-                "SELECT COUNT(DISTINCT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash))
-                 FROM algedonic_signals WHERE concession_id = ?1 AND trust_tier != 'retracted'",
-                &[SqlParam::from(conc_id.as_str())],
-            )?
-            .and_then(|r| r.get_i64(0).ok())
-            .unwrap_or(0);
-        let k_corr = db
-            .query_opt(
-                "SELECT COUNT(DISTINCT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash))
-                 FROM signal_corroborations sc
-                 JOIN algedonic_signals s ON s.id = sc.signal_id
-                 WHERE s.concession_id = ?1 AND s.trust_tier != 'retracted'",
+                "SELECT COUNT(DISTINCT actor_key) FROM (
+                    SELECT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash) AS actor_key
+                    FROM algedonic_signals WHERE concession_id = ?1 AND trust_tier != 'retracted'
+                    UNION
+                    SELECT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash) AS actor_key
+                    FROM signal_corroborations sc
+                    JOIN algedonic_signals s ON s.id = sc.signal_id
+                    WHERE s.concession_id = ?1 AND s.trust_tier != 'retracted'
+                )",
                 &[SqlParam::from(conc_id.as_str())],
             )?
             .and_then(|r| r.get_i64(0).ok())
@@ -166,22 +195,19 @@ fn check_sumula227_candidate_db(db: &CivicSqlDb, cand: &Sumula227Candidate) -> S
             )?
             .and_then(|r| r.get_i64(0).ok())
             .unwrap_or(0);
-        (k_authors.saturating_add(k_corr), locs)
+        (k, locs)
     } else if let Some(ref cid) = cand.contract_id {
-        let k_authors = db
+        let k = db
             .query_opt(
-                "SELECT COUNT(DISTINCT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash))
-                 FROM algedonic_signals WHERE contract_id = ?1 AND trust_tier != 'retracted'",
-                &[SqlParam::from(cid.as_str())],
-            )?
-            .and_then(|r| r.get_i64(0).ok())
-            .unwrap_or(0);
-        let k_corr = db
-            .query_opt(
-                "SELECT COUNT(DISTINCT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash))
-                 FROM signal_corroborations sc
-                 JOIN algedonic_signals s ON s.id = sc.signal_id
-                 WHERE s.contract_id = ?1 AND s.trust_tier != 'retracted'",
+                "SELECT COUNT(DISTINCT actor_key) FROM (
+                    SELECT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash) AS actor_key
+                    FROM algedonic_signals WHERE contract_id = ?1 AND trust_tier != 'retracted'
+                    UNION
+                    SELECT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash) AS actor_key
+                    FROM signal_corroborations sc
+                    JOIN algedonic_signals s ON s.id = sc.signal_id
+                    WHERE s.contract_id = ?1 AND s.trust_tier != 'retracted'
+                )",
                 &[SqlParam::from(cid.as_str())],
             )?
             .and_then(|r| r.get_i64(0).ok())
@@ -194,17 +220,47 @@ fn check_sumula227_candidate_db(db: &CivicSqlDb, cand: &Sumula227Candidate) -> S
             )?
             .and_then(|r| r.get_i64(0).ok())
             .unwrap_or(0);
-        (k_authors.saturating_add(k_corr), locs)
-    } else {
-        let k_corr = db
+        (k, locs)
+    } else if let Some(ref ctid) = cand.contractor_id {
+        let k = db
             .query_opt(
-                "SELECT COUNT(DISTINCT COALESCE(action_nullifier, corroborator_ref_hash))
-                 FROM signal_corroborations WHERE signal_id = ?1",
+                "SELECT COUNT(DISTINCT actor_key) FROM (
+                    SELECT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash) AS actor_key
+                    FROM algedonic_signals WHERE contractor_id = ?1 AND trust_tier != 'retracted'
+                    UNION
+                    SELECT COALESCE(sc.action_nullifier, sc.corroborator_ref_hash) AS actor_key
+                    FROM signal_corroborations sc
+                    JOIN algedonic_signals s ON s.id = sc.signal_id
+                    WHERE s.contractor_id = ?1 AND s.trust_tier != 'retracted'
+                )",
+                &[SqlParam::from(ctid.as_str())],
+            )?
+            .and_then(|r| r.get_i64(0).ok())
+            .unwrap_or(0);
+        let locs = db
+            .query_opt(
+                "SELECT COUNT(DISTINCT CASE WHEN facility_id IS NOT NULL THEN 'f:' || facility_id ELSE 't:' || territory_id END)
+                 FROM algedonic_signals WHERE contractor_id = ?1 AND trust_tier != 'retracted'",
+                &[SqlParam::from(ctid.as_str())],
+            )?
+            .and_then(|r| r.get_i64(0).ok())
+            .unwrap_or(0);
+        (k, locs)
+    } else {
+        let k = db
+            .query_opt(
+                "SELECT COUNT(DISTINCT actor_key) FROM (
+                    SELECT COALESCE(author_corroborate_nullifier, reporter_pseudonym_hash) AS actor_key
+                    FROM algedonic_signals WHERE id = ?1 AND trust_tier != 'retracted'
+                    UNION
+                    SELECT COALESCE(action_nullifier, corroborator_ref_hash) AS actor_key
+                    FROM signal_corroborations WHERE signal_id = ?1
+                )",
                 &[SqlParam::from(cand.id.as_str())],
             )?
             .and_then(|r| r.get_i64(0).ok())
             .unwrap_or(0);
-        (1_i64.saturating_add(k_corr), 1)
+        (k, 1)
     };
 
     let decision = evaluate_anti_sabotage_dual_quorum(DualQuorumInput {
@@ -215,7 +271,7 @@ fn check_sumula227_candidate_db(db: &CivicSqlDb, cand: &Sumula227Candidate) -> S
         elapsed_window_secs: elapsed_secs,
         has_verified_s3star_divergence: has_s3_div,
     });
-    Ok(decision.is_suppressed_for(subject_kind, &cand.trust_tier))
+    Ok(decision.is_suppressed_for(subject_kind, tier))
 }
 
 async fn find_sumula227_suppressed_ids(
@@ -227,10 +283,6 @@ async fn find_sumula227_suppressed_ids(
         .filter(|c| {
             SignalTargetSubjectKind::parse(&c.target_subject_kind)
                 .is_some_and(|k| k.is_contract_or_concession())
-                && matches!(
-                    c.trust_tier.trim(),
-                    "logged" | "flagged_anomaly" | "mediated_institutional"
-                )
         })
         .collect();
     if relevant.is_empty() {
@@ -240,7 +292,7 @@ async fn find_sumula227_suppressed_ids(
     tokio::task::spawn_blocking(move || {
         let mut suppressed = HashSet::new();
         for cand in &relevant {
-            if check_sumula227_candidate_db(&db, cand)? {
+            if check_sumula227_candidate_db(&db, cand, false)? {
                 suppressed.insert(cand.id.clone());
             }
         }
@@ -248,6 +300,45 @@ async fn find_sumula227_suppressed_ids(
     })
     .await
     .map_err(|e| StoreError::BadRequest(format!("Erro ao validar Súmula 227 STJ: {e}")))?
+}
+
+pub(crate) async fn find_sumula227_suppressed_ids_by_ids(
+    state: &AppState,
+    signal_ids: &[String],
+    suppress_contractor_pre_quorum: bool,
+) -> StoreResult<HashSet<String>> {
+    if signal_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let db = state.civic_sql_db()?;
+    let ids = signal_ids.to_vec();
+    tokio::task::spawn_blocking(move || -> StoreResult<HashSet<String>> {
+        let mut suppressed = HashSet::new();
+        for sid in ids {
+            if let Some(row) = db.query_opt(
+                "SELECT target_subject_kind, trust_tier, created_at, contract_id, concession_id, contractor_id, facility_id
+                 FROM algedonic_signals WHERE id = ?1",
+                &[SqlParam::from(sid.as_str())],
+            )? {
+                let cand = Sumula227Candidate {
+                    id: sid.clone(),
+                    target_subject_kind: row.get_string(0)?,
+                    trust_tier: row.get_string(1)?,
+                    created_at: row.get_string(2)?,
+                    contract_id: row.get_opt_string(3)?,
+                    concession_id: row.get_opt_string(4)?,
+                    contractor_id: row.get_opt_string(5)?,
+                    facility_id: row.get_opt_string(6)?,
+                };
+                if check_sumula227_candidate_db(&db, &cand, suppress_contractor_pre_quorum)? {
+                    suppressed.insert(sid);
+                }
+            }
+        }
+        Ok(suppressed)
+    })
+    .await
+    .map_err(|e| StoreError::BadRequest(format!("Erro ao filtrar Súmula 227: {e}")))?
 }
 
 async fn is_signal_sumula227_suppressed(
@@ -261,6 +352,7 @@ async fn is_signal_sumula227_suppressed(
         created_at: sig.created_at.clone(),
         contract_id: sig.contract_id.clone(),
         concession_id: sig.concession_id.clone(),
+        contractor_id: sig.contractor_id.clone(),
         facility_id: sig.facility_id.clone(),
     };
     let suppressed = find_sumula227_suppressed_ids(state, vec![cand]).await?;
@@ -275,6 +367,7 @@ fn redact_sumula227_signal_detail(detail: &mut SignalDetailOut) {
     detail.signal.cnpj_root_8 = None;
     detail.signal.concession_id = None;
     detail.signal.facility_id = None;
+    detail.signal.reporter_pep_declared = false;
     detail.signal.citizen_corroborations = 0;
     detail.signal.org_corroborations = 0;
     detail.signal.pep_corroborations = 0;
@@ -333,6 +426,7 @@ pub async fn list_signals_handler(
             created_at: s.created_at.clone(),
             contract_id: s.contract_id.clone(),
             concession_id: s.concession_id.clone(),
+            contractor_id: s.contractor_id.clone(),
             facility_id: s.facility_id.clone(),
         })
         .collect();
@@ -392,34 +486,8 @@ pub async fn similar_signals_handler(
         )
         .await?;
     if !items.is_empty() {
-        let db = state.civic_sql_db()?;
         let ids: Vec<String> = items.iter().map(|s| s.id.clone()).collect();
-        let sumula_suppressed = tokio::task::spawn_blocking(move || -> StoreResult<HashSet<String>> {
-            let mut suppressed = HashSet::new();
-            for sid in ids {
-                if let Some(row) = db.query_opt(
-                    "SELECT target_subject_kind, trust_tier, created_at, contract_id, concession_id, facility_id
-                     FROM algedonic_signals WHERE id = ?1",
-                    &[SqlParam::from(sid.as_str())],
-                )? {
-                    let cand = Sumula227Candidate {
-                        id: sid.clone(),
-                        target_subject_kind: row.get_string(0)?,
-                        trust_tier: row.get_string(1)?,
-                        created_at: row.get_string(2)?,
-                        contract_id: row.get_opt_string(3)?,
-                        concession_id: row.get_opt_string(4)?,
-                        facility_id: row.get_opt_string(5)?,
-                    };
-                    if check_sumula227_candidate_db(&db, &cand)? {
-                        suppressed.insert(sid);
-                    }
-                }
-            }
-            Ok(suppressed)
-        })
-        .await
-        .map_err(|e| StoreError::BadRequest(format!("Erro ao filtrar Súmula 227: {e}")))??;
+        let sumula_suppressed = find_sumula227_suppressed_ids_by_ids(&state, &ids, false).await?;
         if !sumula_suppressed.is_empty() {
             items.retain(|s| !sumula_suppressed.contains(&s.id));
         }
@@ -472,16 +540,45 @@ pub async fn issue_dossier_handler(
         signal_id,
         nonce.as_deref().unwrap_or("")
     );
-    authorize_operator_or_citizen_async(
+    let is_operator = verify_operator_headers_async(
         &state,
         &headers,
-        false,
         nonce.as_deref(),
         None,
         "dossier",
         msg.as_bytes(),
     )
-    .await?;
+    .await?
+    .is_some();
+    if !is_operator {
+        authorize_operator_or_citizen_async(
+            &state,
+            &headers,
+            false,
+            nonce.as_deref(),
+            None,
+            "dossier",
+            msg.as_bytes(),
+        )
+        .await?;
+    }
+    let detail = state.oltp.get_signal_detail(&signal_id).await?;
+    let supp_ctx = load_suppression_context(&state, &detail.signal.territory_id).await?;
+    let small_cell_redacted = should_redact_signal(&supp_ctx, &detail.signal.embargo_status);
+    let sumula_suppressed = is_signal_sumula227_suppressed(&state, &detail.signal).await?;
+    let is_retracted = detail.signal.trust_tier.trim().eq_ignore_ascii_case("retracted");
+    if (small_cell_redacted || sumula_suppressed || is_retracted) && !is_operator {
+        let msg_text = if sumula_suppressed {
+            SUMULA_227_SUPPRESSION_MESSAGE
+        } else {
+            PUBLIC_SMALL_CELL_SUPPRESSION_MESSAGE
+        };
+        return Err(StoreError::Auth {
+            status: 403,
+            message: String::from(msg_text),
+        }
+        .into());
+    }
     let dossier = state
         .oltp
         .generate_verifiable_dossier(&signal_id, Some(Arc::clone(&state.keypair)))

@@ -106,6 +106,14 @@ export function getLocalPseudonymId() {
   return token;
 }
 
+export function clearLocalPseudonymId() {
+  try {
+    window.localStorage.removeItem("capiba_citizen_token");
+  } catch {
+    // Optional storage
+  }
+}
+
 export function buildApiHeaders(options = {}) {
   return {
     Accept: "application/json",
@@ -355,6 +363,61 @@ export async function evaluateParticipatoryValidation(payload = {}, options = {}
     method: "POST",
     body: payload
   });
+}
+
+export async function exportCitizenData(options = {}) {
+  return apiRequest("/api/auth/export", {
+    ...options,
+    method: "GET"
+  });
+}
+
+export async function deleteCitizenAccount(options = {}) {
+  return apiRequest("/api/auth/me", {
+    ...options,
+    method: "DELETE"
+  });
+}
+
+export async function sendSafeChannelApiPacket(packet, options = {}) {
+  const targetUrl = resolveApiUrl("/api/safe-channel/messages");
+  const resp = await fetch(targetUrl, {
+    method: "POST",
+    cache: "no-store",
+    credentials: "omit",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(packet),
+    ...(options.signal ? { signal: options.signal } : {})
+  });
+  if (!resp.ok) {
+    throw new ApiClientError(`Falha ao enviar pacote no Canal Seguro (HTTP ${resp.status}).`, {
+      status: resp.status,
+      kind: classifyHttpError(resp.status, null, resp.headers.get("content-type") || "", "/api/safe-channel/messages")
+    });
+  }
+  return resp.json();
+}
+
+export async function fetchSafeChannelApiFeed(bucket, { afterSeq = 0, limit = 16 } = {}) {
+  const qs = new URLSearchParams({
+    bucket: String(Math.trunc(Number(bucket) || 0)),
+    after_seq: String(Math.max(0, Math.trunc(Number(afterSeq) || 0))),
+    limit: String(Math.min(64, Math.max(1, Math.trunc(Number(limit) || 16))))
+  });
+  const targetUrl = resolveApiUrl(`/api/safe-channel/feed?${qs.toString()}`);
+  const resp = await fetch(targetUrl, {
+    method: "GET",
+    cache: "no-store",
+    credentials: "omit",
+    headers: { Accept: "application/json" }
+  });
+  if (!resp.ok) {
+    throw new ApiClientError(`Falha ao ler Canal Seguro (HTTP ${resp.status}).`, {
+      status: resp.status,
+      kind: "server_error"
+    });
+  }
+  return resp.json();
 }
 
 export async function submitSignal(signalPayload = {}, options = {}) {

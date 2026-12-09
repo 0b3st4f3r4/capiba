@@ -94,6 +94,10 @@ pub struct RegisterReq {
     pub public_exposure_role: Option<String>,
     pub public_exposure_org: Option<String>,
     pub public_exposure_relationship: Option<String>,
+    #[serde(default)]
+    pub lgpd_consent_version: Option<String>,
+    #[serde(default)]
+    pub lgpd_consent_accepted: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -115,6 +119,10 @@ pub struct UpdateProfileReq {
     pub public_exposure_role: Option<String>,
     pub public_exposure_org: Option<String>,
     pub public_exposure_relationship: Option<String>,
+    #[serde(default)]
+    pub lgpd_consent_version: Option<String>,
+    #[serde(default)]
+    pub revoke_lgpd_consent: Option<bool>,
     pub current_password: Option<String>,
     pub new_password: Option<String>,
 }
@@ -179,6 +187,10 @@ pub struct CompleteGovBrRegistrationReq {
     pub public_exposure_role: Option<String>,
     pub public_exposure_org: Option<String>,
     pub public_exposure_relationship: Option<String>,
+    #[serde(default)]
+    pub lgpd_consent_version: Option<String>,
+    #[serde(default)]
+    pub lgpd_consent_accepted: Option<bool>,
 }
 
 #[derive(Deserialize)]

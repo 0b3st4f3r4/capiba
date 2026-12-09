@@ -22,7 +22,8 @@ use super::CitizenAccount;
 use super::{
     GOVBR_PENDING_TTL_SECS, GOVBR_STATE_TTL_SECS, create_session,
     derive_city_and_uf_from_territory, ensure_email_available, generate_session_token,
-    normalize_and_validate_public_exposure, resolve_address_to_territory, row_to_account,
+    normalize_and_validate_public_exposure, normalize_lgpd_consent_version,
+    purge_expired_identity_records, resolve_address_to_territory, row_to_account,
     validate_reference_facility,
 };
 use crate::env_file::{EnvSource, get_env_var};
@@ -87,6 +88,7 @@ pub fn create_govbr_oauth_state(
     id_conn: &Connection,
     return_to: &str,
 ) -> StoreResult<GovBrOAuthState> {
+    let _ = purge_expired_identity_records(id_conn);
     let state = generate_random_b64url(24);
     let nonce = generate_random_b64url(24);
     let pkce_verifier = generate_random_b64url(32);
@@ -192,6 +194,7 @@ pub fn resolve_or_prepare_govbr_login(
     secret_salt: &str,
 ) -> StoreResult<GovBrLoginOutcome> {
     let raw_cpf = RawCpf::parse(&claims.cpf_raw)?;
+    let _ = purge_expired_identity_records(id_conn);
     let cpf_hash = derive_cpf_lookup_argon2id(&raw_cpf, secret_salt)?;
     let legacy_hmac = raw_cpf.to_hmac_hash(secret_salt);
     let cpf_masked = raw_cpf.to_masked().as_str().to_owned();
@@ -418,6 +421,8 @@ pub struct CompleteGovBrRegistrationInput {
     pub public_exposure_role: Option<String>,
     pub public_exposure_org: Option<String>,
     pub public_exposure_relationship: Option<String>,
+    pub lgpd_consent_version: Option<String>,
+    pub lgpd_consent_accepted: Option<bool>,
 }
 
 #[cfg(feature = "sqlite")]
@@ -471,6 +476,15 @@ pub fn complete_govbr_registration(
         input.public_exposure_org.as_deref(),
         input.public_exposure_relationship.as_deref(),
     )?;
+    if input.lgpd_consent_accepted == Some(false) {
+        return Err(StoreError::Auth {
+            status: 422,
+            message: String::from(
+                "É necessário aceitar o termo de consentimento LGPD para concluir o cadastro.",
+            ),
+        });
+    }
+    let consent_version = normalize_lgpd_consent_version(input.lgpd_consent_version.as_deref())?;
 
     let final_name = input
         .display_name
@@ -596,8 +610,9 @@ pub fn complete_govbr_registration(
             housing_status, cep, address_neighborhood, address_city, address_state,
             address_hash, reference_facility_id, home_territory_id, home_rpa_id,
             public_exposure_status, public_exposure_role, public_exposure_org, public_exposure_relationship,
+            lgpd_consent_version, lgpd_consent_accepted_at, lgpd_consent_revoked_at,
             created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, NULL, ?29, ?30)",
         params![
             account_id,
             cpf_hash,
@@ -625,6 +640,8 @@ pub fn complete_govbr_registration(
             exposure.role,
             exposure.org,
             exposure.relationship,
+            consent_version,
+            now_str,
             now_str,
             now_str
         ],

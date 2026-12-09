@@ -27,7 +27,7 @@ use serde::Serialize;
 use crate::common::csv::{decode_cp1252_line, parse_csv_line_semicolon};
 use crate::common::hash::{sha256_file, sha256_hex};
 use crate::common::http::{build_http_client, source_cache_dir, stream_download_to_cache};
-use crate::common::privacy::{apply_k_anonymity_count, apply_k_anonymity_rate_pct};
+use crate::common::privacy::{MIN_K_ANONYMITY_CELL, apply_k_anonymity_count, apply_k_anonymity_rate_pct};
 use crate::common::{checked_scale_metric_x10000, normalize_iso_date};
 
 pub const SRAG_2024_URL: &str =
@@ -255,8 +255,14 @@ pub(crate) fn persist_srag_years_db(
                     }
                     total_casos += agg.casos;
 
-                    let letalidade_opt = apply_k_anonymity_rate_pct(agg.obitos, agg.casos);
-                    let delay_opt = (agg.delay_samples >= 1)
+                    let obitos_k = apply_k_anonymity_count(agg.obitos);
+                    let letalidade_opt = if obitos_k.is_some() {
+                        apply_k_anonymity_rate_pct(agg.obitos, agg.casos)
+                    } else {
+                        None
+                    };
+                    let delay_opt = (agg.casos >= MIN_K_ANONYMITY_CELL
+                        && agg.delay_samples >= MIN_K_ANONYMITY_CELL)
                         .then(|| (agg.delay_days_sum as f64) / (agg.delay_samples as f64));
                     let prov_flag = i64::from(yp.stats.is_provisional);
                     let src_url = match yp.stats.year {
@@ -277,7 +283,7 @@ pub(crate) fn persist_srag_years_db(
                         ),
                         (
                             "srag_obitos_total",
-                            apply_k_anonymity_count(agg.obitos).map(|v| v as f64),
+                            obitos_k.map(|v| v as f64),
                             "obitos",
                         ),
                         (
@@ -331,9 +337,9 @@ pub(crate) fn persist_srag_years_db(
                     "ingested",
                     Some(latest_obs_yr),
                     total_casos,
-                    Some(&latest_obs_sha),
                     Some(latest_obs_url),
-                    "SRAG SIVEP-Gripe agregado por residência (CO_MUN_RES, Zero-PII, guarda n>=5 em letalidade).",
+                    Some(&latest_obs_sha),
+                    "SRAG SIVEP-Gripe agregado por residência (CO_MUN_RES, Zero-PII, guarda acoplada n>=5 em letalidade e atraso).",
                     &now,
                     &meta,
                 )?;
@@ -372,8 +378,8 @@ pub(crate) fn persist_srag_years_db(
                         "measured_zero",
                         Some(ly.stats.year),
                         0,
-                        Some(&ly.stats.payload_sha256),
                         Some(&ly.stats.source_url),
+                        Some(&ly.stats.payload_sha256),
                         "Zero notificações de SRAG por residência no corte SIVEP-Gripe completo.",
                         &now,
                         &meta,
@@ -390,8 +396,8 @@ pub(crate) fn persist_srag_years_db(
                     "source_unavailable",
                     None,
                     0,
-                    None,
                     Some(SRAG_2024_URL),
+                    None,
                     "Corte SRAG indisponível ou não-pareamento > 5% (bloqueio de zero medido falso).",
                     &now,
                     &ProvenanceMeta::default(),
@@ -540,8 +546,11 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(String::from("261160"), String::from("br-pe-recife"));
         map.insert(String::from("260960"), String::from("br-pe-olinda"));
+        map.insert(String::from("260410"), String::from("br-pe-caruaru"));
 
-        // 5 casos em Recife (1 óbito, 2 UTI, 1 COVID), 2 casos em Olinda (abaixo quórum n<5 de letalidade),
+        // 5 casos em Recife (1 óbito, 2 UTI, 1 COVID, 5 amostras de atraso -> letalidade suprimida por acoplamento k<5!),
+        // 2 casos em Olinda (abaixo de k<5 em casos, letalidade e atraso),
+        // 6 casos / 5 óbitos em Caruaru (ambos >= 5 -> letalidade emitida),
         // atribuídos por CO_MUN_RES mesmo quando CO_MUN_NOT é outro município.
         let csv_2025 = "\"NU_NOTIFIC\";\"DT_NOTIFIC\";\"DT_SIN_PRI\";\"CO_MUN_NOT\";\"CO_MUN_RES\";\"UTI\";\"EVOLUCAO\";\"CLASSI_FIN\"\n\
             1;\"2025-02-10\";\"2025-02-05\";\"355030\";\"261160\";\"1\";\"2\";\"5\"\n\
@@ -550,11 +559,17 @@ mod tests {
             4;\"2025-02-13\";\"2025-02-10\";\"355030\";\"261160\";\"2\";\"1\";\"4\"\n\
             5;\"2025-02-14\";\"2025-02-12\";\"355030\";\"261160\";\"2\";\"1\";\"4\"\n\
             6;\"2025-02-10\";\"2025-02-20\";\"261160\";\"260960\";\"1\";\"2\";\"5\"\n\
-            7;\"2025-02-15\";\"2025-02-13\";\"261160\";\"260960\";\"2\";\"1\";\"4\"\n";
+            7;\"2025-02-15\";\"2025-02-13\";\"261160\";\"260960\";\"2\";\"1\";\"4\"\n\
+            8;\"2025-02-10\";\"2025-02-06\";\"261160\";\"260410\";\"1\";\"2\";\"5\"\n\
+            9;\"2025-02-11\";\"2025-02-07\";\"261160\";\"260410\";\"1\";\"2\";\"4\"\n\
+            10;\"2025-02-12\";\"2025-02-08\";\"261160\";\"260410\";\"1\";\"2\";\"4\"\n\
+            11;\"2025-02-13\";\"2025-02-09\";\"261160\";\"260410\";\"1\";\"2\";\"4\"\n\
+            12;\"2025-02-14\";\"2025-02-10\";\"261160\";\"260410\";\"1\";\"2\";\"4\"\n\
+            13;\"2025-02-15\";\"2025-02-11\";\"261160\";\"260410\";\"2\";\"1\";\"4\"\n";
 
         let (by_tid, read, valid, unmatched) =
             stream_srag_csv_reader(BufReader::new(csv_2025.as_bytes()), &map, None).expect("srag");
-        assert_eq!((read, valid, unmatched), (7, 7, 0));
+        assert_eq!((read, valid, unmatched), (13, 13, 0));
 
         let rec = by_tid.get("br-pe-recife").expect("recife");
         assert_eq!((rec.casos, rec.uti, rec.obitos, rec.covid_casos), (5, 2, 1, 1));
@@ -563,6 +578,9 @@ mod tests {
         let oli = by_tid.get("br-pe-olinda").expect("olinda");
         assert_eq!(oli.casos, 2);
         assert_eq!(oli.delay_samples, 1);
+
+        let car = by_tid.get("br-pe-caruaru").expect("caruaru");
+        assert_eq!((car.casos, car.obitos, car.delay_samples), (6, 5, 6));
 
         let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
         db.init_schema().expect("schema");
@@ -573,6 +591,7 @@ mod tests {
                         ('br-pe', 'br', 'state', 'Pernambuco', '26', '2026-01-01T00:00:00Z'),
                         ('br-pe-recife', 'br-pe', 'municipality', 'Recife', '2611606', '2026-01-01T00:00:00Z'),
                         ('br-pe-olinda', 'br-pe', 'municipality', 'Olinda', '2609600', '2026-01-01T00:00:00Z'),
+                        ('br-pe-caruaru', 'br-pe', 'municipality', 'Caruaru', '2604106', '2026-01-01T00:00:00Z'),
                         ('br-pe-jaboatao', 'br-pe', 'municipality', 'Jaboatão', '2607901', '2026-01-01T00:00:00Z')",
                 &[],
             )?;
@@ -589,7 +608,7 @@ mod tests {
                 rows_read: read,
                 valid_res_rows: valid,
                 unmatched_res_rows: unmatched,
-                payload_sha256: String::from("abc"),
+                payload_sha256: String::from("deadbeef0123456789"),
             },
             by_tid,
         }];
@@ -599,25 +618,52 @@ mod tests {
             &[
                 String::from("br-pe-recife"),
                 String::from("br-pe-olinda"),
+                String::from("br-pe-caruaru"),
                 String::from("br-pe-jaboatao"),
             ],
             &[2025],
         )
         .expect("persist");
-        assert_eq!(rep.municipalities_ingested, 2);
+        assert_eq!(rep.municipalities_ingested, 3);
         assert_eq!(rep.municipalities_measured_zero, 1);
 
+        // Recife tem obitos=1 (<5): óbitos E taxa de letalidade devem ser suprimidos para impedir regra de três!
+        let rec_obitos = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-recife' AND metric_key='srag_obitos_total'",
+                &[],
+            )
+            .unwrap();
+        assert!(rec_obitos.is_none());
         let rec_let = db
             .query_opt(
-                "SELECT metric_value_x10000, is_provisional FROM territory_indicators WHERE territory_id='br-pe-recife' AND metric_key='srag_taxa_letalidade_pct'",
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-recife' AND metric_key='srag_taxa_letalidade_pct'",
+                &[],
+            )
+            .unwrap();
+        assert!(rec_let.is_none());
+        // Recife tem delay_samples=5 (>=5) e casos=5 (>=5): atraso médio é emitido (14/5 = 2.8 dias = 28_000).
+        let rec_delay = db
+            .query_opt(
+                "SELECT metric_value_x10000, is_provisional FROM territory_indicators WHERE territory_id='br-pe-recife' AND metric_key='srag_atraso_notificacao_medio_dias'",
                 &[],
             )
             .unwrap()
             .unwrap();
-        assert_eq!(rec_let.get_i64(0).unwrap(), 200_000);
-        assert_eq!(rec_let.get_i64(1).unwrap(), 1);
+        assert_eq!(rec_delay.get_i64(0).unwrap(), 28_000);
+        assert_eq!(rec_delay.get_i64(1).unwrap(), 1);
 
-        // Olinda tem casos=2 (<5): casos e letalidade NÃO podem ser emitidos (k-anonimato)!
+        // Caruaru tem casos=6 (>=5) e obitos=5 (>=5): óbitos (50_000) e letalidade (5/6*100 = 83.3333% = 833_333) são emitidos.
+        let car_let = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-caruaru' AND metric_key='srag_taxa_letalidade_pct'",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(car_let.get_i64(0).unwrap(), 833_333);
+
+        // Olinda tem casos=2 (<5) e delay_samples=1 (<5): casos, letalidade e atraso NÃO podem ser emitidos!
         let oli_casos = db
             .query_opt(
                 "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-olinda' AND metric_key='srag_casos_total'",
@@ -632,13 +678,105 @@ mod tests {
             )
             .unwrap();
         assert!(oli_let.is_none());
-        // Recife tem obitos=1 (<5): óbitos absolutos suprimidos enquanto taxa com casos=5 é mantida.
-        let rec_obitos = db
+        let oli_delay = db
             .query_opt(
-                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-recife' AND metric_key='srag_obitos_total'",
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-olinda' AND metric_key='srag_atraso_notificacao_medio_dias'",
                 &[],
             )
             .unwrap();
-        assert!(rec_obitos.is_none());
+        assert!(oli_delay.is_none());
+
+        // Proveniência: source_url e payload_sha256 NÃO podem estar invertidos em ingested nem em measured_zero.
+        let rec_prov = db
+            .query_opt(
+                "SELECT source_url, payload_sha256 FROM territory_data_provenance WHERE territory_id='br-pe-recife' AND source_code='opendatasus_srag'",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_prov.get_opt_string(0).unwrap().as_deref(), Some(SRAG_2025_URL));
+        assert_eq!(rec_prov.get_opt_string(1).unwrap().as_deref(), Some("deadbeef0123456789"));
+
+        let jab_prov = db
+            .query_opt(
+                "SELECT source_url, payload_sha256 FROM territory_data_provenance WHERE territory_id='br-pe-jaboatao' AND source_code='opendatasus_srag'",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(jab_prov.get_opt_string(0).unwrap().as_deref(), Some(SRAG_2025_URL));
+        assert_eq!(jab_prov.get_opt_string(1).unwrap().as_deref(), Some("deadbeef0123456789"));
+    }
+
+    #[test]
+    fn persist_srag_source_unavailable_keeps_url_and_sha_order_and_zero_obitos_emits_zero_rate() {
+        let db = CivicSqlDb::open_sqlite(Path::new(":memory:")).expect("mem");
+        db.init_schema().expect("schema");
+        db.in_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO territories (id, parent_id, level, name, ibge_code, created_at)
+                 VALUES ('br-pe-petrolina', NULL, 'municipality', 'Petrolina', '2611101', '2026-01-01T00:00:00Z')",
+                &[],
+            )?;
+            Ok(())
+        })
+        .expect("seed");
+
+        // 1. source_unavailable deve gravar source_url = SRAG_2024_URL e payload_sha256 = NULL
+        let rep_unavail = persist_srag_years_db(
+            &db,
+            &[],
+            &[String::from("br-pe-petrolina")],
+            &[2024],
+        )
+        .expect("unavail");
+        assert_eq!(rep_unavail.municipalities_unavailable, 1);
+        let prov_unavail = db
+            .query_opt(
+                "SELECT status, source_url, payload_sha256 FROM territory_data_provenance WHERE territory_id='br-pe-petrolina' AND source_code='opendatasus_srag'",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(prov_unavail.get_string(0).unwrap(), "source_unavailable");
+        assert_eq!(prov_unavail.get_opt_string(1).unwrap().as_deref(), Some(SRAG_2024_URL));
+        assert_eq!(prov_unavail.get_opt_string(2).unwrap(), None);
+
+        // 2. casos=5 e obitos=0 (MeasuredZero explícito) deve emitir srag_obitos_total=0 e srag_taxa_letalidade_pct=0
+        let mut by_tid = BTreeMap::new();
+        by_tid.insert(
+            String::from("br-pe-petrolina"),
+            SragMunAgg {
+                casos: 5,
+                uti: 0,
+                obitos: 0,
+                covid_casos: 0,
+                delay_days_sum: 10,
+                delay_samples: 5,
+            },
+        );
+        let parsed = vec![SragYearParsed {
+            stats: SragYearStats {
+                year: 2024,
+                source_url: SRAG_2024_URL.to_owned(),
+                reference_period: String::from("2024-cut-2025-06-26"),
+                is_provisional: false,
+                rows_read: 5,
+                valid_res_rows: 5,
+                unmatched_res_rows: 0,
+                payload_sha256: String::from("sha2024ok"),
+            },
+            by_tid,
+        }];
+        persist_srag_years_db(&db, &parsed, &[String::from("br-pe-petrolina")], &[2024])
+            .expect("persist zero obitos");
+        let pet_let = db
+            .query_opt(
+                "SELECT metric_value_x10000 FROM territory_indicators WHERE territory_id='br-pe-petrolina' AND metric_key='srag_taxa_letalidade_pct'",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(pet_let.get_i64(0).unwrap(), 0);
     }
 }

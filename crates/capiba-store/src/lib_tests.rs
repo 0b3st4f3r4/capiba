@@ -287,14 +287,30 @@ fn unhoused_inclusion_stays_gps_and_anti_capture_dossier_pqc() {
         true,
     )
     .expect("respond after escalation");
+    let ev_confirm_1 = capiba_core::sha256::sha256_hex(b"termo-confirm-ibura-1");
+    let ev_confirm_2 = capiba_core::sha256::sha256_hex(b"termo-confirm-coelhos-2");
+    conn.execute(
+        "INSERT INTO community_orgs (id, name, territory_id, org_type, verification_status, created_at) VALUES
+            ('org-coelhos', 'Associação Coelhos', 'recife-rpa1', 'osc', 'verified', '2026-01-01T00:00:00+00:00')",
+        [],
+    )
+    .expect("seed second osc");
     confirm_community_resolution(
         &mut conn,
         &receipt.signal_id,
         "org-ibura",
-        "Telhado reformado e merenda normalizada.",
-        None,
+        "Telhado reformado e merenda normalizada (canal 1).",
+        Some(&ev_confirm_1),
     )
-    .expect("confirm");
+    .expect("confirm 1");
+    confirm_community_resolution(
+        &mut conn,
+        &receipt.signal_id,
+        "org-coelhos",
+        "Vistoria independente confirmou conclusão (canal 2).",
+        Some(&ev_confirm_2),
+    )
+    .expect("confirm 2");
 
     // CNPJ contractor reputation profile
     let prof = get_entity_reputation_profile(&conn, "contractor", "cnpj-teste", Some(1))
@@ -681,12 +697,34 @@ fn state_machine_guards_community_quorum_rehab_and_equivocation() {
         record_authority_response(&mut conn, &sig.signal_id, "sec-educ-recife", "Resposta prematura", None, true)
             .is_err()
     );
-    assert!(escalate_overdue_signal(&mut conn, &sig.signal_id, "Escalonar sem corroboração").is_err());
+    // Vital halt (saude, severity 5) unlocks escalation even from `logged`; non-vital `logged` remains blocked.
+    let esc_logged_vital = escalate_overdue_signal(&mut conn, &sig.signal_id, "Parada vital imediata em logged")
+        .expect("vital halt from logged must succeed");
+    assert!(esc_logged_vital.payload_json.contains("\"vital_halt\":true"));
 
-    // Corroborate via real OSC
+    // Corroborate via real OSC on a second vital signal
+    let sig_vital_corr = submit_signal(
+        &mut conn,
+        &SubmitSignalInput {
+            territory_id: String::from("recife-bairro-ibura"),
+            summary: String::from("Unidade de saúde sem soro fisiológico nem energia."),
+            severity: 5,
+            reporter_pseudonym_hash: String::from("reporter-alpha-2"),
+            policy_domain_code: Some(String::from("saude")),
+            demand_nature: String::from("service_or_infrastructure_gap"),
+            federative_sphere: Some(String::from("municipal")),
+            facility_id: None,
+            external_protocol_channel: None,
+            external_protocol_code: None,
+            location_verification_status: String::from("not_provided"),
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("submit second vital signal");
     corroborate_signal(
         &mut conn,
-        &sig.signal_id,
+        &sig_vital_corr.signal_id,
         "community_org",
         "org-ibura-corr",
         Some("org-ibura"),
@@ -696,11 +734,11 @@ fn state_machine_guards_community_quorum_rehab_and_equivocation() {
     .expect("corroborate");
 
     // Vital halt allows escalation even before sla_due_at on severity 5 health
-    let esc = escalate_overdue_signal(&mut conn, &sig.signal_id, "Parada vital: risco iminente")
+    let esc = escalate_overdue_signal(&mut conn, &sig_vital_corr.signal_id, "Parada vital: risco iminente")
         .expect("vital halt escalation");
     assert!(esc.payload_json.contains("\"vital_halt\":true"));
 
-    // Non-vital severity 3 signal rejects escalation while SLA is not overdue
+    // Non-vital severity 3 signal rejects escalation on logged and while SLA is not overdue
     let sig_edu = submit_signal(
         &mut conn,
         &SubmitSignalInput {
@@ -720,6 +758,7 @@ fn state_machine_guards_community_quorum_rehab_and_equivocation() {
         None,
     )
     .expect("submit edu");
+    assert!(escalate_overdue_signal(&mut conn, &sig_edu.signal_id, "Escalonar não-vital em logged").is_err());
     corroborate_signal(
         &mut conn,
         &sig_edu.signal_id,

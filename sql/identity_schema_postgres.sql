@@ -51,6 +51,9 @@ CREATE TABLE IF NOT EXISTS citizen_accounts (
             'business_partner'
         )
     ),
+    lgpd_consent_version TEXT NOT NULL DEFAULT 'lgpd-v1-2026',
+    lgpd_consent_accepted_at TEXT,
+    lgpd_consent_revoked_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -76,6 +79,10 @@ ALTER TABLE citizen_accounts
             'business_partner'
         )
     );
+ALTER TABLE citizen_accounts
+    ADD COLUMN IF NOT EXISTS lgpd_consent_version TEXT NOT NULL DEFAULT 'lgpd-v1-2026';
+ALTER TABLE citizen_accounts ADD COLUMN IF NOT EXISTS lgpd_consent_accepted_at TEXT;
+ALTER TABLE citizen_accounts ADD COLUMN IF NOT EXISTS lgpd_consent_revoked_at TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_citizen_accounts_home ON citizen_accounts(home_territory_id);
 CREATE INDEX IF NOT EXISTS idx_citizen_accounts_rpa ON citizen_accounts(home_rpa_id);
@@ -89,6 +96,7 @@ CREATE TABLE IF NOT EXISTS citizen_sessions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_citizen_sessions_account ON citizen_sessions(account_id);
+CREATE INDEX IF NOT EXISTS idx_citizen_sessions_expires ON citizen_sessions(expires_at);
 
 -- 3. Estadias Temporárias
 CREATE TABLE IF NOT EXISTS citizen_temporary_stays (
@@ -153,6 +161,8 @@ CREATE TABLE IF NOT EXISTS citizen_email_challenges (
 
 CREATE INDEX IF NOT EXISTS idx_email_challenges_account_created
     ON citizen_email_challenges(account_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_email_challenges_expires
+    ON citizen_email_challenges(expires_at, consumed_at);
 
 -- 7. Estados CSRF + PKCE Gov.br
 CREATE TABLE IF NOT EXISTS govbr_oauth_states (
@@ -164,6 +174,9 @@ CREATE TABLE IF NOT EXISTS govbr_oauth_states (
     consumed_at TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_govbr_states_expires
+    ON govbr_oauth_states(expires_at, consumed_at);
 
 -- 8. Cadastros pendentes Gov.br
 CREATE TABLE IF NOT EXISTS govbr_pending_signups (
@@ -181,6 +194,9 @@ CREATE TABLE IF NOT EXISTS govbr_pending_signups (
     consumed_at TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_govbr_pending_expires
+    ON govbr_pending_signups(expires_at, consumed_at);
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version TEXT PRIMARY KEY,

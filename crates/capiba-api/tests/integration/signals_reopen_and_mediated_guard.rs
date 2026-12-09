@@ -209,12 +209,21 @@ async fn dec025_dec096_reopen_resolved_writes_reopen_log_and_enforces_cooldown_e
     assert_eq!(st, StatusCode::CREATED);
     let sig_id = sig["signal_id"].as_str().unwrap().to_owned();
 
+    let osc_corr_n = "osc-corr-reopen-1";
+    let osc_corr_msg = format!(
+        "capiba:corroborate-org:v1|{sig_id}|org-rpa6-ibura-em-rede|{osc_corr_n}"
+    );
+    let osc_corr_sig = hex::encode(osc_sk.sign(osc_corr_msg.as_bytes()).to_bytes());
     let (st, _) = send(
         &app,
         Method::POST,
         &format!("/api/signals/{sig_id}/corroborate"),
         Some(&tok_w1),
-        &[],
+        &[
+            ("x-capiba-org-pubkey", &osc_pk_hex),
+            ("x-capiba-org-signature", &osc_corr_sig),
+            ("x-capiba-nonce", osc_corr_n),
+        ],
         Some(json!({
             "corroborator_type": "community_org",
             "community_org_id": "org-rpa6-ibura-em-rede"
@@ -913,6 +922,8 @@ async fn dec048_retraction_response_review_sla_exit_and_verified_by_authority_re
 
     let auth_sk = SigningKey::from_bytes(&[81u8; 32]);
     let auth_pk_hex = hex::encode(auth_sk.verifying_key().to_bytes());
+    let osc_sk = SigningKey::from_bytes(&[82u8; 32]);
+    let osc_pk_hex = hex::encode(osc_sk.verifying_key().to_bytes());
     {
         let conn = open_connection(&db_path).expect("db");
         let ch_raw: String = conn
@@ -929,6 +940,11 @@ async fn dec048_retraction_response_review_sla_exit_and_verified_by_authority_re
             [ch_val.to_string()],
         )
         .expect("auth key");
+        conn.execute(
+            "UPDATE community_orgs SET public_key_pem = ?1 WHERE id = 'org-rpa6-ibura-em-rede'",
+            [osc_pk_hex.as_str()],
+        )
+        .expect("osc key");
     }
 
     let mut state = AppState::new(
@@ -1019,12 +1035,21 @@ async fn dec048_retraction_response_review_sla_exit_and_verified_by_authority_re
     assert_eq!(st, StatusCode::CREATED);
     let s2_id = s2["signal_id"].as_str().unwrap().to_owned();
 
+    let osc_corr_n = "osc-corr-dec048-1";
+    let osc_corr_msg = format!(
+        "capiba:corroborate-org:v1|{s2_id}|org-rpa6-ibura-em-rede|{osc_corr_n}"
+    );
+    let osc_corr_sig = hex::encode(osc_sk.sign(osc_corr_msg.as_bytes()).to_bytes());
     let (st, _) = send(
         &app,
         Method::POST,
         &format!("/api/signals/{s2_id}/corroborate"),
         Some(&tok_b),
-        &[],
+        &[
+            ("x-capiba-org-pubkey", &osc_pk_hex),
+            ("x-capiba-org-signature", &osc_corr_sig),
+            ("x-capiba-nonce", osc_corr_n),
+        ],
         Some(json!({
             "corroborator_type": "community_org",
             "community_org_id": "org-rpa6-ibura-em-rede"

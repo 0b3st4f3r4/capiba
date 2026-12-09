@@ -70,6 +70,8 @@ async fn full_brazil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
 
     let auth_sk = ed25519_dalek::SigningKey::from_bytes(&[61u8; 32]);
     let auth_pk_hex = hex::encode(auth_sk.verifying_key().to_bytes());
+    let osc_sk = ed25519_dalek::SigningKey::from_bytes(&[62u8; 32]);
+    let osc_pk_hex = hex::encode(osc_sk.verifying_key().to_bytes());
     {
         let conn = capiba_store::db::open_connection(&db_path).expect("open e2e db");
         let ch_raw: String = conn
@@ -86,6 +88,11 @@ async fn full_brazil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
             [ch_val.to_string()],
         )
         .expect("set e2e auth pubkey");
+        conn.execute(
+            "UPDATE community_orgs SET public_key_pem = ?1 WHERE id = 'org-rpa6-ibura-em-rede'",
+            [osc_pk_hex.as_str()],
+        )
+        .expect("set e2e osc pubkey");
     }
 
     let state = AppState::new(
@@ -391,11 +398,20 @@ async fn full_brazil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert_eq!(st, StatusCode::OK);
     assert!(mt["algedonic_score"].as_f64().unwrap() > 4.0);
 
-    let (st, org_corr) = send_json(
+    use ed25519_dalek::Signer;
+    let corr_n = "e2e-osc-corr-1";
+    let corr_m = format!("capiba:corroborate-org:v1|{signal_id}|org-rpa6-ibura-em-rede|{corr_n}");
+    let corr_s = hex::encode(osc_sk.sign(corr_m.as_bytes()).to_bytes());
+    let (st, _, org_corr) = send_json_with_headers(
         &app,
         Method::POST,
         &format!("/api/signals/{signal_id}/corroborate"),
         Some(&token1),
+        &[
+            ("x-capiba-org-pubkey", &osc_pk_hex),
+            ("x-capiba-org-signature", &corr_s),
+            ("x-capiba-nonce", corr_n),
+        ],
         Some(json!({
             "corroborator_type": "community_org",
             "community_org_id": "org-rpa6-ibura-em-rede",
@@ -403,7 +419,7 @@ async fn full_brazil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "osc corroborate failed: {org_corr}");
     assert_eq!(org_corr["trust_tier"], "alert_ready");
 
     // 9. System 3* (High-Value Silence) + Field Audit + Financial Divergence Alert
@@ -445,7 +461,8 @@ async fn full_brazil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     assert_eq!(loa.as_array().unwrap().len(), 5);
 
     // 10. Verifiable dossier with publicly verified hybrid PQC signature (ed25519+ml-dsa-65)!
-    let (st, dossier) = send_json(
+    //     Sub-municipal signal restricts public/citizen dossier (403); operator Ed25519 succeeds (200).
+    let (st_cit_dos, _) = send_json(
         &app,
         Method::POST,
         &format!("/api/signals/{signal_id}/dossier"),
@@ -453,7 +470,25 @@ async fn full_brazil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st_cit_dos, StatusCode::FORBIDDEN);
+
+    let dos_n = "e2e-dos-nonce-1";
+    let dos_m = format!("capiba:dossier:v1|{signal_id}|{dos_n}");
+    let dos_s = hex::encode(op_sk.sign(dos_m.as_bytes()).to_bytes());
+    let (st, _, dossier) = send_json_with_headers(
+        &op_app,
+        Method::POST,
+        &format!("/api/signals/{signal_id}/dossier"),
+        None,
+        &[
+            ("x-capiba-operator-pubkey", &op_pk_hex),
+            ("x-capiba-operator-sig", &dos_s),
+            ("x-capiba-nonce", dos_n),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "operator dossier failed: {dossier}");
     let ver = &dossier["verification"];
     let env = HybridSignatureEnvelope {
         signature_scheme: ver["signature_scheme"].as_str().unwrap().to_owned(),
@@ -470,7 +505,6 @@ async fn full_brazil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     );
 
     // 11. Anti-greenwashing: signed official response -> contestation (stage 2) -> new signed response -> community confirmation
-    use ed25519_dalek::Signer;
     let auth_n1 = "e2e-auth-resp-1";
     let auth_m1 = format!("capiba:respond:v1|{signal_id}|sec-educ-recife|{auth_n1}");
     let auth_s1 = hex::encode(auth_sk.sign(auth_m1.as_bytes()).to_bytes());
@@ -494,11 +528,19 @@ async fn full_brazil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     .await;
     assert_eq!(st, StatusCode::OK, "respond failed: {resp_sig}");
 
-    let (st, _) = send_json(
+    let cnt_n = "e2e-osc-cnt-1";
+    let cnt_m = format!("capiba:osc-contest:v1|{signal_id}|org-rpa6-ibura-em-rede|{cnt_n}");
+    let cnt_s = hex::encode(osc_sk.sign(cnt_m.as_bytes()).to_bytes());
+    let (st, _, cnt_res) = send_json_with_headers(
         &app,
         Method::POST,
         &format!("/api/signals/{signal_id}/contest"),
         Some(&token1),
+        &[
+            ("x-capiba-org-pubkey", &osc_pk_hex),
+            ("x-capiba-org-signature", &cnt_s),
+            ("x-capiba-nonce", cnt_n),
+        ],
         Some(json!({
             "community_org_id": "org-rpa6-ibura-em-rede",
             "contested_authority_id": "sec-educ-recife",
@@ -506,7 +548,7 @@ async fn full_brazil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "contest failed: {cnt_res}");
 
     // After contestation (escalated), new signed official response moves to response_under_review before confirmation
     let auth_n2 = "e2e-auth-resp-2";
@@ -532,18 +574,28 @@ async fn full_brazil_e2e_pqc_inclusion_gps_matrix3d_antishadow_and_pwa_contract(
     .await;
     assert_eq!(st, StatusCode::OK, "respond 2 failed: {resp_sig2}");
 
-    let (st, _) = send_json(
+    let cnf_n = "e2e-osc-cnf-1";
+    let cnf_m = format!("capiba:osc-confirm_resolution:v1|{signal_id}|org-rpa6-ibura-em-rede|{cnf_n}");
+    let cnf_s = hex::encode(osc_sk.sign(cnf_m.as_bytes()).to_bytes());
+    let ev_cnf = capiba_core::sha256::sha256_hex(b"termo-confirm-e2e-0044");
+    let (st, _, cnf_res) = send_json_with_headers(
         &app,
         Method::POST,
         &format!("/api/signals/{signal_id}/confirm-resolution"),
         Some(&token1),
+        &[
+            ("x-capiba-org-pubkey", &osc_pk_hex),
+            ("x-capiba-org-signature", &cnf_s),
+            ("x-capiba-nonce", cnf_n),
+        ],
         Some(json!({
             "community_org_id": "org-rpa6-ibura-em-rede",
-            "summary": "Merenda normalizada e refeitório reparado."
+            "summary": "Merenda normalizada e refeitório reparado.",
+            "evidence_hash": ev_cnf
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::OK, "confirm failed: {cnf_res}");
 
     // 11b. Phase 3 — Axis F: audited official channel curation (rejects .com, accepts .gov.br) + PQC protocol pack
     let (st, _) = send_json(
@@ -826,6 +878,11 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
         "national-pqc-seed-br",
     )
     .expect("state");
+    let op_sk = ed25519_dalek::SigningKey::from_bytes(&[92_u8; 32]);
+    let op_pk_hex = hex::encode(op_sk.verifying_key().to_bytes());
+    let mut op_state = state.clone();
+    op_state.operator_public_keys_hex = vec![op_pk_hex.clone()];
+    let op_app = create_router(op_state);
     let app = create_router(state);
 
     // 1. 27 Brazilian states (UFs)
@@ -1064,8 +1121,10 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
     assert!(mao_targets.iter().any(|t| t["authority_unit_id"] == "tce-am"));
 
     // 8. PQC Dossier for Salvador + ranking scoped to Salvador
+    //    (With k_eligible < 5 in Salvador, citizen dossier returns 403 while operator Ed25519 succeeds 200.)
+    use ed25519_dalek::Signer;
     let sig_id = sig_ssa["signal_id"].as_str().unwrap();
-    let (st, dossier) = send_json(
+    let (st_ssa_cit, _) = send_json(
         &app,
         Method::POST,
         &format!("/api/signals/{sig_id}/dossier"),
@@ -1073,7 +1132,25 @@ async fn national_multicity_e2e_salvador_manaus_and_interior_city() {
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st_ssa_cit, StatusCode::FORBIDDEN);
+
+    let ssa_dos_n = "nat-ssa-dos-1";
+    let ssa_dos_m = format!("capiba:dossier:v1|{sig_id}|{ssa_dos_n}");
+    let ssa_dos_s = hex::encode(op_sk.sign(ssa_dos_m.as_bytes()).to_bytes());
+    let (st, _, dossier) = send_json_with_headers(
+        &op_app,
+        Method::POST,
+        &format!("/api/signals/{sig_id}/dossier"),
+        None,
+        &[
+            ("x-capiba-operator-pubkey", &op_pk_hex),
+            ("x-capiba-operator-sig", &ssa_dos_s),
+            ("x-capiba-nonce", ssa_dos_n),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "operator ssa dossier failed: {dossier}");
     assert!(dossier["formal_letter_text"].as_str().unwrap().contains("Salvador"));
     assert_eq!(dossier["verification"]["signature_scheme"], "ed25519+ml-dsa-65");
 

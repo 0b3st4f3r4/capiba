@@ -318,8 +318,8 @@ async fn pep_declaration_validation_zero_pii_and_anonymous_civic_indicators_e2e(
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    // Sub-municipal neighborhood (br-pe-recife-ibura) fails closed: corroborations redacted publicly
-    assert_eq!(sig_detail["reporter_pep_declared"], true);
+    // Sub-municipal neighborhood (br-pe-recife-ibura) fails closed: corroborations and PEP flags redacted publicly
+    assert_eq!(sig_detail["reporter_pep_declared"], false);
     assert_eq!(sig_detail["corroborations"]["total"], 0);
     assert_eq!(sig_detail["territory_id"], "br-pe-recife");
     assert!(
@@ -436,6 +436,7 @@ async fn pep_declaration_validation_zero_pii_and_anonymous_civic_indicators_e2e(
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(recife_detail["reporter_pep_declared"], true);
     assert_eq!(recife_detail["corroborations"]["citizens"], 1);
     assert_eq!(recife_detail["corroborations"]["pep_citizens"], 1);
     assert_eq!(recife_detail["pep_corroborations"], 1);

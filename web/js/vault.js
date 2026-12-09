@@ -28,6 +28,28 @@ export const VAULT_CATEGORIES = [
 let selectedEvidenceHash = "";
 let selectedFileMeta = null;
 
+export function wipeVaultMemory() {
+  selectedEvidenceHash = "";
+  selectedFileMeta = null;
+  const input = $("#vault-file-input");
+  if (input) input.value = "";
+  const statusEl = $("#vault-file-hash-status");
+  if (statusEl) {
+    statusEl.textContent =
+      "Nenhum arquivo selecionado. O arquivo é processado 100% no seu dispositivo e nunca é enviado.";
+  }
+  const sealRes = $("#vault-seal-result");
+  if (sealRes) {
+    sealRes.hidden = true;
+    sealRes.innerHTML = "";
+  }
+  const verRes = $("#vault-verify-result");
+  if (verRes) {
+    verRes.hidden = true;
+    verRes.innerHTML = "";
+  }
+}
+
 function generateEphemeralSeed32() {
   const seed = new Uint8Array(32);
   if (typeof globalThis !== "undefined" && globalThis.crypto?.getRandomValues) {
@@ -177,6 +199,7 @@ async function handleVaultSealSubmit(ev) {
 
   const category = $("#vault-category")?.value || "integridade_assedio";
   const territoryId = $("#vault-territory")?.value || "";
+  const protectiveMode = Boolean($("#vault-protective-mode")?.checked);
 
   if (btn) btn.disabled = true;
   outBox.hidden = false;
@@ -187,23 +210,40 @@ async function handleVaultSealSubmit(ev) {
     const receipt = await sealTemporalVaultEvidence({
       evidenceSha256: selectedEvidenceHash,
       territoryId,
-      category
+      category,
+      protectiveMode
     });
 
     outBox.className = "receipt-box";
     outBox.innerHTML = `
       <div class="item-head">
         <strong>Selo Temporal Gerado (Zero PII · PQC Híbrido)</strong>
-        <span class="badge badge-success">${escapeHtml(receipt.pqc_signature?.signature_scheme || "ed25519+ml-dsa-65")}</span>
+        <div class="chip-list" style="margin:0;">
+          <span class="badge badge-success">${escapeHtml(receipt.pqc_signature?.signature_scheme || "ed25519+ml-dsa-65")}</span>
+          ${receipt.protective_mode || receipt.blinded ? `<span class="badge badge-gold">Modo Protetivo · Território Cegado</span>` : ""}
+        </div>
       </div>
       <p style="margin:0.35rem 0;">
         ID do Selo: <strong class="mono">${escapeHtml(receipt.seal_id)}</strong> ·
         Categoria: <span class="badge badge-primary">${escapeHtml(receipt.category)}</span>
         ${receipt.territory_id ? ` · Território: <code>${escapeHtml(receipt.territory_id)}</code>` : ""}
+        ${receipt.blinded && !receipt.territory_id ? ` · Território cegado por compromisso criptográfico` : ""}
       </p>
+      ${
+        receipt.seal_salt_hex
+          ? `<div class="error-box" style="margin:0.4rem 0;">
+               <strong>Guarde o sal de descegamento offline (o servidor NÃO armazena):</strong>
+               <div class="mono u-break-anywhere" style="margin-top:0.25rem;">seal_salt_hex: ${escapeHtml(receipt.seal_salt_hex)}</div>
+               ${receipt.territory_commitment ? `<div class="mono u-break-anywhere">territory_commitment: ${escapeHtml(receipt.territory_commitment)}</div>` : ""}
+               <button type="button" id="btn-copy-vault-salt" class="btn btn-secondary btn-sm u-mt-xs">Copiar seal_salt_hex</button>
+             </div>`
+          : ""
+      }
       <div class="pqc-seal" style="margin-top:0.4rem;">
         <div class="mono">evidence_sha256: ${escapeHtml(receipt.evidence_sha256)}</div>
         <div class="mono">receipt_sha256: ${escapeHtml(receipt.receipt_sha256)}</div>
+        ${receipt.territory_commitment ? `<div class="mono">territory_commitment: ${escapeHtml(receipt.territory_commitment)}</div>` : ""}
+        <div class="mono">protective_mode: ${escapeHtml(String(Boolean(receipt.protective_mode)))} | blinded: ${escapeHtml(String(Boolean(receipt.blinded)))}</div>
         <div class="mono">ledger_seq #${escapeHtml(receipt.ledger_seq)}: ${escapeHtml(receipt.ledger_entry_hash)}</div>
         <div class="mono">sealing_pubkey_hex: ${escapeHtml(shortHash(receipt.sealing_pubkey_hex))}</div>
         <div class="mono">server_key_fingerprint: ${escapeHtml(receipt.server_public_key?.key_fingerprint_sha256 || "—")}</div>
@@ -219,6 +259,13 @@ async function handleVaultSealSubmit(ev) {
       </div>
     `;
 
+    $("#btn-copy-vault-salt")?.addEventListener("click", () =>
+      copyTextWithFeedback(
+        receipt.seal_salt_hex || "",
+        "seal_salt_hex copiado! Guarde em local seguro fora do servidor.",
+        "Copie manualmente o seal_salt_hex exibido."
+      )
+    );
     $("#btn-download-vault-receipt")?.addEventListener("click", () => {
       downloadVaultReceiptJson(receipt);
       showToast("Recibo PQC (.json) baixado. Guarde-o junto com o arquivo original.");
@@ -324,6 +371,13 @@ export function bindVaultEvents() {
       await handleVaultFileSelected(file || null);
     });
   }
+
+  $("#vault-category")?.addEventListener("change", (ev) => {
+    const protChk = $("#vault-protective-mode");
+    if (protChk && ev.target.value === "integridade_assedio") {
+      protChk.checked = true;
+    }
+  });
 
   $("#btn-vault-copy-hash")?.addEventListener("click", async () => {
     if (!selectedEvidenceHash) return;

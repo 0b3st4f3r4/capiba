@@ -27,6 +27,7 @@ pub use queries::{
     get_signal_detail_handler, issue_dossier_handler, list_signals_handler,
     signal_dispatch_pack_handler, similar_signals_handler,
 };
+pub(crate) use queries::find_sumula227_suppressed_ids_by_ids;
 pub use submit::{
     add_authority_handler, corroborate_handler, create_signal_handler, me_too_handler,
     preview_routing_handler,
@@ -64,6 +65,44 @@ pub(super) async fn verify_mediated_entity_ed25519(
         ))
         .into());
     }
+    let pk_raw = challenge
+        .body_pk
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| header_str(headers, "x-capiba-org-pubkey"))
+        .or_else(|| header_str(headers, "x-capiba-pubkey"))
+        .ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Chave pública Ed25519 da entidade mediadora ausente."),
+        })?;
+    let pk_norm = pk_raw.trim().to_ascii_lowercase();
+    let nonce_val = challenge
+        .nonce
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Nonce obrigatório (x-capiba-nonce) para ação mediada."),
+        })?;
+    let eff_sig = challenge
+        .sig_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| header_str(headers, "x-capiba-org-signature"))
+        .or_else(|| header_str(headers, "x-capiba-signature"))
+        .ok_or_else(|| StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura Ed25519 da entidade mediadora ausente."),
+        })?;
+    if !verify_ed25519_strict_hex(&pk_norm, challenge.canonical_msg, &eff_sig) {
+        return Err(StoreError::Auth {
+            status: 401,
+            message: String::from("Assinatura Ed25519 da entidade mediadora inválida."),
+        }
+        .into());
+    }
     let profile = state
         .oltp
         .get_mediated_entity_profile(clean_id)
@@ -89,50 +128,12 @@ pub(super) async fn verify_mediated_entity_ed25519(
         }
         .into());
     }
-    let pk_raw = challenge
-        .body_pk
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| header_str(headers, "x-capiba-org-pubkey"))
-        .or_else(|| header_str(headers, "x-capiba-pubkey"))
-        .ok_or_else(|| StoreError::Auth {
-            status: 401,
-            message: String::from("Chave pública Ed25519 da entidade mediadora ausente."),
-        })?;
-    let pk_norm = pk_raw.trim().to_ascii_lowercase();
     if !profile.pubkeys_hex.iter().any(|k| k == &pk_norm) {
         return Err(StoreError::Auth {
             status: 403,
             message: format!(
                 "Chave pública informada não corresponde à chave Ed25519 registrada de '{clean_id}'."
             ),
-        }
-        .into());
-    }
-    let nonce_val = challenge
-        .nonce
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| StoreError::Auth {
-            status: 401,
-            message: String::from("Nonce obrigatório (x-capiba-nonce) para ação mediada."),
-        })?;
-    let eff_sig = challenge
-        .sig_hex
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| header_str(headers, "x-capiba-org-signature"))
-        .or_else(|| header_str(headers, "x-capiba-signature"))
-        .ok_or_else(|| StoreError::Auth {
-            status: 401,
-            message: String::from("Assinatura Ed25519 da entidade mediadora ausente."),
-        })?;
-    if !verify_ed25519_strict_hex(&pk_norm, challenge.canonical_msg, &eff_sig) {
-        return Err(StoreError::Auth {
-            status: 401,
-            message: String::from("Assinatura Ed25519 da entidade mediadora inválida."),
         }
         .into());
     }

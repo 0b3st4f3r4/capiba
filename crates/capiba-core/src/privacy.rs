@@ -177,12 +177,75 @@ impl PrivacyViolation {
     }
 }
 
+fn collect_digit_groups_with_seps(
+    bytes: &[u8],
+    start: usize,
+    allow_spaces: bool,
+    allow_dots_slashes: bool,
+) -> Option<(usize, Vec<usize>, bool)> {
+    let mut j = start;
+    let mut groups: Vec<usize> = Vec::new();
+    let mut cur_digits = 0usize;
+    let mut has_non_space_sep = false;
+
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b.is_ascii_digit() {
+            cur_digits += 1;
+            j += 1;
+        } else {
+            let is_dot_slash = allow_dots_slashes && matches!(b, b'.' | b'-' | b'/');
+            let is_dash = !allow_dots_slashes && b == b'-';
+            let is_space = allow_spaces && b == b' ';
+            if (is_dot_slash || is_dash || is_space)
+                && cur_digits > 0
+                && j + 1 < bytes.len()
+                && bytes[j + 1].is_ascii_digit()
+            {
+                if !is_space {
+                    has_non_space_sep = true;
+                }
+                groups.push(cur_digits);
+                cur_digits = 0;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if cur_digits > 0 {
+        groups.push(cur_digits);
+    }
+    if groups.is_empty() {
+        None
+    } else {
+        Some((j, groups, has_non_space_sep))
+    }
+}
+
 fn contains_cpf_pattern(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i].is_ascii_digit() {
-            let start = i;
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            if prev_ok && let Some((end_idx, groups, _)) = collect_digit_groups_with_seps(bytes, i, true, true) {
+                let total_digits: usize = groups.iter().sum();
+                let next_ok = end_idx == bytes.len() || !bytes[end_idx].is_ascii_digit();
+                if total_digits == 11
+                    && next_ok
+                    && (groups.as_slice() == [11]
+                        || groups.as_slice() == [3, 3, 3, 2]
+                        || groups.as_slice() == [9, 2])
+                {
+                    return true;
+                }
+                // Handle space-separated CPF followed by another number (e.g. "123 456 789 00 100")
+                if groups.len() >= 4 && groups[..4] == [3, 3, 3, 2] {
+                    return true;
+                }
+            }
+            // Also check dot/dash-only span (without spaces) for legacy CPF formats
             let mut digit_cnt = 0;
             let mut j = i;
             while j < bytes.len() {
@@ -196,12 +259,11 @@ fn contains_cpf_pattern(text: &str) -> bool {
                     break;
                 }
             }
-            let prev_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
             let next_ok = j == bytes.len() || !bytes[j].is_ascii_digit();
             if digit_cnt == 11 && prev_ok && next_ok {
                 return true;
             }
-            i = j;
+            i = j.max(i + 1);
         } else {
             i += 1;
         }
@@ -211,7 +273,7 @@ fn contains_cpf_pattern(text: &str) -> bool {
 
 fn contains_email_pattern(text: &str) -> bool {
     for token in text.split_whitespace() {
-        let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '.');
+        let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
         if let Some((local, domain)) = trimmed.split_once('@')
             && !local.is_empty()
             && domain.contains('.')
@@ -219,7 +281,11 @@ fn contains_email_pattern(text: &str) -> bool {
             && !domain.ends_with('.')
         {
             let parts: Vec<&str> = domain.split('.').collect();
-            if parts.last().is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())) {
+            if !parts.iter().any(|p| p.is_empty())
+                && parts
+                    .last()
+                    .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+            {
                 return true;
             }
         }
@@ -227,33 +293,71 @@ fn contains_email_pattern(text: &str) -> bool {
     false
 }
 
+fn is_valid_phone_group_shape(groups: &[usize], has_sep: bool, has_paren_or_plus: bool) -> bool {
+    let total_digits: usize = groups.iter().sum();
+    match total_digits {
+        // 8-9 digits without DDD: only match canonical phone groupings 4-4 or 5-4 with separator
+        // (excludes ISO dates [4, 2, 2] and Brazilian CEPs [5, 3]).
+        8 => has_sep && groups == [4, 4],
+        9 => has_sep && groups == [5, 4],
+        // 10 digits with DDD: e.g. (81) 3333-4444 -> [2, 4, 4], 81 33334444 -> [2, 8], 8133334444 -> [10]
+        10 => matches!(groups, [10] | [2, 8] | [2, 4, 4]),
+        // 11 digits with DDD: e.g. (81) 99999-8888 -> [2, 5, 4], 081 3333-4444 -> [3, 4, 4], 81 999998888 -> [2, 9]
+        // Excludes raw 11 digits [11] (CPF) and CPF [3, 3, 3, 2].
+        11 => (has_sep || has_paren_or_plus) && matches!(groups, [2, 9] | [2, 5, 4] | [3, 4, 4]),
+        // 12-13 digits (+55 / 0+DDD): e.g. +55 81 99999-8888 -> [2, 2, 5, 4], 081 99999-8888 -> [3, 5, 4]
+        12 => matches!(
+            groups,
+            [12] | [2, 10] | [2, 2, 8] | [2, 2, 4, 4] | [3, 5, 4] | [3, 9]
+        ),
+        13 => matches!(groups, [13] | [2, 11] | [2, 2, 9] | [2, 2, 5, 4]),
+        _ => false,
+    }
+}
+
 fn contains_phone_pattern(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i].is_ascii_digit() || bytes[i] == b'(' || bytes[i] == b'+' {
-            let mut digit_cnt = 0;
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            if !prev_ok {
+                i += 1;
+                continue;
+            }
+            let mut groups: Vec<usize> = Vec::new();
+            let mut cur_digits = 0usize;
             let mut has_sep = false;
+            let mut has_paren_or_plus = bytes[i] == b'(' || bytes[i] == b'+';
             let mut j = i;
             while j < bytes.len() {
                 let b = bytes[j];
                 if b.is_ascii_digit() {
-                    digit_cnt += 1;
+                    cur_digits += 1;
                     j += 1;
-                } else if matches!(b, b'(' | b')' | b'-' | b' ' | b'+') && j > i {
+                } else if matches!(b, b'(' | b')' | b'-' | b' ' | b'+') {
                     if matches!(b, b'(' | b')' | b'-' | b'+') {
                         has_sep = true;
+                    }
+                    if matches!(b, b'(' | b')' | b'+') {
+                        has_paren_or_plus = true;
+                    }
+                    if b == b' ' {
+                        has_sep = true;
+                    }
+                    if cur_digits > 0 {
+                        groups.push(cur_digits);
+                        cur_digits = 0;
                     }
                     j += 1;
                 } else {
                     break;
                 }
             }
-            // Brazilian phone number: 8-9 digits with separator or 10-13 digits with area code/+55
-            if (digit_cnt == 8 || digit_cnt == 9) && has_sep {
-                return true;
+            if cur_digits > 0 {
+                groups.push(cur_digits);
             }
-            if (10..=13).contains(&digit_cnt) && (has_sep || digit_cnt != 11) {
+            if is_valid_phone_group_shape(&groups, has_sep, has_paren_or_plus) {
                 return true;
             }
             i = j.max(i + 1);
@@ -642,5 +746,47 @@ mod tests {
         assert!(requires_small_cell_suppression_for_level(Some(4_999), 10, Some("municipality")));
         assert!(requires_small_cell_suppression_for_level(Some(5_000), 4, Some("municipality")));
         assert!(!requires_small_cell_suppression_for_level(Some(5_000), 5, Some("municipality")));
+    }
+
+    #[test]
+    fn email_trailing_punctuation_and_spaced_cpf_block_while_iso_dates_and_ceps_pass() {
+        assert!(
+            sanitize_signal_text("Enviar resposta para maria@gov.br. Sobre posto de saúde.")
+                .is_err(),
+            "trailing period after email must still block"
+        );
+        assert!(
+            sanitize_signal_text("Contato em (maria@gov.br), urgente.").is_err(),
+            "punctuation-wrapped email must block"
+        );
+        assert!(
+            sanitize_signal_text("Meu documento é 123 456 789 00 no cadastro local.")
+                .is_err(),
+            "space-separated CPF must block"
+        );
+        assert!(
+            sanitize_signal_text("CPF 123 456 789 00 e 20 unidades sem médico.")
+                .is_err(),
+            "space-separated CPF followed by another number must block"
+        );
+        assert!(
+            sanitize_signal_text(
+                "Desde 2025-04-12 falta água na unidade próxima ao CEP 50740-000."
+            )
+            .is_ok(),
+            "ISO dates and CEPs must not trigger phone false positives"
+        );
+        assert!(
+            sanitize_signal_text(
+                "Em 2025-04-12 10 escolas da rede ficaram sem merenda no CEP 50740-000 20 dias."
+            )
+            .is_ok(),
+            "ISO dates and CEPs adjacent to counts must not trigger false positives"
+        );
+        assert!(
+            sanitize_signal_text("Ligar para +55 81 99999-8888 ou 3333-4444 na escola.")
+                .is_err(),
+            "real Brazilian phone patterns must remain blocked"
+        );
     }
 }

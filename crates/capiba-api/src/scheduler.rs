@@ -13,6 +13,9 @@ use capiba_core::sha256::sha256_hex;
 use capiba_etl::lakehouse_sync::{default_lakehouse_dir, sync_lakehouse_from_db};
 use capiba_federation::LockFreeMetrics;
 use capiba_stoch::crdt::StoreCarryQueue;
+use capiba_store::algedonia_repo::OverdueReviewSweepOut;
+#[cfg(feature = "sqlite")]
+use capiba_store::algedonia_repo::sweep_expired_protective_embargoes;
 use capiba_store::env_file::EnvSource;
 use capiba_store::error::{StoreError, StoreResult};
 use capiba_store::federation_sync_repo::FederationOutboxEvent;
@@ -21,7 +24,7 @@ use capiba_store::ledger_repo::{create_signed_checkpoint, latest_checkpoint, ver
 use capiba_store::ledger_repo::{LedgerCheckpointOut, utc_now_iso};
 use capiba_store::ports::CivicOltpStore;
 use capiba_store::pqc::{HybridKeypair, HybridSignatureEnvelope};
-use capiba_store::sql_db::CivicSqlDb;
+use capiba_store::sql_db::{CivicSqlDb, SqlParam};
 #[cfg(feature = "sqlite")]
 use capiba_store::sqlite_adapter::SqliteCivicStore;
 use serde::{Deserialize, Serialize};
@@ -36,8 +39,10 @@ use crate::state::FederationRuntime;
 use crate::sync::{DtnRetryTracker, run_s2_sync_cycle_with_client_and_retries};
 
 pub const DEFAULT_MERKLE_ANCHOR_PATH: &str = "data/merkle_anchors.jsonl";
+pub const DEFAULT_SIGNAL_SWEEP_INTERVAL_SECS: u64 = 300;
 const PG_SCHEDULER_ETL_LOCK_KEY: i64 = 824_197_632_001;
 const PG_SCHEDULER_MERKLE_LOCK_KEY: i64 = 824_197_632_002;
+const PG_SCHEDULER_SIGNAL_SWEEP_LOCK_KEY: i64 = 824_197_632_003;
 
 #[derive(Clone, Debug)]
 pub struct SchedulerConfig {
@@ -47,6 +52,7 @@ pub struct SchedulerConfig {
     pub merkle_anchor_path: PathBuf,
     pub backup_dir: Option<PathBuf>,
     pub s2_sync_interval_secs: u64,
+    pub signal_sweep_interval_secs: u64,
     pub static_data_dir: PathBuf,
 }
 
@@ -65,6 +71,7 @@ impl SchedulerConfig {
             merkle_anchor_path: PathBuf::from(DEFAULT_MERKLE_ANCHOR_PATH),
             backup_dir: None,
             s2_sync_interval_secs: 0,
+            signal_sweep_interval_secs: DEFAULT_SIGNAL_SWEEP_INTERVAL_SECS,
             static_data_dir: PathBuf::from("data/static"),
         }
     }
@@ -85,6 +92,10 @@ impl SchedulerConfig {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         let s2_sync_interval_secs = env.get_u64("CAPIBA_S2_SYNC_INTERVAL_SECS", 0);
+        let signal_sweep_interval_secs = env.get_u64(
+            "CAPIBA_SIGNAL_SWEEP_INTERVAL_SECS",
+            DEFAULT_SIGNAL_SWEEP_INTERVAL_SECS,
+        );
         let static_data_dir = env
             .get("CAPIBA_STATIC_DATA_DIR")
             .map(PathBuf::from)
@@ -97,6 +108,7 @@ impl SchedulerConfig {
             merkle_anchor_path,
             backup_dir,
             s2_sync_interval_secs,
+            signal_sweep_interval_secs,
             static_data_dir,
         }
     }
@@ -736,10 +748,181 @@ pub fn spawn_background_jobs_with_store_and_shutdown(
 
     if let Some(ctx) = fed_ctx {
         spawn_solar_poll_job(&ctx, &mut handles, shutdown.clone());
-        spawn_frost_orchestrator_job_with_store(oltp, &ctx, &mut handles, shutdown);
+        spawn_frost_orchestrator_job_with_store(oltp.clone(), &ctx, &mut handles, shutdown.clone());
+    }
+
+    if cfg.signal_sweep_interval_secs > 0 {
+        let db_sweep = db.clone();
+        let oltp_sweep = Arc::clone(&oltp);
+        let interval_secs = cfg.signal_sweep_interval_secs;
+        let mut job_shutdown = shutdown;
+        tracing::info!(
+            interval_secs,
+            backend = oltp_sweep.backend_kind().as_str(),
+            "Agendador de varredura de revisão vencida e embargo 168h habilitado"
+        );
+        handles.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                if *job_shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    changed = job_shutdown.changed() => {
+                        if changed.is_err() || *job_shutdown.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                let db_tick = db_sweep.clone();
+                let oltp_tick = Arc::clone(&oltp_sweep);
+                match db_sweep
+                    .try_with_advisory_lock_async(PG_SCHEDULER_SIGNAL_SWEEP_LOCK_KEY, || async move {
+                        let (overdue, embargo) =
+                            run_signal_sweeps_once(&db_tick, oltp_tick.as_ref(), 50).await?;
+                        if overdue.swept_count > 0 || embargo.swept_count > 0 {
+                            tracing::info!(
+                                overdue_reviews_escalated = overdue.swept_count,
+                                embargoes_168h_escalated = embargo.swept_count,
+                                "Varredura periódica de sinais vencidos e embargos 168h concluída"
+                            );
+                        }
+                        Ok(())
+                    })
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::debug!("Varredura periódica ignorada nesta réplica (lock advisory mantido por outro pod)");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Erro na varredura periódica de revisão vencida / embargo 168h");
+                    }
+                }
+            }
+        }));
     }
 
     handles
+}
+
+async fn sweep_expired_protective_embargoes_db(
+    db: &CivicSqlDb,
+    limit: usize,
+) -> StoreResult<OverdueReviewSweepOut> {
+    if !db.is_postgres() {
+        #[cfg(feature = "sqlite")]
+        {
+            let db_clone = db.clone();
+            return tokio::task::spawn_blocking(move || {
+                db_clone.with_sqlite_conn(|conn| sweep_expired_protective_embargoes(conn, None, limit))
+            })
+            .await
+            .map_err(|e| StoreError::BadRequest(format!("Erro ao escalonar embargos 168h: {e}")))?;
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            return Err(StoreError::BadRequest(String::from(
+                "Backend SQLite indisponível sem a feature 'sqlite'.",
+            )));
+        }
+    }
+    let db_clone = db.clone();
+    let lim = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
+    tokio::task::spawn_blocking(move || {
+        let now_str = utc_now_iso();
+        let rows = db_clone.query_rows(
+            "SELECT id, current_escalation_stage, primary_authority_unit_id, trust_tier
+             FROM algedonic_signals
+             WHERE embargo_status = 'embargoed_pending_guarantor'
+               AND protective_embargo_until IS NOT NULL
+               AND protective_embargo_until <= ?1
+               AND trust_tier NOT IN ('resolved_confirmed', 'retracted')
+             ORDER BY protective_embargo_until ASC LIMIT ?2",
+            &[SqlParam::from(now_str.as_str()), SqlParam::from(lim)],
+        )?;
+        let mut escalated_signal_ids = Vec::with_capacity(rows.len());
+        for r in rows {
+            let sid: String = r.get_string(0)?;
+            let current_stage: i64 = r.get_i64(1)?;
+            let primary_auth_id: String = r.get_string(2)?;
+            let current_tier: String = r.get_string(3)?;
+            let next_stage = (current_stage + 1).clamp(2, 4);
+            let next_tier = match current_tier.as_str() {
+                "corroborated" | "alert_ready" | "dispatched" | "response_under_review" | "reopened" => {
+                    "escalated"
+                }
+                other => other,
+            };
+            let ev_id = uuid::Uuid::new_v4().to_string();
+            let summary = "Embargo protetivo de 168h expirado sem despacho de garantidor; escalonamento automático protegido para esfera de controle.";
+            db_clone.in_transaction(|tx| {
+                tx.execute(
+                    "UPDATE signal_authority_targets
+                     SET status = CASE WHEN status = 'scheduled' THEN 'active' ELSE status END,
+                         updated_at = ?1
+                     WHERE signal_id = ?2 AND activation_stage <= ?3",
+                    &[
+                        SqlParam::from(now_str.as_str()),
+                        SqlParam::from(sid.as_str()),
+                        SqlParam::from(next_stage),
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO authority_events (
+                        id, signal_id, authority_unit_id, community_org_id,
+                        event_kind, stage, summary, evidence_hash, verified_by_authority, created_at
+                     ) VALUES (?1, ?2, ?3, NULL, 'escalated', ?4, ?5, NULL, 0, ?6)",
+                    &[
+                        SqlParam::from(ev_id.as_str()),
+                        SqlParam::from(sid.as_str()),
+                        SqlParam::from(primary_auth_id.as_str()),
+                        SqlParam::from(next_stage),
+                        SqlParam::from(summary),
+                        SqlParam::from(now_str.as_str()),
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE algedonic_signals
+                     SET embargo_status = 'auto_escalated_168h',
+                         current_escalation_stage = ?1,
+                         trust_tier = ?2,
+                         updated_at = ?3
+                     WHERE id = ?4 AND embargo_status = 'embargoed_pending_guarantor'",
+                    &[
+                        SqlParam::from(next_stage),
+                        SqlParam::from(next_tier),
+                        SqlParam::from(now_str.as_str()),
+                        SqlParam::from(sid.as_str()),
+                    ],
+                )?;
+                Ok(())
+            })?;
+            escalated_signal_ids.push(sid);
+        }
+        Ok(OverdueReviewSweepOut {
+            swept_count: escalated_signal_ids.len(),
+            escalated_signal_ids,
+        })
+    })
+    .await
+    .map_err(|e| StoreError::BadRequest(format!("Erro ao escalonar embargos 168h (PG): {e}")))?
+}
+
+/// Runs one pass of both `sweep_overdue_response_reviews` (15d SLA in `response_under_review`)
+/// and automatic `168h` protective embargo escalation (`auto_escalated_168h`).
+pub async fn run_signal_sweeps_once(
+    db: &CivicSqlDb,
+    oltp: &dyn CivicOltpStore,
+    limit: usize,
+) -> StoreResult<(OverdueReviewSweepOut, OverdueReviewSweepOut)> {
+    let overdue = oltp.sweep_overdue_response_reviews(None, limit, None).await?;
+    let embargo = sweep_expired_protective_embargoes_db(db, limit).await?;
+    Ok((overdue, embargo))
 }
 
 /// Starts internal periodic jobs + S2 synchronizer + active FROST orchestrator and
@@ -1072,5 +1255,134 @@ pub fn checkpoint_wal_on_shutdown(db_path: &Path) {
             error = %e,
             "Não foi possível abrir SQLite para checkpoint WAL no shutdown"
         ),
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+    use capiba_core::sha256::sha256_hex;
+    use capiba_store::algedonia_repo::{
+        SubmitSignalInput, corroborate_signal, get_signal_detail, record_authority_response,
+        submit_signal,
+    };
+
+    #[tokio::test]
+    async fn run_signal_sweeps_once_escalates_overdue_reviews_and_168h_embargoes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "capiba_sched_sweep_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let db_path = tmp.join("sched.db");
+        let db = CivicSqlDb::open_sqlite(&db_path).expect("open");
+        db.init_schema().expect("init");
+
+        let (review_sid, embargo_sid) = db
+            .with_sqlite_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT OR IGNORE INTO policy_domains (code, popular_label, loa_function_code, loa_subfunction_codes, pilot_priority, description) VALUES
+                        ('educacao', 'Educação', '12', '361', 1, 'Educação');
+                     INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+                        ('br', NULL, 'country', 'Brasil', '2026-01-01T00:00:00Z'),
+                        ('br-pe', 'br', 'state', 'Pernambuco', '2026-01-01T00:00:00Z'),
+                        ('br-pe-rec', 'br-pe', 'municipality', 'Recife', '2026-01-01T00:00:00Z');
+                     INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, active, can_receive_direct_dispatch, sla_days, created_at) VALUES
+                        ('au-pref', 'Prefeitura Recife', 'executive', 'executive_head', 'municipal', 1, 1, 15, '2026-01-01T00:00:00Z'),
+                        ('tce-pe', 'TCE-PE', 'audit_and_control', 'audit_court', 'state', 1, 1, 15, '2026-01-01T00:00:00Z');
+                     INSERT INTO authority_territories (authority_unit_id, territory_id) VALUES
+                        ('au-pref', 'br-pe-rec'), ('tce-pe', 'br-pe');
+                     INSERT INTO competence_routing_rules (id, policy_domain_code, demand_nature, federative_sphere, target_unit_kind, target_scope_level, authority_unit_id, raci_role, activation_stage, include_top_k_legislators, notes) VALUES
+                        ('r1', 'educacao', 'service_or_infrastructure_gap', 'municipal', 'executive_head', 'municipal', 'au-pref', 'primary_executor', 1, 0, 'Exec'),
+                        ('r2', 'educacao', 'service_or_infrastructure_gap', 'state', 'audit_court', 'state', 'tce-pe', 'audit_control', 2, 0, 'TCE');
+                     INSERT INTO community_orgs (id, name, territory_id, org_type, verification_status, created_at) VALUES
+                        ('osc-1', 'OSC Um', 'br-pe-rec', 'osc', 'verified', '2026-01-01T00:00:00Z');",
+                )?;
+
+                let s_rev = submit_signal(
+                    conn,
+                    &SubmitSignalInput {
+                        territory_id: String::from("br-pe-rec"),
+                        summary: String::from("Falta de transporte escolar na zona rural."),
+                        severity: 3,
+                        reporter_pseudonym_hash: String::from("rep-sched-rev"),
+                        policy_domain_code: Some(String::from("educacao")),
+                        demand_nature: String::from("service_or_infrastructure_gap"),
+                        location_verification_status: String::from("not_provided"),
+                        ..Default::default()
+                    },
+                    None,
+                )?;
+                corroborate_signal(
+                    conn,
+                    &s_rev.signal_id,
+                    "community_org",
+                    "osc-1-sched",
+                    Some("osc-1"),
+                    None,
+                    None,
+                )?;
+                record_authority_response(
+                    conn,
+                    &s_rev.signal_id,
+                    "au-pref",
+                    "Transporte escolar retomado conforme contrato.",
+                    Some(&sha256_hex(b"sched-ev-1")),
+                    true,
+                )?;
+                conn.execute(
+                    "UPDATE algedonic_signals SET sla_due_at = '2020-01-01T00:00:00+00:00' WHERE id = ?1",
+                    [&s_rev.signal_id],
+                )?;
+
+                let s_emb = submit_signal(
+                    conn,
+                    &SubmitSignalInput {
+                        territory_id: String::from("br-pe-rec"),
+                        summary: String::from("Coação armada contra conselheiros na escola."),
+                        severity: 4,
+                        reporter_pseudonym_hash: String::from("rep-sched-emb"),
+                        policy_domain_code: Some(String::from("educacao")),
+                        demand_nature: String::from("service_or_infrastructure_gap"),
+                        location_verification_status: String::from("not_provided"),
+                        protective_mode: true,
+                        ..Default::default()
+                    },
+                    None,
+                )?;
+                conn.execute(
+                    "UPDATE algedonic_signals SET protective_embargo_until = '2020-01-01T00:00:00+00:00' WHERE id = ?1",
+                    [&s_emb.signal_id],
+                )?;
+
+                Ok((s_rev.signal_id, s_emb.signal_id))
+            })
+            .expect("seed");
+
+        let oltp = SqliteCivicStore::new(db_path.clone(), false);
+        let (overdue, embargo) = run_signal_sweeps_once(&db, &oltp, 50)
+            .await
+            .expect("run sweeps");
+        assert_eq!(overdue.swept_count, 1);
+        assert_eq!(overdue.escalated_signal_ids, vec![review_sid.clone()]);
+        assert_eq!(embargo.swept_count, 1);
+        assert_eq!(embargo.escalated_signal_ids, vec![embargo_sid.clone()]);
+
+        db.with_sqlite_conn(|conn| {
+            assert_eq!(get_signal_detail(conn, &review_sid)?.signal.trust_tier, "escalated");
+            assert_eq!(
+                get_signal_detail(conn, &embargo_sid)?.signal.embargo_status,
+                "auto_escalated_168h"
+            );
+            Ok(())
+        })
+        .expect("verify db");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
