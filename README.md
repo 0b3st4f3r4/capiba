@@ -48,7 +48,7 @@ flowchart LR
     LAKE["capiba-lakehouse<br/>Bronze CAS Local/S3 · Iceberg/Parquet · PMTiles · CSR SHA-256 · Vetorial"]
     FED["capiba-federation<br/>FROST t-of-n · HyParView · redb L24 · Watchdog Solar"]
     API["capiba-api (Axum 0.8)<br/>16 grupos de rotas (+ privacy.rs) · CSP/HSTS/mTLS · IA Harness"]
-    PWA["PWA Zero-Build (web/)<br/>33 módulos ES · Jornadas · 27 UFs · Offline DTN · capiba_wasm.wasm"]
+    PWA["PWA Zero-Build (web/)<br/>34 módulos ES · Fauna Cívica · 27 UFs · Offline DTN · capiba_wasm.wasm"]
 
     PUB --> ETL --> OLTP
     ETL --> LAKE
@@ -122,10 +122,10 @@ capiba/
 │   └── identity_schema_postgres.sql     # Paridade PostgreSQL 16+ (cofre LGPD)
 ├── web/                                 # PWA mobile-first zero-build (ES Modules nativos + WASM + CSP estrita)
 │   ├── css/                             # 01-tokens.css .. 05-a11y-utilities.css + uf-themes.css (27 UFs)
-│   ├── js/                              # 33 módulos ES (state, api, territory, city-wiki, regional-voice, glossary, methodology, reputation, signals, capital, curation, vault, federation, wasm-verifier, omnibox, ...)
+│   ├── js/                              # 34 módulos ES (state, api, territory, city-wiki, regional-voice, glossary, fauna, methodology, reputation, signals, capital, curation, vault, federation, wasm-verifier, omnibox, ...)
 │   ├── assets/hero/                     # Banco curado WebP das capitais e paisagens exclusivas por município/bioma (manifest.json)
 │   ├── wasm/capiba_wasm.wasm            # Binário WASM compilado do verificador cliente
-│   └── index.html, app.js, runtime-config.json, offline-queue.js, sw.js (capiba-shell-v72)
+│   └── index.html, app.js, runtime-config.json, offline-queue.js, sw.js (capiba-shell-v73)
 ├── deploy/                              # Caddyfiles (padrão/canary/mTLS), entrypoint.sh, litestream*.yml, helm/capiba/ (RollingUpdate/PDB/ServiceMonitor/HPA), k3s/, tofu/magalu-cloud/, vps-br/
 ├── formal/lean/                         # Provas formais Lean 4 (CapibaSpec: 11 módulos + CheckAxioms.lean)
 ├── data/                                # Banco nacional local (capiba_brasil.db), malhas GeoJSON, merkle_anchors.jsonl (gitignored)
@@ -236,4 +236,4 @@ O Capiba opera como um **Comuns de Contrapoder Cívico** (*Civic Counterpower Co
 | **[Operação, Hardening e Deploy](docs/operacao-e-deploy.md)** | SREs e mantenedores de nós | VPS BR + Docker + Caddy + S3, OpenTofu Magalu Cloud, Helm/k3s, Canary/mTLS e Postgres 16+. |
 | **[Constituição e Modelo de Negócio](docs/constituicao-e-modelo-de-negocio.md)** | Governança, jurídico e conselhos | 4 Cláusulas Pétreas, B2Counterpower, tripartição de poderes e licença híbrida. |
 | **[Validação Participativa Onda 2](docs/validacao-participativa-onda2.md)** | Pesquisa de campo, UX e conselhos | Amostragem estratificada (`N >= 60`, 5 macrorregiões, `n >= 30` baixa escolaridade), *Stop-the-Line*, fallback localizado e auditoria ética (`FieldProtocolSafetyAudit`). |
-| **[Frontend PWA (`web/`)](web/README.md)** | Devs frontend e a11y | Estrutura CSS modular (Cobogó Solar), 27 temas UF, Voz Regional, Glossário, 33 módulos ES, `capiba_wasm.wasm`, offline DTN e `sw.js` (`capiba-shell-v72`). |
+| **[Frontend PWA (`web/`)](web/README.md)** | Devs frontend e a11y | Estrutura CSS modular (Cobogó Solar), 27 temas UF, Voz Regional, Glossário, Fauna Cívica Regional, 34 módulos ES, `capiba_wasm.wasm`, offline DTN (Boto sem login) e `sw.js` (`capiba-shell-v73`). |

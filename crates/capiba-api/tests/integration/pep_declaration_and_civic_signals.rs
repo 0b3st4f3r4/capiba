@@ -537,3 +537,435 @@ async fn pep_declaration_validation_zero_pii_and_anonymous_civic_indicators_e2e(
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn carcara_opt_in_boto_dtn_presigned_quorum_and_sumula_227_e2e() {
+    let tmp = std::env::temp_dir().join(format!("capiba_api_carcara_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("public.db");
+    let static_dir = tmp.join("static");
+    let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+
+    run_offline_fixture(&db_path, &static_dir).expect("fixture");
+
+    let state = AppState::new(
+        db_path.clone(),
+        static_dir,
+        web_dir,
+        String::from("carcara-e2e-salt"),
+        "carcara-e2e-seed",
+    )
+    .expect("state");
+    let app = create_router(state);
+
+    // Helper to register citizens in Ibura (Recife)
+    let cpfs = [
+        ("52998224725", "Carcara Um"),
+        ("11144477735", "Vizinha Dois"),
+        ("12345678909", "Carcara Tres"),
+        ("98765432100", "Morador Quatro"),
+    ];
+    let mut tokens = Vec::new();
+    for (cpf, name) in cpfs {
+        let (st, reg) = send(
+            &app,
+            Method::POST,
+            "/api/auth/register",
+            None,
+            Some(json!({
+                "cpf": cpf,
+                "password": "SenhaForte#123",
+                "display_name": name,
+                "housing_status": "fixed_residence",
+                "cep": "51220-000",
+                "address_street": "Rua Ibura, 50",
+                "address_neighborhood": "Ibura",
+                "territory_id": "br-pe-recife-ibura"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "register {name} failed: {reg}");
+        assert_eq!(reg["citizen"]["carcara_enabled"], false);
+        tokens.push(reg["access_token"].as_str().unwrap().to_owned());
+    }
+    let carcara_tok = &tokens[0];
+    let citizen2_tok = &tokens[1];
+    let carcara3_tok = &tokens[2];
+    let citizen4_tok = &tokens[3];
+
+    // 1. Fail-closed: submitting carcara_collected BEFORE opt-in -> 403
+    let (st, res) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(carcara_tok),
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "policy_domain_code": "saude",
+            "severity": 2,
+            "summary": "Posto sem curativos ha uma semana, afetando moradores da rua.",
+            "carcara_collected": true,
+            "carcara_verbal_consent": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 before opt-in: {res}");
+
+    // 2. Fail-closed: opt-in WITHOUT explicit Termo Carcara acceptance -> 422
+    let (st, res) = send(
+        &app,
+        Method::PATCH,
+        "/api/auth/me",
+        Some(carcara_tok),
+        Some(json!({
+            "carcara_enabled": true,
+            "carcara_term_version": "carcara-v1-2026"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "expected 422 without term accept: {res}");
+
+    // 3. Valid Carcara opt-in for actor 0 and actor 2
+    for tok in [carcara_tok, carcara3_tok] {
+        let (st, me) = send(
+            &app,
+            Method::PATCH,
+            "/api/auth/me",
+            Some(tok),
+            Some(json!({
+                "carcara_enabled": true,
+                "carcara_term_version": "carcara-v1-2026",
+                "carcara_term_accepted": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "carcara opt-in failed: {me}");
+        assert_eq!(me["carcara_enabled"], true);
+        assert_eq!(me["carcara"]["enabled"], true);
+        assert_eq!(me["carcara"]["term_version"], "carcara-v1-2026");
+        assert!(me["carcara"]["accepted_at"].is_string());
+    }
+
+    // 4. Fail-closed: carcara_collected without verbal consent -> 400
+    let (st, res) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(carcara_tok),
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "policy_domain_code": "saude",
+            "severity": 2,
+            "summary": "Falta de remedios basicos na UBS da comunidade.",
+            "carcara_collected": true,
+            "carcara_verbal_consent": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 without verbal consent: {res}");
+
+    // 5. Boto DTN flow: Carcara issues ephemeral pass (binds actor_carcara_enabled=true) and pre-signs;
+    //    unauthenticated Boto submits without Bearer token!
+    let sk = SigningKey::from_bytes(&[71u8; 32]);
+    let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let (st, pass_resp) = send(
+        &app,
+        Method::POST,
+        "/api/auth/eligibility-pass",
+        Some(carcara_tok),
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "ephemeral_pubkey_hex": pk_hex
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "issue pass failed: {pass_resp}");
+    let pass = pass_resp["pass"].clone();
+    assert_eq!(pass["actor_carcara_enabled"], true);
+
+    let summary = "Falta agua encanada na parte alta do Ibura ha quatro dias, afetando varias familias.";
+    let nonce = "boto-dtn-carcara-nonce-001";
+    let canonical = format!(
+        "capiba:signal:v1|br-pe-recife-ibura|{nonce}|{}|carcara=1|consent=1",
+        sha256_hex(summary.as_bytes())
+    );
+    let sig_hex = hex::encode(sk.sign(canonical.as_bytes()).to_bytes());
+
+    // 5a. Tampering attack: Boto strips `carcara_collected: false` -> MUST fail with 401!
+    let (st, tamper_res) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        None,
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "policy_domain_code": "infraestrutura_saneamento_habitacao",
+            "severity": 2,
+            "summary": summary,
+            "carcara_collected": false,
+            "eligibility_pass": pass,
+            "nonce": nonce,
+            "signature_hex": sig_hex
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "tampered Boto packet must be 401: {tamper_res}");
+
+    // 5b. Legitimate unauthenticated Boto delivers the pre-signed Carcara bundle -> 201 CREATED
+    let (st, receipt) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        None,
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "policy_domain_code": "infraestrutura_saneamento_habitacao",
+            "severity": 2,
+            "summary": summary,
+            "carcara_collected": true,
+            "carcara_verbal_consent": true,
+            "eligibility_pass": pass,
+            "nonce": nonce,
+            "signature_hex": sig_hex
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "Boto pre-signed Carcara submit failed: {receipt}");
+    assert_eq!(receipt["trust_tier"], "carcara_collected");
+    assert_eq!(receipt["carcara_collected"], true);
+    assert_eq!(receipt["carcara_verbal_consent"], true);
+    assert!(receipt["protocol_code"].as_str().unwrap_or("").starts_with("CAP-"));
+    let signal_id = receipt["signal_id"].as_str().unwrap().to_owned();
+
+    // 6. Anti-Sybil: original Carcara CANNOT self-corroborate (409 Conflict)
+    let (st, self_corr) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{signal_id}/me-too"),
+        Some(carcara_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "self-corroboration must fail: {self_corr}");
+
+    // 7. Quorum progression: 1st and 2nd distinct actors keep `carcara_collected`; 3rd promotes to `corroborated`!
+    let (st, corr1) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{signal_id}/me-too"),
+        Some(citizen2_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "corr1 failed: {corr1}");
+    assert_eq!(corr1["trust_tier"], "carcara_collected");
+
+    let (st, corr2) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{signal_id}/me-too"),
+        Some(carcara3_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "corr2 failed: {corr2}");
+    assert_eq!(corr2["trust_tier"], "carcara_collected");
+
+    let (st, corr3) = send(
+        &app,
+        Method::POST,
+        &format!("/api/signals/{signal_id}/me-too"),
+        Some(citizen4_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "corr3 failed: {corr3}");
+    assert_eq!(corr3["trust_tier"], "corroborated");
+    assert_eq!(corr3["carcara_collected"], true);
+
+    // 8. Sumula 227 STJ: Carcara targeting a public_contract stays suppressed pre-quorum
+    let (st, contract_sig) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(carcara_tok),
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "policy_domain_code": "orcamento_integridade_administracao",
+            "severity": 3,
+            "summary": "Obra contratada paralisada sem placa de execucao no bairro.",
+            "target_subject_kind": "public_contract",
+            "contractor_cnpj": "12345678000195",
+            "carcara_collected": true,
+            "carcara_verbal_consent": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "contract carcara submit failed: {contract_sig}");
+    assert_eq!(contract_sig["trust_tier"], "carcara_collected");
+    let contract_sig_id = contract_sig["signal_id"].as_str().unwrap();
+
+    let (st, list_json) = send(
+        &app,
+        Method::GET,
+        "/api/signals?territory_id=br-pe-recife-ibura&trust_tier=carcara_collected",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let list_arr = list_json.as_array().expect("signals array");
+    assert!(
+        list_arr.iter().all(|s| s["id"] != contract_sig_id),
+        "Sumula 227 must completely suppress pre-quorum Carcara contract signal from public listing: {list_json}"
+    );
+
+    // 8b. Non-contract carcara_collected signal IS discoverable in /api/signals/similar for neighbor corroboration,
+    //     while pre-quorum public_contract carcara_collected stays hidden there too!
+    let (st, open_carcara_sig) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(carcara_tok),
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "policy_domain_code": "saude",
+            "severity": 2,
+            "summary": "Falta insulina na farmacia do posto de saude do Ibura.",
+            "carcara_collected": true,
+            "carcara_verbal_consent": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "open carcara submit failed: {open_carcara_sig}");
+    let open_carcara_id = open_carcara_sig["signal_id"].as_str().unwrap();
+
+    let (st, similar_json) = send(
+        &app,
+        Method::GET,
+        "/api/signals/similar?territory_id=br-pe-recife-ibura",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "similar failed: {similar_json}");
+    let sim_arr = similar_json.as_array().expect("similar array");
+    assert!(
+        sim_arr.iter().any(|s| s["id"] == open_carcara_id),
+        "non-contract carcara_collected signal must be discoverable in /api/signals/similar: {similar_json}"
+    );
+    assert!(
+        sim_arr.iter().all(|s| s["id"] != contract_sig_id),
+        "pre-quorum contract carcara_collected signal must stay suppressed in /api/signals/similar: {similar_json}"
+    );
+
+    // 9. Revoking Carcara opt-in blocks subsequent Carcara submissions (403)
+    //    AND rejects a non-Carcara pass without burning the nonce.
+    let (st, revoked_me) = send(
+        &app,
+        Method::PATCH,
+        "/api/auth/me",
+        Some(carcara_tok),
+        Some(json!({ "carcara_enabled": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "revoke failed: {revoked_me}");
+    assert_eq!(revoked_me["carcara_enabled"], false);
+    assert!(revoked_me["carcara"]["revoked_at"].is_string());
+
+    let sk_rev = SigningKey::from_bytes(&[73u8; 32]);
+    let pk_rev_hex = hex::encode(sk_rev.verifying_key().to_bytes());
+    let (st, non_carcara_pass_resp) = send(
+        &app,
+        Method::POST,
+        "/api/auth/eligibility-pass",
+        Some(carcara_tok),
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "ephemeral_pubkey_hex": pk_rev_hex
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let non_carcara_pass = non_carcara_pass_resp["pass"].clone();
+    assert_ne!(non_carcara_pass["actor_carcara_enabled"], true);
+
+    let reused_nonce = "non-burned-nonce-001";
+    let norm_summary = "Falta iluminacao publica na praca principal do bairro ha uma semana.";
+    let carcara_msg = format!(
+        "capiba:signal:v1|br-pe-recife-ibura|{reused_nonce}|{}|carcara=1|consent=1",
+        sha256_hex(norm_summary.as_bytes())
+    );
+    let (st, rejected_pass_res) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        None,
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "policy_domain_code": "infraestrutura_saneamento_habitacao",
+            "severity": 2,
+            "summary": norm_summary,
+            "carcara_collected": true,
+            "carcara_verbal_consent": true,
+            "eligibility_pass": non_carcara_pass,
+            "nonce": reused_nonce,
+            "signature_hex": hex::encode(sk_rev.sign(carcara_msg.as_bytes()).to_bytes())
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "non-carcara pass must return 403 before consuming nonce: {rejected_pass_res}"
+    );
+    // Same nonce MUST still work for a valid non-Carcara submission!
+    let normal_msg = format!(
+        "capiba:signal:v1|br-pe-recife-ibura|{reused_nonce}|{}",
+        sha256_hex(norm_summary.as_bytes())
+    );
+    let (st, valid_normal_res) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        None,
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "policy_domain_code": "infraestrutura_saneamento_habitacao",
+            "severity": 2,
+            "summary": norm_summary,
+            "eligibility_pass": non_carcara_pass,
+            "nonce": reused_nonce,
+            "signature_hex": hex::encode(sk_rev.sign(normal_msg.as_bytes()).to_bytes())
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "nonce must not have been burned by rejected 403 Carcara request: {valid_normal_res}"
+    );
+
+    let (st, blocked_after_revoke) = send(
+        &app,
+        Method::POST,
+        "/api/signals",
+        Some(carcara_tok),
+        Some(json!({
+            "territory_id": "br-pe-recife-ibura",
+            "policy_domain_code": "saude",
+            "severity": 2,
+            "summary": "Tentativa apos revogacao do termo Carcara.",
+            "carcara_collected": true,
+            "carcara_verbal_consent": true
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "must block Carcara submit after opt-out: {blocked_after_revoke}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

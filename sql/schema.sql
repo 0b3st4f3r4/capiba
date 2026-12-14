@@ -331,11 +331,14 @@ CREATE TABLE IF NOT EXISTS algedonic_signals (
     ),
     reporter_pseudonym_hash TEXT NOT NULL,
     reporter_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (reporter_pep_declared IN (0, 1)),
+    carcara_collected INTEGER NOT NULL DEFAULT 0 CHECK (carcara_collected IN (0, 1)),
+    carcara_verbal_consent INTEGER NOT NULL DEFAULT 0 CHECK (carcara_verbal_consent IN (0, 1)),
     author_corroborate_nullifier TEXT,
     author_attest_nullifier TEXT,
     trust_tier TEXT NOT NULL DEFAULT 'logged' CHECK (
         trust_tier IN (
             'logged',
+            'carcara_collected',
             'flagged_anomaly',
             'mediated_institutional',
             'corroborated',

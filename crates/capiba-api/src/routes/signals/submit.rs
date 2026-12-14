@@ -229,6 +229,8 @@ pub async fn create_signal_handler(
                         author_corroborate_nullifier: None,
                         author_attest_nullifier: None,
                         protective_mode: body.protective_mode,
+                        carcara_collected: false,
+                        carcara_verbal_consent: false,
                     },
                     mediated_entity_id: profile.entity_id.clone(),
                     mediated_entity_kind: profile.entity_kind.clone(),
@@ -260,84 +262,136 @@ pub async fn create_signal_handler(
         return Ok((StatusCode::CREATED, Json(receipt)));
     }
 
-    let (pseudonym, author_account_id, reporter_pep_declared) = if let Some(ref pass) =
-        body.eligibility_pass
-    {
-        let nonce_str = nonce.as_deref().unwrap_or("");
-        let msg = format!(
-            "capiba:signal:v1|{}|{}|{}",
-            body.territory_id,
-            nonce_str,
-            sha256_hex(body.summary.as_bytes())
-        );
-        let ephem_pk = verify_and_consume_ephemeral_pass_async(
-            &state,
-            pass,
-            &body.territory_id,
-            nonce.as_deref(),
-            sig_hex.as_deref(),
-            "signal",
-            msg.as_bytes(),
-        )
-        .await?;
-        let sealed = pass
-            .author_handle_sealed
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| StoreError::Auth {
-                status: 401,
-                message: String::from("Passe territorial sem selo criptográfico de autoria."),
-            })?;
-        let acc_id = state.keypair.unseal_account_handle_with_pepper(
-            state.nullifier_pepper(),
-            sealed,
-            &body.territory_id,
-            &ephem_pk,
-        );
-        let must_unseal = verify_territorial_eligibility_pass_with_public_key(
-            &state.keypair.public_key_info(),
-            pass,
-        ) || state.nullifier_pepper().is_some();
-        if must_unseal && acc_id.is_none() {
-            return Err(StoreError::Auth {
-                status: 401,
-                message: String::from("Selo criptográfico de autoria do passe territorial inválido."),
+    if body.carcara_collected && !body.carcara_verbal_consent {
+        return Err(StoreError::BadRequest(String::from(
+            "Coleta Carcará exige confirmação explícita de consentimento verbal da pessoa relatante, sem dados pessoais identificáveis (LGPD/ECA).",
+        ))
+        .into());
+    }
+
+    let (pseudonym, author_account_id, reporter_pep_declared, actor_carcara_enabled) =
+        if let Some(ref pass) = body.eligibility_pass {
+            if body.carcara_collected && !pass.actor_carcara_enabled {
+                return Err(StoreError::Auth {
+                    status: 403,
+                    message: String::from(
+                        "Ative o modo Carcará (Coletor Comunitário) no seu cadastro aceitando o Termo Carcará (consentimento verbal + LGPD/ECA) antes de coletar relatos de pessoas não cadastradas.",
+                    ),
+                }
+                .into());
             }
-            .into());
-        }
-        (
-            sha256_hex(format!("{}:{}", ephem_pk, body.territory_id).as_bytes()),
-            acc_id,
-            pass.actor_pep_declared,
-        )
-    } else {
-        let citizen = require_citizen_async(&state, token.as_deref()).await?;
-        let pep_declared = citizen.is_publicly_exposed();
-        let id_store = state.require_identity_store()?;
-        let elig = id_store
-            .check_territory_eligibility(&citizen, &body.territory_id)
-            .await?;
-        if !elig.allowed {
-            let detail = if loc_ver.status.as_code() == "gps_outside_target" {
-                format!("{} ({})", elig.reason, loc_ver.detail)
+            let nonce_str = nonce.as_deref().unwrap_or("");
+            let msg = if body.carcara_collected {
+                format!(
+                    "capiba:signal:v1|{}|{}|{}|carcara=1|consent={}",
+                    body.territory_id,
+                    nonce_str,
+                    sha256_hex(body.summary.as_bytes()),
+                    if body.carcara_verbal_consent { "1" } else { "0" }
+                )
             } else {
-                elig.reason
+                format!(
+                    "capiba:signal:v1|{}|{}|{}",
+                    body.territory_id,
+                    nonce_str,
+                    sha256_hex(body.summary.as_bytes())
+                )
             };
-            return Err(StoreError::TerritoryNotEligible {
-                detail,
-                home_territory_id: citizen.home_territory_id,
-                home_rpa_id: citizen.home_rpa_id,
-                target_territory_id: body.territory_id,
+            let ephem_pk = verify_and_consume_ephemeral_pass_async(
+                &state,
+                pass,
+                &body.territory_id,
+                nonce.as_deref(),
+                sig_hex.as_deref(),
+                "signal",
+                msg.as_bytes(),
+            )
+            .await?;
+            let sealed = pass
+                .author_handle_sealed
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| StoreError::Auth {
+                    status: 401,
+                    message: String::from("Passe territorial sem selo criptográfico de autoria."),
+                })?;
+            let acc_id = state.keypair.unseal_account_handle_with_pepper(
+                state.nullifier_pepper(),
+                sealed,
+                &body.territory_id,
+                &ephem_pk,
+            );
+            let must_unseal = verify_territorial_eligibility_pass_with_public_key(
+                &state.keypair.public_key_info(),
+                pass,
+            ) || state.nullifier_pepper().is_some();
+            if must_unseal && acc_id.is_none() {
+                return Err(StoreError::Auth {
+                    status: 401,
+                    message: String::from(
+                        "Selo criptográfico de autoria do passe territorial inválido.",
+                    ),
+                }
+                .into());
+            }
+            (
+                sha256_hex(format!("{}:{}", ephem_pk, body.territory_id).as_bytes()),
+                acc_id,
+                pass.actor_pep_declared,
+                pass.actor_carcara_enabled,
+            )
+        } else {
+            let citizen = require_citizen_async(&state, token.as_deref()).await?;
+            let pep_declared = citizen.is_publicly_exposed();
+            let carcara_enabled = citizen.carcara_enabled;
+            let id_store = state.require_identity_store()?;
+            let elig = id_store
+                .check_territory_eligibility(&citizen, &body.territory_id)
+                .await?;
+            if !elig.allowed {
+                let detail = if loc_ver.status.as_code() == "gps_outside_target" {
+                    format!("{} ({})", elig.reason, loc_ver.detail)
+                } else {
+                    elig.reason
+                };
+                return Err(StoreError::TerritoryNotEligible {
+                    detail,
+                    home_territory_id: citizen.home_territory_id,
+                    home_rpa_id: citizen.home_rpa_id,
+                    target_territory_id: body.territory_id,
+                }
+                .into());
+            }
+            (
+                pseudonymize_actor(
+                    &format!("acct:{}", citizen.id),
+                    &body.territory_id,
+                    &state.salt,
+                ),
+                Some(citizen.id),
+                pep_declared,
+                carcara_enabled,
+            )
+        };
+
+    if body.carcara_collected {
+        if !actor_carcara_enabled {
+            return Err(StoreError::Auth {
+                status: 403,
+                message: String::from(
+                    "Ative o modo Carcará (Coletor Comunitário) no seu cadastro aceitando o Termo Carcará (consentimento verbal + LGPD/ECA) antes de coletar relatos de pessoas não cadastradas.",
+                ),
             }
             .into());
         }
-        (
-            pseudonymize_actor(&format!("acct:{}", citizen.id), &body.territory_id, &state.salt),
-            Some(citizen.id),
-            pep_declared,
-        )
-    };
+        if !body.carcara_verbal_consent {
+            return Err(StoreError::BadRequest(String::from(
+                "Coleta Carcará exige confirmação explícita de consentimento verbal da pessoa relatante, sem dados pessoais identificáveis (LGPD/ECA).",
+            ))
+            .into());
+        }
+    }
 
     let signal_id = Uuid::new_v4().to_string();
     let subject_scope = contract_subject_nullifier_scope(
@@ -383,6 +437,8 @@ pub async fn create_signal_handler(
         author_corroborate_nullifier,
         author_attest_nullifier,
         protective_mode: body.protective_mode,
+        carcara_collected: body.carcara_collected,
+        carcara_verbal_consent: body.carcara_collected && body.carcara_verbal_consent,
     };
     let subject_input = ContractSubjectTargetInput {
         target_subject_kind: body.target_subject_kind,

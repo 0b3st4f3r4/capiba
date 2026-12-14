@@ -31,6 +31,8 @@ export function setAuthSession(citizen) {
   renderAuthHeader();
   renderAuthDrawerState();
   renderSignalAuthBar();
+  nav.refreshCarcaraUi?.();
+  nav.refreshOfflineQueueBar?.();
 }
 
 export function renderAuthHeader() {
@@ -111,6 +113,9 @@ export function renderAuthDrawerState() {
   const pepBadge = c.is_pep_or_public_agent
     ? `<span class="badge badge-gold">${escapeHtml(c.public_exposure_status_label || c.public_exposure_status)}</span>`
     : `<span class="badge badge-muted">Sem vínculo PEP declarado</span>`;
+  const carcaraBadge = c.carcara_enabled
+    ? `<span class="badge badge-primary">Coleta Comunitária (Carcará) ativa</span>`
+    : "";
   const pepSummaryParts = [
     c.public_exposure_relationship_label,
     c.public_exposure_role,
@@ -128,6 +133,7 @@ export function renderAuthDrawerState() {
             ${twoFaBadge}
             ${govBrBadge}
             ${pepBadge}
+            ${carcaraBadge}
             ${quotaPill ? `<span class="badge ${quota && !quota.allowed_now ? "badge-gold" : "badge-muted"}">${escapeHtml(quotaPill)}</span>` : ""}
           </div>
         </div>
@@ -362,6 +368,19 @@ export function syncEditProfileForm() {
   }
   updatePepFieldsVisibility("edit");
 
+  const carcaraChk = $("#edit-carcara-enabled");
+  const carcaraTermChk = $("#edit-carcara-term-accepted");
+  const carcaraTermWrap = $("#edit-carcara-term-wrap");
+  if (carcaraChk) {
+    carcaraChk.checked = Boolean(c.carcara_enabled);
+  }
+  if (carcaraTermChk) {
+    carcaraTermChk.checked = Boolean(c.carcara_enabled);
+  }
+  if (carcaraTermWrap) {
+    carcaraTermWrap.hidden = !Boolean(c.carcara_enabled);
+  }
+
   const quota = c.profile_update_quota;
   const banner = $("#profile-update-quota-banner");
   const saveBtn = $("#btn-save-profile");
@@ -408,6 +427,11 @@ export function openAuthDrawer(mode = "login", preselectStayTerritoryId = "") {
   } else {
     renderAuthDrawerState();
     toggleLoggedInAuthTab(mode === "stay" || mode === "stays" ? "stays" : "profile");
+    if (mode === "carcara") {
+      const carcaraChk = $("#edit-carcara-enabled");
+      carcaraChk?.scrollIntoView({ behavior: "smooth", block: "center" });
+      carcaraChk?.focus();
+    }
     if (preselectStayTerritoryId && $("#stay-territory")) {
       $("#stay-territory").value = preselectStayTerritoryId;
     }
@@ -830,6 +854,23 @@ export async function handleUpdateProfileSubmit(ev) {
       public_exposure_org: pepFields.public_exposure_org ?? "",
       public_exposure_relationship: pepFields.public_exposure_relationship ?? ""
     };
+    const carcaraChk = $("#edit-carcara-enabled");
+    const carcaraTermChk = $("#edit-carcara-term-accepted");
+    if (carcaraChk) {
+      const wantCarcara = Boolean(carcaraChk.checked);
+      if (wantCarcara !== Boolean(state.citizen.carcara_enabled)) {
+        if (wantCarcara && !carcaraTermChk?.checked) {
+          throw new Error(
+            "Para ativar o modo Carcará (Coletor Comunitário), marque a caixa de aceite do Termo Carcará (consentimento verbal + LGPD/ECA)."
+          );
+        }
+        body.carcara_enabled = wantCarcara;
+        if (wantCarcara) {
+          body.carcara_term_version = "carcara-v1-2026";
+          body.carcara_term_accepted = true;
+        }
+      }
+    }
     if (newPassword) {
       body.current_password = currentPassword;
       body.new_password = newPassword;
@@ -1188,6 +1229,13 @@ export function bindAuthEvents() {
     updatePepFieldsVisibility("govbr-complete")
   );
   $("#edit-pep-status")?.addEventListener("change", () => updatePepFieldsVisibility("edit"));
+  $("#edit-carcara-enabled")?.addEventListener("change", (ev) => {
+    const enabled = Boolean(ev.target?.checked);
+    const wrap = $("#edit-carcara-term-wrap");
+    const termChk = $("#edit-carcara-term-accepted");
+    if (wrap) wrap.hidden = !enabled;
+    if (!enabled && termChk) termChk.checked = false;
+  });
   $("#edit-email")?.addEventListener("input", () => {
     const chk = $("#edit-two-factor-email");
     if (chk) {

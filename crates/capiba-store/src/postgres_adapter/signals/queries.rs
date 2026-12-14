@@ -107,8 +107,7 @@ pub(crate) async fn pg_list_signals_page_filtered<C: GenericClient + Sync>(
         "SELECT s.id, s.target_subject_kind, s.trust_tier, s.created_at,
                 s.contract_id, s.concession_id, s.facility_id
          FROM algedonic_signals s{where_sql}
-           {} s.target_subject_kind IN ('public_contract', 'concession_operator')
-           AND s.trust_tier IN ('logged', 'flagged_anomaly')",
+           {} s.target_subject_kind IN ('public_contract', 'concession_operator')",
         if clauses.is_empty() { " WHERE" } else { " AND" }
     );
     let base_params: Vec<&(dyn ToSql + Sync)> = slots

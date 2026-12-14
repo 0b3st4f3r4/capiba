@@ -158,12 +158,21 @@
                     <button type="button" id="journey-btn-osc" class="journey-pill" data-journey="osc" aria-pressed="false">OSC / Conselho</button>
                     <button type="button" id="journey-btn-fork" class="journey-pill" data-journey="fork" aria-pressed="false">Auditor / Fork Pacífico</button>
                   </div>
-                  <button type="button" id="journey-glossary-link" class="journey-glossary-btn" data-glossary-term="piso-leontief">Entender no Glossário</button>
+                  <div class="btn-row u-mt-0">
+                    <button type="button" id="btn-open-fauna-from-journey" class="journey-glossary-btn">Fauna Cívica (5 papéis)</button>
+                    <button type="button" id="journey-glossary-link" class="journey-glossary-btn" data-glossary-term="piso-leontief">Entender no Glossário</button>
+                  </div>
                 </div>
                 <p id="civic-journey-hint" class="civic-journey-hint" aria-live="polite">Acompanhe sua vizinhança em 3 frentes simples (Vida, Memória e Governo) e envie relatos protegidos pela LGPD mesmo sem internet.</p>
               </section>
 
               <div class="service-dock-quick-row">
+                <button type="button" id="header-fauna-btn" class="service-dock-quick-btn">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
+                  </svg>
+                  <span>Fauna Cívica (5 papéis)</span>
+                </button>
                 <button type="button" id="service-dock-omnibox-btn" class="service-dock-quick-btn">
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
@@ -1000,6 +1009,21 @@
                 <p id="signal-pii-hint" class="domain-validation-hint invalid" hidden role="status"></p>
               </div>
 
+              <fieldset id="signal-carcara-fieldset" class="carcara-form-box">
+                <legend>Coleta Comunitária — Carcará (para pessoa não cadastrada)</legend>
+                <label class="auth-checkbox-row" for="signal-carcara-mode">
+                  <input type="checkbox" id="signal-carcara-mode" name="carcara_collected">
+                  <span><strong>Coletar em nome de pessoa não cadastrada (Carcará · Coletor Comunitário):</strong> registra o relato na camada <code>carcara_collected</code> (1 Carcará não fecha quórum sozinho nem dribla a Súmula 227 STJ) com protocolo CAP compartilhável</span>
+                </label>
+                <div id="signal-carcara-consent-wrap" class="carcara-consent-wrap" hidden>
+                  <label class="auth-checkbox-row" for="signal-carcara-verbal-consent">
+                    <input type="checkbox" id="signal-carcara-verbal-consent" name="carcara_verbal_consent">
+                    <span>Declaro que obtive <strong>consentimento verbal</strong> da pessoa relatante, que <strong>não incluí nome, CPF, telefone ou caso individual de menor (LGPD/ECA)</strong> e que entregarei o protocolo CAP para acompanhamento.</span>
+                  </label>
+                  <div id="signal-carcara-optin-notice" class="carcara-optin-notice" hidden role="status" aria-live="polite"></div>
+                </div>
+              </fieldset>
+
               <div class="field">
                 <label class="auth-checkbox-row" for="signal-protective-mode">
                   <input type="checkbox" id="signal-protective-mode" name="protective_mode">
@@ -1174,6 +1198,8 @@
               <select id="filter-tier">
                 <option value="">Todas as camadas</option>
                 <option value="logged">Registrado (logged)</option>
+                <option value="carcara_collected">Coletado por Carcará (aguarda confirmação)</option>
+                <option value="mediated_institutional">Mediado por entidade</option>
                 <option value="flagged_anomaly">Anomalia / Burst</option>
                 <option value="corroborated">Corroborado</option>
                 <option value="alert_ready">Pronto p/ Alerta</option>
@@ -2182,6 +2208,24 @@ OPENAI_API_KEY="sk-..."
                 </div>
               </div>
             </div>
+            <div class="field field-span-2">
+              <fieldset class="carcara-optin-box">
+                <legend>Coleta Comunitária — Carcará (opt-in opcional)</legend>
+                <p class="field-hint u-m-0">
+                  Permite registrar relatos coletivos em nome de pessoas sem cadastro ou sem celular na sua região base ou estadia temporária. Sem pontuação, medalhas ou ranking (Cláusula Pétrea II).
+                </p>
+                <label class="auth-checkbox-row" for="edit-carcara-enabled">
+                  <input type="checkbox" id="edit-carcara-enabled" name="carcara_enabled">
+                  <span><strong>Ativar modo Carcará (Coletor Comunitário)</strong> nesta conta</span>
+                </label>
+                <div id="edit-carcara-term-wrap" class="carcara-term-wrap" hidden>
+                  <label class="auth-checkbox-row" for="edit-carcara-term-accepted">
+                    <input type="checkbox" id="edit-carcara-term-accepted" name="carcara_term_accepted">
+                    <span><strong>Aceito o Termo Carcará (v1-2026):</strong> comprometo-me a pedir consentimento verbal claro, nunca registrar nome/CPF/telefone ou caso individual de menor (LGPD/ECA — casos individuais vão ao Disque 100 / 190) e entregar o protocolo CAP à pessoa relatante.</span>
+                  </label>
+                </div>
+              </fieldset>
+            </div>
             <div class="field">
               <label for="edit-current-password">Senha atual (só se alterar senha)</label>
               <input type="password" id="edit-current-password" autocomplete="current-password" placeholder="Necessária para trocar a senha">
@@ -2241,6 +2285,22 @@ OPENAI_API_KEY="sk-..."
           <button type="button" id="btn-auth-panic-wipe" class="btn btn-danger btn-sm">Limpeza de Pânico (Apagar Tudo)</button>
         </div>
       </div>
+    </div>
+  </dialog>
+
+  <!-- FAUNA CIVICA REGIONAL CATALOG DIALOG (5 MACROREGIONS · ZERO GAMIFICATION) -->
+  <dialog id="fauna-catalog-dialog" class="modal-dialog-native" aria-labelledby="fauna-catalog-title">
+    <div class="modal-panel modal-panel-wide">
+      <div class="item-head u-mb-sm">
+        <div>
+          <h2 id="fauna-catalog-title" class="card-title u-m-0">Fauna Cívica Regional do Capiba (5 Macrorregiões)</h2>
+          <p id="fauna-catalog-subtitle" class="card-subtitle u-mt-xs u-mb-0">
+            Funções práticas do controle social por macrorregião — sem pontuação, medalhas ou ranking (Cláusula Pétrea II).
+          </p>
+        </div>
+        <button type="button" id="btn-close-fauna-catalog" class="btn btn-secondary btn-sm">Fechar</button>
+      </div>
+      <div id="fauna-catalog-body"></div>
     </div>
   </dialog>
 

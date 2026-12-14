@@ -110,7 +110,7 @@ pub fn ensure_valid_transition(
                     "Transição inválida: escalonamento recusado no estado '{current_tier}'."
                 )));
             }
-            if matches!(current_tier, "logged" | "mediated_institutional") {
+            if matches!(current_tier, "logged" | "carcara_collected" | "mediated_institutional") {
                 if !vital_halt {
                     return Err(StoreError::Conflict(format!(
                         "Transição inválida: escalonamento recusado no estado '{current_tier}' sem parada algedônica vital."
@@ -217,6 +217,10 @@ pub struct SignalReceiptOut {
     pub created_at: String,
     #[serde(default)]
     pub reporter_pep_declared: bool,
+    #[serde(default)]
+    pub carcara_collected: bool,
+    #[serde(default)]
+    pub carcara_verbal_consent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub burst_review_kind: Option<String>,
 }
@@ -246,6 +250,10 @@ pub struct SignalSummaryOut {
     pub org_corroborations: i64,
     #[serde(default)]
     pub reporter_pep_declared: bool,
+    #[serde(default)]
+    pub carcara_collected: bool,
+    #[serde(default)]
+    pub carcara_verbal_consent: bool,
     #[serde(default)]
     pub pep_corroborations: i64,
     #[serde(default)]
@@ -350,6 +358,8 @@ pub struct SubmitSignalInput {
     pub author_corroborate_nullifier: Option<String>,
     pub author_attest_nullifier: Option<String>,
     pub protective_mode: bool,
+    pub carcara_collected: bool,
+    pub carcara_verbal_consent: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -632,7 +642,8 @@ SELECT
               WHERE sca.signal_id = s.id AND sca.actor_pep_declared = 1), 0) AS pep_attestations,
     s.embargo_status, s.protective_embargo_until,
     s.target_subject_kind, s.contract_id, s.contractor_id,
-    s.contractor_cnpj, s.cnpj_root_8, s.concession_id
+    s.contractor_cnpj, s.cnpj_root_8, s.concession_id,
+    s.carcara_collected, s.carcara_verbal_consent
 FROM algedonic_signals s
 LEFT JOIN territories t ON t.id = s.territory_id
 LEFT JOIN authority_units au ON au.id = s.primary_authority_unit_id";
@@ -665,6 +676,8 @@ pub fn row_to_signal_summary(r: &Row<'_>) -> rusqlite::Result<SignalSummaryOut> 
         citizen_corroborations: r.get(18)?,
         org_corroborations: r.get(19)?,
         reporter_pep_declared: r.get::<_, i64>(23)? != 0,
+        carcara_collected: r.get::<_, Option<i64>>(34)?.unwrap_or(0) != 0,
+        carcara_verbal_consent: r.get::<_, Option<i64>>(35)?.unwrap_or(0) != 0,
         pep_corroborations: r.get(24)?,
         pep_attestations: r.get(25)?,
         embargo_status: r
@@ -753,7 +766,7 @@ pub(super) fn classify_burst_anomaly(
                 COALESCE(SUM(CASE WHEN reporter_pseudonym_hash = ?4 THEN 1 ELSE 0 END), 0)
              FROM algedonic_signals
              WHERE territory_id = ?1
-               AND trust_tier IN ('logged', 'flagged_anomaly')
+               AND trust_tier IN ('logged', 'carcara_collected', 'flagged_anomaly')
                AND created_at >= ?3",
             params![
                 territory_id,
@@ -815,6 +828,11 @@ pub fn submit_signal_with_target(
     let input = &full_input.base;
     let clean_summary = sanitize_signal_text(&input.summary)?;
 
+    if input.carcara_collected && !input.carcara_verbal_consent {
+        return Err(StoreError::BadRequest(String::from(
+            "Coleta Carcará exige declaração de consentimento verbal da pessoa relatante, sem dados pessoais identificáveis (LGPD/ECA).",
+        )));
+    }
     if !(1..=5).contains(&input.severity) {
         return Err(StoreError::BadRequest(String::from(
             "severity deve estar entre 1 e 5.",
@@ -956,6 +974,8 @@ pub fn submit_signal_with_target(
     let burst_review_kind = burst_kind.as_str().map(String::from);
     let trust_tier = if burst_kind != BurstAnomalyKind::None {
         "flagged_anomaly"
+    } else if input.carcara_collected {
+        capiba_core::CARCARA_TRUST_TIER
     } else {
         "logged"
     };
@@ -1020,12 +1040,13 @@ pub fn submit_signal_with_target(
             primary_authority_unit_id, current_escalation_stage,
             severity, summary, external_protocol_channel, external_protocol_code,
             location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
+            carcara_collected, carcara_verbal_consent,
             author_corroborate_nullifier, author_attest_nullifier, trust_tier,
             algedonic_score_x100, embargo_status, protective_embargo_until,
             target_subject_kind, contract_id, contractor_id, contractor_cnpj,
             cnpj_root_8, concession_id,
             created_at, updated_at, sla_due_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)",
         params![
             signal_id,
             protocol_code,
@@ -1042,6 +1063,8 @@ pub fn submit_signal_with_target(
             input.location_verification_status,
             input.reporter_pseudonym_hash,
             i64::from(input.reporter_pep_declared),
+            i64::from(input.carcara_collected),
+            i64::from(input.carcara_verbal_consent),
             author_corr_nullifier,
             author_att_nullifier,
             trust_tier,
@@ -1115,6 +1138,8 @@ pub fn submit_signal_with_target(
             "external_protocol_code": ext_code,
             "location_verification_status": input.location_verification_status,
             "reporter_pep_declared": input.reporter_pep_declared,
+            "carcara_collected": input.carcara_collected,
+            "carcara_verbal_consent": input.carcara_verbal_consent,
             "trust_tier": trust_tier,
             "burst_review_kind": burst_review_kind,
             "target_subject_kind": subj.target_subject_kind,
@@ -1144,6 +1169,8 @@ pub fn submit_signal_with_target(
         entry_hash: entry.entry_hash,
         created_at: entry.created_at,
         reporter_pep_declared: input.reporter_pep_declared,
+        carcara_collected: input.carcara_collected,
+        carcara_verbal_consent: input.carcara_verbal_consent,
         burst_review_kind,
     })
 }
@@ -1237,6 +1264,8 @@ pub fn corroborate_signal_full(
         signal_summary: String,
         author_corroborate_nullifier: Option<String>,
         reporter_pep_declared: bool,
+        carcara_collected: bool,
+        carcara_verbal_consent: bool,
         embargo_status: String,
         protective_embargo_until: Option<String>,
     }
@@ -1245,6 +1274,7 @@ pub fn corroborate_signal_full(
             "SELECT protocol_code, severity, trust_tier, primary_authority_unit_id,
                     current_escalation_stage, reporter_pseudonym_hash, territory_id, summary,
                     author_corroborate_nullifier, reporter_pep_declared,
+                    carcara_collected, carcara_verbal_consent,
                     embargo_status, protective_embargo_until
              FROM algedonic_signals WHERE id = ?1",
             [signal_id],
@@ -1260,8 +1290,10 @@ pub fn corroborate_signal_full(
                     signal_summary: r.get(7)?,
                     author_corroborate_nullifier: r.get(8)?,
                     reporter_pep_declared: r.get::<_, i64>(9)? != 0,
-                    embargo_status: r.get(10)?,
-                    protective_embargo_until: r.get(11)?,
+                    carcara_collected: r.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
+                    carcara_verbal_consent: r.get::<_, Option<i64>>(11)?.unwrap_or(0) != 0,
+                    embargo_status: r.get(12)?,
+                    protective_embargo_until: r.get(13)?,
                 })
             },
         )
@@ -1277,6 +1309,8 @@ pub fn corroborate_signal_full(
         signal_summary,
         author_corroborate_nullifier,
         reporter_pep_declared,
+        carcara_collected,
+        carcara_verbal_consent,
         embargo_status: cur_embargo_status,
         protective_embargo_until: cur_embargo_until,
     }) = sig
@@ -1518,6 +1552,8 @@ pub fn corroborate_signal_full(
         entry_hash: entry.entry_hash,
         created_at: entry.created_at,
         reporter_pep_declared,
+        carcara_collected,
+        carcara_verbal_consent,
         burst_review_kind: None,
     })
 }
@@ -1903,7 +1939,7 @@ fn is_sumula227_candidate_suppressed_sqlite(
             && !has_s3_div
             && matches!(
                 tier,
-                "logged" | "flagged_anomaly" | "mediated_institutional"
+                "logged" | "carcara_collected" | "flagged_anomaly" | "mediated_institutional"
             )
         {
             return Ok(true);

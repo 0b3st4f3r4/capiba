@@ -598,6 +598,11 @@ export async function loadSignalDetail(signalId, { scrollIntoViewOnMobile = fals
             ${escapeHtml(detail.territory_name || detail.territory_id)} · Macrocampo: ${escapeHtml(detail.policy_domain_code)} · Esfera: ${escapeHtml(SPHERE_LABELS[detail.federative_sphere] || detail.federative_sphere)}
           </p>
           ${detail.reporter_pep_declared ? `<div class="chip-list" style="margin-top:0.35rem;"><span class="badge badge-gold" title="Indicador anônimo de transparência (zero PII)">Autor declarou vínculo público / PEP (anônimo)</span></div>` : ""}
+          ${
+            detail.carcara_collected || detail.trust_tier === "carcara_collected"
+              ? `<div class="chip-list" style="margin-top:0.35rem;"><span class="badge badge-gold" title="Coleta comunitária com consentimento verbal declarado">Coleta Comunitária (Carcará) · consentimento verbal declarado · aguarda quórum independente</span></div>`
+              : ""
+          }
         </div>
         <span class="badge ${tierBadgeClass(detail.trust_tier)}">${escapeHtml(TIER_LABELS[detail.trust_tier] || detail.trust_tier)}</span>
       </div>

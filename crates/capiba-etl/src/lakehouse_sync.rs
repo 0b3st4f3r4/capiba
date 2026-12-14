@@ -3025,7 +3025,7 @@ pub async fn sync_lakehouse_from_db_with_embedder(
             .query_rows_async(
                 "SELECT territory_id, COUNT(*)
                  FROM algedonic_signals
-                 WHERE trust_tier NOT IN ('logged', 'flagged_anomaly', 'retracted')
+                 WHERE trust_tier NOT IN ('logged', 'carcara_collected', 'flagged_anomaly', 'retracted')
                    AND COALESCE(embargo_status, 'none') NOT IN ('embargoed_pending_guarantor', 'auto_escalated_168h')
                  GROUP BY territory_id",
                 &[],

@@ -439,3 +439,98 @@ await assert.rejects(
   /adulteração detectada/i
 );
 console.log("OK: previewDtnBundleJson contract verified");
+
+// Carcará & Boto pre-signed DTN + Fauna Cívica Onda 2 neutral fallback contracts
+const cryptoMod = await import(pathToFileURL(path.join(JS_DIR, "device-crypto.js")).href);
+const faunaMod = await import(pathToFileURL(path.join(JS_DIR, "fauna.js")).href);
+const voiceMod = await import(pathToFileURL(path.join(JS_DIR, "regional-voice.js")).href);
+
+assert.equal(faunaMod.CIVIC_FAUNA_ROLES.length, 5, "Fauna Cívica must define 5 regional roles");
+assert.deepEqual(
+  faunaMod.CIVIC_FAUNA_ROLES.map((r) => r.macroRegion).sort(),
+  ["CO", "N", "NE", "S", "SE"],
+  "Fauna Cívica must cover all 5 Brazilian macroregions"
+);
+voiceMod.applyParticipatoryFallbackState({ disabledUfs: ["PE"], disabledBiomes: [] });
+const carcaraRole = faunaMod.getFaunaRoleById("carcara");
+assert.ok(
+  faunaMod.getFaunaRoleDisplayTitle(carcaraRole, { uf: "PE" }).startsWith("Coletor Comunitário"),
+  "Onda 2 fallback must prioritize neutral Plain Language title"
+);
+voiceMod.applyParticipatoryFallbackState({ disabledUfs: [], disabledBiomes: [] });
+
+const carcaraMsg = cryptoMod.buildSignalMessage("br-pe-recife-ibura", "n1", "Falta agua.", {
+  carcaraCollected: true,
+  carcaraVerbalConsent: true
+});
+assert.ok(
+  carcaraMsg.endsWith("|carcara=1|consent=1"),
+  "Carcará canonical signal message must bind carcara=1|consent=1"
+);
+const plainMsg = cryptoMod.buildSignalMessage("br-pe-recife-ibura", "n1", "Falta agua.");
+assert.equal(plainMsg.includes("|carcara="), false, "Regular signal message must remain unchanged");
+
+await offlineQueueMod.clearPendingSignals();
+const botoSeed = {
+  territory_id: "br-pe-recife-ibura",
+  policy_domain_code: "saude",
+  severity: 4,
+  summary: "Relato Carcara pre-assinado para portador Boto.",
+  carcara_collected: true,
+  carcara_verbal_consent: true
+};
+const botoPreview = await offlineQueueMod.previewDtnBundleJson(
+  JSON.stringify([
+    {
+      payload: botoSeed,
+      signed_envelope: {
+        ephemeral_pubkey_hex: "a".repeat(64),
+        nonce: "n-boto-1",
+        signature_hex: "b".repeat(128),
+        eligibility_pass: { territory_id: "br-pe-recife-ibura", actor_carcara_enabled: true }
+      }
+    }
+  ])
+);
+assert.equal(botoPreview.signed_count, 1, "previewDtnBundleJson must count pre-signed Boto packets");
+assert.equal(botoPreview.previewItems[0].pre_signed, true);
+assert.equal(botoPreview.previewItems[0].carcara_collected, true);
+await offlineQueueMod.importDtnBundleJson(
+  JSON.stringify([
+    {
+      payload: botoSeed,
+      signed_envelope: {
+        ephemeral_pubkey_hex: "a".repeat(64),
+        nonce: "n-boto-1",
+        signature_hex: "b".repeat(128),
+        eligibility_pass: { territory_id: "br-pe-recife-ibura", actor_carcara_enabled: true }
+      }
+    }
+  ])
+);
+const qStats = await offlineQueueMod.getQueueStats();
+assert.equal(qStats.signed_ready, 1, "getQueueStats must expose signed_ready for Boto unauthenticated sync");
+assert.equal(qStats.unsigned_count, 0);
+
+// Regression guard: web/js/api.js submitSignal MUST forward carcara_collected & carcara_verbal_consent
+const apiJsSrc = fs.readFileSync(path.join(JS_DIR, "api.js"), "utf8");
+assert.ok(
+  apiJsSrc.includes('"carcara_collected"') && apiJsSrc.includes('"carcara_verbal_consent"'),
+  "web/js/api.js submitSignal must forward carcara_collected and carcara_verbal_consent"
+);
+
+// Regression guard: sanitizeOfflineSignalPayload preserves contract targets (Súmula 227) & Carcará fields
+const sanitizedCtr = offlineQueueMod.sanitizeOfflineSignalPayload({
+  territory_id: "br-pe-recife-ibura",
+  severity: 3,
+  summary: "Obra contratada atrasada.",
+  carcara_collected: true,
+  carcara_verbal_consent: true,
+  target_subject_kind: "public_contract",
+  contractor_cnpj: "12345678000195"
+});
+assert.equal(sanitizedCtr.carcara_collected, true);
+assert.equal(sanitizedCtr.carcara_verbal_consent, true);
+assert.equal(sanitizedCtr.target_subject_kind, "public_contract");
+assert.equal(sanitizedCtr.contractor_cnpj, "12345678000195");
+console.log("OK: Carcará, Boto DTN pre-signed sync & Fauna Cívica Onda 2 contracts verified");

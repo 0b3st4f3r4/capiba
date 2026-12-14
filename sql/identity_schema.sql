@@ -56,6 +56,10 @@ CREATE TABLE IF NOT EXISTS citizen_accounts (
     lgpd_consent_version TEXT NOT NULL DEFAULT 'lgpd-v1-2026',
     lgpd_consent_accepted_at TEXT,
     lgpd_consent_revoked_at TEXT,
+    carcara_enabled INTEGER NOT NULL DEFAULT 0 CHECK (carcara_enabled IN (0, 1)),
+    carcara_term_version TEXT,
+    carcara_accepted_at TEXT,
+    carcara_revoked_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

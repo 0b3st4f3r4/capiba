@@ -57,6 +57,7 @@ import {
   loadSimilarSignals,
   populateSignalFacilities,
   prefillSignalForm,
+  refreshCarcaraUi,
   refreshOfflineQueueBar
 } from "./js/signals.js";
 import { bindReputationEvents, loadReputationRankings } from "./js/reputation.js";
@@ -95,6 +96,7 @@ import { bindVaultEvents } from "./js/vault.js";
 import { bindFederationEvents, loadFederationAndLakehousePanel } from "./js/federation.js";
 import { loadCapibaWasm, verifyWasmAbiHandshake } from "./js/wasm-verifier.js";
 import { bindGlossaryEvents, initCivicJourneySelector } from "./js/glossary.js";
+import { bindFaunaEvents } from "./js/fauna.js";
 import { bindHeroEcoControls, refreshCityHeroEcoState } from "./js/city-hero-bank.js";
 import { applyRegionalMicrocopy } from "./js/regional-voice.js";
 
@@ -342,6 +344,8 @@ registerNav({
   detectDeviceLocation,
   prefillSignalForm,
   populateSignalFacilities,
+  refreshCarcaraUi,
+  refreshOfflineQueueBar,
   loadSimilarSignals,
   loadReputationRankings,
   loadSilentHighValueAuditQueue,
@@ -463,6 +467,7 @@ function bindGlobalNavigation() {
   });
   $("#header-theme-btn")?.addEventListener("click", () => toggleColorMode());
   $("#header-auth-btn")?.addEventListener("click", () => setServiceDockOpen(false));
+  $("#header-fauna-btn")?.addEventListener("click", () => setServiceDockOpen(false));
   $("#header-ledger-btn")?.addEventListener("click", () => {
     setServiceDockOpen(false);
     switchTab("curation", { subtab: "signals" });
@@ -527,7 +532,14 @@ function bindGlobalNavigation() {
   });
 
   // Close <dialog> when clicking on ::backdrop
-  ["#city-drawer", "#auth-drawer", "#onboarding-modal", "#local-install-modal", "#omnibox-dialog"].forEach((sel) => {
+  [
+    "#city-drawer",
+    "#auth-drawer",
+    "#onboarding-modal",
+    "#local-install-modal",
+    "#omnibox-dialog",
+    "#fauna-catalog-dialog"
+  ].forEach((sel) => {
     const dlg = $(sel);
     dlg?.addEventListener("click", (ev) => {
       if (ev.target === dlg) {
@@ -544,7 +556,14 @@ function bindGlobalNavigation() {
         setServiceDockOpen(false);
         if (insideMenu) $("#service-dock-toggle")?.focus();
       }
-      ["#city-drawer", "#auth-drawer", "#onboarding-modal", "#local-install-modal", "#omnibox-dialog"].forEach((sel) => {
+      [
+        "#city-drawer",
+        "#auth-drawer",
+        "#onboarding-modal",
+        "#local-install-modal",
+        "#omnibox-dialog",
+        "#fauna-catalog-dialog"
+      ].forEach((sel) => {
         const dlg = $(sel);
         if (dlg && isModalDialogOpen(dlg) && dlg.tagName !== "DIALOG") {
           closeModalDialog(dlg);
@@ -756,6 +775,7 @@ async function init() {
   bindFederationEvents();
   bindMapBrEvents();
   bindGlossaryEvents();
+  bindFaunaEvents();
   initCivicJourneySelector(switchTab);
   bindHeroEcoControls();
   updateHousingFieldsVisibility();

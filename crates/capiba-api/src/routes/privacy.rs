@@ -149,7 +149,7 @@ fn load_territory_suppression_context_db(
              )
              SELECT COUNT(*) FROM algedonic_signals a
              WHERE a.territory_id IN (SELECT id FROM sub)
-               AND a.trust_tier NOT IN ('logged', 'flagged_anomaly', 'retracted')
+               AND a.trust_tier NOT IN ('logged', 'carcara_collected', 'flagged_anomaly', 'retracted')
                AND COALESCE(a.embargo_status, 'none') NOT IN ('embargoed_pending_guarantor', 'auto_escalated_168h')",
             &[SqlParam::from(territory_id)],
         )?
@@ -375,6 +375,8 @@ mod tests {
             citizen_corroborations: 1,
             org_corroborations: 0,
             reporter_pep_declared: true,
+            carcara_collected: false,
+            carcara_verbal_consent: false,
             pep_corroborations: 2,
             pep_attestations: 1,
             embargo_status: String::from("auto_escalated_168h"),

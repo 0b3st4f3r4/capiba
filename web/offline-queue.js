@@ -61,8 +61,35 @@ export function sanitizeOfflineSignalPayload(rawPayload) {
       : null,
     external_protocol_code: src.external_protocol_code
       ? String(src.external_protocol_code).trim()
-      : null
+      : null,
+    ...(src.carcara_collected
+      ? {
+          carcara_collected: true,
+          carcara_verbal_consent: Boolean(src.carcara_verbal_consent)
+        }
+      : {}),
+    ...(src.target_subject_kind
+      ? { target_subject_kind: String(src.target_subject_kind).trim() }
+      : {}),
+    ...(src.contract_id ? { contract_id: String(src.contract_id).trim() } : {}),
+    ...(src.contractor_id ? { contractor_id: String(src.contractor_id).trim() } : {}),
+    ...(src.contractor_cnpj ? { contractor_cnpj: String(src.contractor_cnpj).trim() } : {}),
+    ...(src.cnpj_root_8 ? { cnpj_root_8: String(src.cnpj_root_8).trim() } : {}),
+    ...(src.concession_id ? { concession_id: String(src.concession_id).trim() } : {})
   };
+}
+
+export function hasValidSignedEnvelope(item) {
+  if (!item || item.envelope_expired) return false;
+  const env = item.signed_envelope;
+  return Boolean(
+    env &&
+      typeof env === "object" &&
+      String(env.ephemeral_pubkey_hex || "").trim() &&
+      String(env.nonce || "").trim() &&
+      String(env.signature_hex || "").trim() &&
+      env.eligibility_pass
+  );
 }
 
 function sanitizeSignedEnvelope(rawEnvelope) {
@@ -278,6 +305,9 @@ export async function countPendingSignals() {
 export async function getQueueStats() {
   const items = await listPendingSignals();
   const vital = items.filter((item) => isVitalSignal(item)).length;
+  const signedReady = items.filter((item) => hasValidSignedEnvelope(item)).length;
+  const expiredCount = items.filter((item) => Boolean(item?.envelope_expired)).length;
+  const unsignedCount = Math.max(0, items.length - signedReady - expiredCount);
   const utilizationPct = Math.round((items.length / MAX_QUEUE_ITEMS) * 100);
   const queuePressureLevel =
     utilizationPct >= 85 ? "critical" : utilizationPct >= 50 ? "elevated" : "nominal";
@@ -291,6 +321,9 @@ export async function getQueueStats() {
     total: items.length,
     vital,
     non_vital: items.length - vital,
+    signed_ready: signedReady,
+    unsigned_count: unsignedCount,
+    expired_count: expiredCount,
     max_items: MAX_QUEUE_ITEMS,
     occupancy_label: `${items.length}/${MAX_QUEUE_ITEMS}`,
     utilization_pct: utilizationPct,
@@ -497,6 +530,7 @@ export async function previewDtnBundleJson(rawJson) {
   return {
     total,
     valid: freshEntries.length,
+    signed_count: freshEntries.filter((entry) => hasValidSignedEnvelope(entry)).length,
     duplicates,
     invalid,
     bundle_sha256_verified,
@@ -505,7 +539,9 @@ export async function previewDtnBundleJson(rawJson) {
       territory_id: entry.payload.territory_id,
       policy_domain_code: entry.payload.policy_domain_code,
       severity: entry.payload.severity,
-      summary: entry.payload.summary.slice(0, 120)
+      summary: entry.payload.summary.slice(0, 120),
+      pre_signed: hasValidSignedEnvelope(entry),
+      carcara_collected: Boolean(entry.payload.carcara_collected)
     }))
   };
 }

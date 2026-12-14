@@ -441,6 +441,8 @@ export async function submitSignal(signalPayload = {}, options = {}) {
     "cnpj_root_8",
     "concession_id",
     "protective_mode",
+    "carcara_collected",
+    "carcara_verbal_consent",
     "eligibility_pass",
     "ephemeral_pubkey_hex",
     "nonce",

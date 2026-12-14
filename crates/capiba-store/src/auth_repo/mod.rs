@@ -386,6 +386,21 @@ pub(crate) fn normalize_lgpd_consent_version(raw: Option<&str>) -> StoreResult<S
     Ok(trimmed.to_owned())
 }
 
+pub(crate) fn normalize_carcara_term_version(raw: Option<&str>) -> StoreResult<String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(String::from(capiba_core::DEFAULT_CARCARA_TERM_VERSION));
+    };
+    if trimmed.chars().count() > 64 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(StoreError::Auth {
+            status: 422,
+            message: String::from(
+                "Versão do Termo Carcará inválida (máx. 64 caracteres, sem controle).",
+            ),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Configurable policy via `.env` controlling citizen profile update frequency.
 ///
 /// `max_updates == 0` disables the rate limit.
@@ -468,6 +483,9 @@ pub struct UpdateCitizenProfileInput {
     pub public_exposure_relationship: Option<String>,
     pub lgpd_consent_version: Option<String>,
     pub revoke_lgpd_consent: Option<bool>,
+    pub carcara_enabled: Option<bool>,
+    pub carcara_term_version: Option<String>,
+    pub carcara_term_accepted: Option<bool>,
     pub current_password: Option<String>,
     pub new_password: Option<String>,
 }
@@ -679,6 +697,10 @@ pub struct CitizenAccount {
     pub lgpd_consent_version: String,
     pub lgpd_consent_accepted_at: Option<String>,
     pub lgpd_consent_revoked_at: Option<String>,
+    pub carcara_enabled: bool,
+    pub carcara_term_version: Option<String>,
+    pub carcara_accepted_at: Option<String>,
+    pub carcara_revoked_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -914,6 +936,10 @@ pub(super) fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<CitizenA
             .unwrap_or_else(|| String::from(DEFAULT_LGPD_CONSENT_VERSION)),
         lgpd_consent_accepted_at: r.get("lgpd_consent_accepted_at")?,
         lgpd_consent_revoked_at: r.get("lgpd_consent_revoked_at")?,
+        carcara_enabled: r.get::<_, Option<i64>>("carcara_enabled")?.unwrap_or(0) != 0,
+        carcara_term_version: r.get("carcara_term_version")?,
+        carcara_accepted_at: r.get("carcara_accepted_at")?,
+        carcara_revoked_at: r.get("carcara_revoked_at")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
     })
@@ -2065,6 +2091,60 @@ pub fn update_citizen_profile_with_at_rest_key(
             )
         };
 
+    let (
+        next_carcara_enabled,
+        next_carcara_term_version,
+        next_carcara_accepted_at,
+        next_carcara_revoked_at,
+    ) = if input.revoke_lgpd_consent == Some(true) || input.carcara_enabled == Some(false) {
+        if current.carcara_enabled {
+            changed_fields.push("carcara_enabled");
+            (
+                false,
+                current.carcara_term_version.clone(),
+                current.carcara_accepted_at.clone(),
+                Some(now_str.clone()),
+            )
+        } else {
+            (
+                false,
+                current.carcara_term_version.clone(),
+                current.carcara_accepted_at.clone(),
+                current.carcara_revoked_at.clone(),
+            )
+        }
+    } else if input.carcara_enabled == Some(true) {
+        let ver = normalize_carcara_term_version(input.carcara_term_version.as_deref())?;
+        let already_same =
+            current.carcara_enabled && current.carcara_term_version.as_deref() == Some(ver.as_str());
+        if !already_same && input.carcara_term_accepted != Some(true) {
+            return Err(StoreError::Auth {
+                status: 422,
+                message: String::from(
+                    "Para ativar o modo Carcará (Coletor Comunitário), aceite explicitamente o Termo Carcará (consentimento verbal + LGPD/ECA).",
+                ),
+            });
+        }
+        if !already_same {
+            changed_fields.push("carcara_enabled");
+            (true, Some(ver), Some(now_str.clone()), None)
+        } else {
+            (
+                current.carcara_enabled,
+                current.carcara_term_version.clone(),
+                current.carcara_accepted_at.clone(),
+                current.carcara_revoked_at.clone(),
+            )
+        }
+    } else {
+        (
+            current.carcara_enabled,
+            current.carcara_term_version.clone(),
+            current.carcara_accepted_at.clone(),
+            current.carcara_revoked_at.clone(),
+        )
+    };
+
     if changed_fields.is_empty() {
         return Err(StoreError::Auth {
             status: 422,
@@ -2134,8 +2214,12 @@ pub fn update_citizen_profile_with_at_rest_key(
              lgpd_consent_version = ?21,
              lgpd_consent_accepted_at = ?22,
              lgpd_consent_revoked_at = ?23,
-             updated_at = ?24
-         WHERE id = ?25",
+             carcara_enabled = ?24,
+             carcara_term_version = ?25,
+             carcara_accepted_at = ?26,
+             carcara_revoked_at = ?27,
+             updated_at = ?28
+         WHERE id = ?29",
         params![
             stored_name,
             stored_email,
@@ -2160,6 +2244,10 @@ pub fn update_citizen_profile_with_at_rest_key(
             next_consent_version,
             next_consent_accepted_at,
             next_consent_revoked_at,
+            i64::from(next_carcara_enabled),
+            next_carcara_term_version,
+            next_carcara_accepted_at,
+            next_carcara_revoked_at,
             now_str,
             account_id
         ],
@@ -2261,7 +2349,7 @@ pub use challenges::{
 };
 #[cfg(feature = "postgres")]
 pub(crate) use challenges::{
-    append_pass_pep_claim, compute_otp_hash, eligibility_pass_message,
+    append_pass_carcara_claim, append_pass_pep_claim, compute_otp_hash, eligibility_pass_message,
     generate_six_digit_otp, scoped_eligibility_pass_message,
 };
 pub use govbr::{
@@ -2390,6 +2478,13 @@ pub(crate) fn build_profile_json_from_parts(
             "version": account.lgpd_consent_version,
             "accepted_at": account.lgpd_consent_accepted_at,
             "revoked_at": account.lgpd_consent_revoked_at,
+        },
+        "carcara_enabled": account.carcara_enabled,
+        "carcara": {
+            "enabled": account.carcara_enabled,
+            "term_version": account.carcara_term_version,
+            "accepted_at": account.carcara_accepted_at,
+            "revoked_at": account.carcara_revoked_at,
         },
         "created_at": account.created_at,
         "updated_at": account.updated_at,
@@ -2648,6 +2743,8 @@ pub fn delete_citizen_account(id_conn: &Connection, account_id: &str) -> StoreRe
              public_exposure_org = NULL,
              public_exposure_relationship = NULL,
              lgpd_consent_revoked_at = ?2,
+             carcara_enabled = 0,
+             carcara_revoked_at = ?2,
              updated_at = ?2
          WHERE id = ?3",
         params![anon_cpf_hash, now_str, account_id],

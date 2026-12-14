@@ -1,4 +1,4 @@
-const CACHE_NAME = "capiba-shell-v72";
+const CACHE_NAME = "capiba-shell-v73";
 const API_READ_CACHE = "capiba-api-readonly-v1";
 const HERO_IMAGE_CACHE = "capiba-hero-images-v1";
 const MAX_HERO_CACHE_ENTRIES = 40;
@@ -37,6 +37,7 @@ const APP_SHELL_ASSETS = [
   "./js/uf-theme.js",
   "./js/regional-voice.js",
   "./js/glossary.js",
+  "./js/fauna.js",
   "./js/methodology.js",
   "./js/logo-theme.js",
   "./js/accessibility.js",

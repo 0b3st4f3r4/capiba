@@ -601,14 +601,20 @@ export async function getCachedEligibilityPass(territoryId, epochDay = currentEp
   return null;
 }
 
-export async function getOrCreateEligibilityPass(territoryId, apiRequestFn, epochDay = currentEpochDay()) {
+export async function getOrCreateEligibilityPass(
+  territoryId,
+  apiRequestFn,
+  epochDay = currentEpochDay(),
+  options = {}
+) {
   const tid = String(territoryId || "").trim();
   if (!tid) {
     throw new Error("territoryId é obrigatório para obter passe territorial.");
   }
   const kp = await getOrCreateEphemeralKeypair(tid, epochDay);
   const cached = await getCachedEligibilityPass(tid, epochDay);
-  if (cached) {
+  const requireCarcara = Boolean(options?.requireCarcara);
+  if (cached && (!requireCarcara || Boolean(cached.actor_carcara_enabled))) {
     return cached;
   }
   if (typeof apiRequestFn !== "function") {
@@ -669,9 +675,15 @@ export async function signMessageHex(territoryId, message, options = {}) {
  * Canonical Message Builders (byte-for-byte identical to the Rust backend)
  * =========================== */
 
-export function buildSignalMessage(territoryId, nonce, summary) {
+export function buildSignalMessage(territoryId, nonce, summary, options = {}) {
   const cleanSummary = String(summary || "").trim();
-  return `capiba:signal:v1|${territoryId}|${nonce}|${sha256Hex(cleanSummary)}`;
+  const base = `capiba:signal:v1|${territoryId}|${nonce}|${sha256Hex(cleanSummary)}`;
+  if (options?.carcaraCollected || options?.carcara_collected) {
+    const consentBit =
+      options?.carcaraVerbalConsent || options?.carcara_verbal_consent ? "1" : "0";
+    return `${base}|carcara=1|consent=${consentBit}`;
+  }
+  return base;
 }
 
 export function buildCorroborateMessage(signalId, nonce) {

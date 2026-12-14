@@ -57,7 +57,8 @@ SELECT
               WHERE sca.signal_id = s.id AND sca.actor_pep_declared = 1), 0)::BIGINT AS pep_attestations,
     s.embargo_status, s.protective_embargo_until,
     s.target_subject_kind, s.contract_id, s.contractor_id,
-    s.contractor_cnpj, s.cnpj_root_8, s.concession_id
+    s.contractor_cnpj, s.cnpj_root_8, s.concession_id,
+    s.carcara_collected, s.carcara_verbal_consent
 FROM algedonic_signals s
 LEFT JOIN territories t ON t.id = s.territory_id
 LEFT JOIN authority_units au ON au.id = s.primary_authority_unit_id";
@@ -87,6 +88,8 @@ pub(super) fn row_to_pg_signal_summary(r: &Row) -> SignalSummaryOut {
         citizen_corroborations: r.get(18),
         org_corroborations: r.get(19),
         reporter_pep_declared: r.get::<_, i32>(23) != 0,
+        carcara_collected: r.get::<_, Option<i32>>(34).unwrap_or(0) != 0,
+        carcara_verbal_consent: r.get::<_, Option<i32>>(35).unwrap_or(0) != 0,
         pep_corroborations: r.get(24),
         pep_attestations: r.get(25),
         embargo_status: r
@@ -929,7 +932,7 @@ pub(super) async fn pg_classify_burst_anomaly<C: GenericClient + Sync>(
                 COALESCE(SUM(CASE WHEN reporter_pseudonym_hash = $4 THEN 1 ELSE 0 END), 0)::BIGINT
              FROM algedonic_signals
              WHERE territory_id = $1
-               AND trust_tier IN ('logged', 'flagged_anomaly')
+               AND trust_tier IN ('logged', 'carcara_collected', 'flagged_anomaly')
                AND created_at >= $3",
             &[
                 &territory_id,

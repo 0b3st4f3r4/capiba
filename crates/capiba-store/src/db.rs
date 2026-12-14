@@ -231,6 +231,12 @@ pub fn init_identity_schema(conn: &Connection) -> StoreResult<()> {
         "Identity vault baseline schema + schema_migrations",
         IDENTITY_SCHEMA_SQL,
     )?;
+    crate::migrations::record_sqlite_migration(
+        conn,
+        crate::migrations::MIGRATION_0005_IDENTITY_VERSION,
+        crate::migrations::MIGRATION_0005_IDENTITY_DESCRIPTION,
+        IDENTITY_SCHEMA_SQL,
+    )?;
     if let Some(p) = conn.path().filter(|s| !s.is_empty()) {
         harden_private_file_permissions(Path::new(p))?;
     }
@@ -282,6 +288,22 @@ fn ensure_identity_idempotent_columns(conn: &Connection) -> StoreResult<()> {
         (
             "lgpd_consent_revoked_at",
             "ALTER TABLE citizen_accounts ADD COLUMN lgpd_consent_revoked_at TEXT",
+        ),
+        (
+            "carcara_enabled",
+            "ALTER TABLE citizen_accounts ADD COLUMN carcara_enabled INTEGER NOT NULL DEFAULT 0 CHECK (carcara_enabled IN (0, 1))",
+        ),
+        (
+            "carcara_term_version",
+            "ALTER TABLE citizen_accounts ADD COLUMN carcara_term_version TEXT",
+        ),
+        (
+            "carcara_accepted_at",
+            "ALTER TABLE citizen_accounts ADD COLUMN carcara_accepted_at TEXT",
+        ),
+        (
+            "carcara_revoked_at",
+            "ALTER TABLE citizen_accounts ADD COLUMN carcara_revoked_at TEXT",
         ),
     ];
     for &(col_name, ddl) in additions {
@@ -451,6 +473,12 @@ pub fn init_schema(conn: &Connection) -> StoreResult<()> {
         crate::migrations::MIGRATION_0004_DESCRIPTION,
         SCHEMA_SQL,
     )?;
+    crate::migrations::record_sqlite_migration(
+        conn,
+        crate::migrations::MIGRATION_0005_VERSION,
+        crate::migrations::MIGRATION_0005_DESCRIPTION,
+        SCHEMA_SQL,
+    )?;
     Ok(())
 }
 
@@ -505,11 +533,35 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
         && (org_col_notnull || !has_actor_pk || !has_actor_sig || !has_quorum);
 
     let sig_cols = table_column_names(conn, "algedonic_signals")?;
-    let needs_signals_rebuild = sig_cols.iter().any(|c| c == "algedonic_score")
-        && !sig_cols.iter().any(|c| c == "algedonic_score_x100");
+    let sig_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'algedonic_signals'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let needs_signals_rebuild = (sig_cols.iter().any(|c| c == "algedonic_score")
+        && !sig_cols.iter().any(|c| c == "algedonic_score_x100"))
+        || sig_sql
+            .as_deref()
+            .is_some_and(|s| !s.contains("carcara_collected"));
     let sig_has_ext_ch = sig_cols.iter().any(|c| c == "external_protocol_channel");
     let sig_has_ext_code = sig_cols.iter().any(|c| c == "external_protocol_code");
     let sig_has_loc_status = sig_cols.iter().any(|c| c == "location_verification_status");
+    let sig_has_score_x100 = sig_cols.iter().any(|c| c == "algedonic_score_x100");
+    let sig_has_pep = sig_cols.iter().any(|c| c == "reporter_pep_declared");
+    let sig_has_carcara_col = sig_cols.iter().any(|c| c == "carcara_collected");
+    let sig_has_carcara_consent = sig_cols.iter().any(|c| c == "carcara_verbal_consent");
+    let sig_has_corr_nul = sig_cols.iter().any(|c| c == "author_corroborate_nullifier");
+    let sig_has_att_nul = sig_cols.iter().any(|c| c == "author_attest_nullifier");
+    let sig_has_embargo = sig_cols.iter().any(|c| c == "embargo_status");
+    let sig_has_embargo_until = sig_cols.iter().any(|c| c == "protective_embargo_until");
+    let sig_has_subj_kind = sig_cols.iter().any(|c| c == "target_subject_kind");
+    let sig_has_contract_id = sig_cols.iter().any(|c| c == "contract_id");
+    let sig_has_contractor_id = sig_cols.iter().any(|c| c == "contractor_id");
+    let sig_has_contractor_cnpj = sig_cols.iter().any(|c| c == "contractor_cnpj");
+    let sig_has_cnpj_root_8 = sig_cols.iter().any(|c| c == "cnpj_root_8");
+    let sig_has_concession_id = sig_cols.iter().any(|c| c == "concession_id");
 
     let ind_cols = table_column_names(conn, "territory_indicators")?;
     let needs_indicators_rebuild = ind_cols.iter().any(|c| c == "metric_value")
@@ -711,6 +763,56 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
             } else {
                 "'not_provided'"
             };
+            let score_expr = if sig_has_score_x100 {
+                "COALESCE(algedonic_score_x100, 0)"
+            } else {
+                "COALESCE(CAST(ROUND(algedonic_score * 100.0) AS INTEGER), 0)"
+            };
+            let pep_expr = if sig_has_pep {
+                "COALESCE(reporter_pep_declared, 0)"
+            } else {
+                "0"
+            };
+            let carcara_col_expr = if sig_has_carcara_col {
+                "COALESCE(carcara_collected, 0)"
+            } else {
+                "0"
+            };
+            let carcara_consent_expr = if sig_has_carcara_consent {
+                "COALESCE(carcara_verbal_consent, 0)"
+            } else {
+                "0"
+            };
+            let corr_nul_expr = if sig_has_corr_nul {
+                "author_corroborate_nullifier"
+            } else {
+                "NULL"
+            };
+            let att_nul_expr = if sig_has_att_nul {
+                "author_attest_nullifier"
+            } else {
+                "NULL"
+            };
+            let embargo_expr = if sig_has_embargo {
+                "COALESCE(embargo_status, 'none')"
+            } else {
+                "'none'"
+            };
+            let embargo_until_expr = if sig_has_embargo_until {
+                "protective_embargo_until"
+            } else {
+                "NULL"
+            };
+            let subj_kind_expr = if sig_has_subj_kind {
+                "COALESCE(target_subject_kind, 'public_service')"
+            } else {
+                "'public_service'"
+            };
+            let contract_expr = if sig_has_contract_id { "contract_id" } else { "NULL" };
+            let contractor_expr = if sig_has_contractor_id { "contractor_id" } else { "NULL" };
+            let cnpj_expr = if sig_has_contractor_cnpj { "contractor_cnpj" } else { "NULL" };
+            let root8_expr = if sig_has_cnpj_root_8 { "cnpj_root_8" } else { "NULL" };
+            let concession_expr = if sig_has_concession_id { "concession_id" } else { "NULL" };
             let rebuild_sql = format!(
                 "CREATE TABLE algedonic_signals_new (
                     id TEXT PRIMARY KEY,
@@ -741,19 +843,50 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
                         location_verification_status IN ('not_provided', 'gps_matched', 'gps_outside_target')
                     ),
                     reporter_pseudonym_hash TEXT NOT NULL,
+                    reporter_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (reporter_pep_declared IN (0, 1)),
+                    carcara_collected INTEGER NOT NULL DEFAULT 0 CHECK (carcara_collected IN (0, 1)),
+                    carcara_verbal_consent INTEGER NOT NULL DEFAULT 0 CHECK (carcara_verbal_consent IN (0, 1)),
+                    author_corroborate_nullifier TEXT,
+                    author_attest_nullifier TEXT,
                     trust_tier TEXT NOT NULL DEFAULT 'logged' CHECK (
                         trust_tier IN (
                             'logged',
+                            'carcara_collected',
                             'flagged_anomaly',
+                            'mediated_institutional',
                             'corroborated',
                             'alert_ready',
                             'dispatched',
                             'response_under_review',
                             'resolved_confirmed',
+                            'reopened',
+                            'retracted',
                             'escalated'
                         )
                     ),
                     algedonic_score_x100 INTEGER NOT NULL DEFAULT 0,
+                    embargo_status TEXT NOT NULL DEFAULT 'none' CHECK (
+                        embargo_status IN (
+                            'none',
+                            'embargoed_pending_guarantor',
+                            'guarantor_cleared',
+                            'auto_escalated_168h'
+                        )
+                    ),
+                    protective_embargo_until TEXT,
+                    target_subject_kind TEXT NOT NULL DEFAULT 'public_service' CHECK (
+                        target_subject_kind IN (
+                            'public_service',
+                            'public_facility',
+                            'public_contract',
+                            'concession_operator'
+                        )
+                    ),
+                    contract_id TEXT,
+                    contractor_id TEXT,
+                    contractor_cnpj TEXT,
+                    cnpj_root_8 TEXT,
+                    concession_id TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     sla_due_at TEXT
@@ -763,17 +896,24 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
                     policy_domain_code, demand_nature, federative_sphere,
                     primary_authority_unit_id, current_escalation_stage,
                     severity, summary, external_protocol_channel, external_protocol_code,
-                    location_verification_status, reporter_pseudonym_hash, trust_tier,
-                    algedonic_score_x100, created_at, updated_at, sla_due_at
+                    location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
+                    carcara_collected, carcara_verbal_consent,
+                    author_corroborate_nullifier, author_attest_nullifier, trust_tier,
+                    algedonic_score_x100, embargo_status, protective_embargo_until,
+                    target_subject_kind, contract_id, contractor_id, contractor_cnpj,
+                    cnpj_root_8, concession_id, created_at, updated_at, sla_due_at
                 )
                 SELECT
                     id, protocol_code, territory_id, facility_id,
                     policy_domain_code, demand_nature, federative_sphere,
                     primary_authority_unit_id, current_escalation_stage,
                     severity, summary, {ext_ch_expr}, {ext_code_expr},
-                    {loc_expr}, reporter_pseudonym_hash, trust_tier,
-                    COALESCE(CAST(ROUND(algedonic_score * 100.0) AS INTEGER), 0),
-                    created_at, updated_at, sla_due_at
+                    {loc_expr}, reporter_pseudonym_hash, {pep_expr},
+                    {carcara_col_expr}, {carcara_consent_expr},
+                    {corr_nul_expr}, {att_nul_expr}, trust_tier,
+                    {score_expr}, {embargo_expr}, {embargo_until_expr},
+                    {subj_kind_expr}, {contract_expr}, {contractor_expr}, {cnpj_expr},
+                    {root8_expr}, {concession_expr}, created_at, updated_at, sla_due_at
                 FROM algedonic_signals;
                 DROP TABLE algedonic_signals;
                 ALTER TABLE algedonic_signals_new RENAME TO algedonic_signals;
@@ -783,6 +923,12 @@ fn migrate_table_rebuilds(conn: &Connection) -> StoreResult<()> {
                     ON algedonic_signals(primary_authority_unit_id, trust_tier);
                 CREATE INDEX IF NOT EXISTS idx_signals_score
                     ON algedonic_signals(algedonic_score_x100 DESC);
+                CREATE INDEX IF NOT EXISTS idx_signals_subject_kind
+                    ON algedonic_signals(target_subject_kind, trust_tier);
+                CREATE INDEX IF NOT EXISTS idx_signals_contract
+                    ON algedonic_signals(contract_id);
+                CREATE INDEX IF NOT EXISTS idx_signals_concession
+                    ON algedonic_signals(concession_id);
                 CREATE INDEX IF NOT EXISTS idx_signals_facility
                     ON algedonic_signals(facility_id);
                 CREATE INDEX IF NOT EXISTS idx_signals_tier_sla
@@ -1206,6 +1352,16 @@ fn ensure_idempotent_columns(conn: &Connection) -> StoreResult<()> {
         "algedonic_signals",
         "reporter_pep_declared",
         "ALTER TABLE algedonic_signals ADD COLUMN reporter_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (reporter_pep_declared IN (0, 1))",
+    )?;
+    ensure_col(
+        "algedonic_signals",
+        "carcara_collected",
+        "ALTER TABLE algedonic_signals ADD COLUMN carcara_collected INTEGER NOT NULL DEFAULT 0 CHECK (carcara_collected IN (0, 1))",
+    )?;
+    ensure_col(
+        "algedonic_signals",
+        "carcara_verbal_consent",
+        "ALTER TABLE algedonic_signals ADD COLUMN carcara_verbal_consent INTEGER NOT NULL DEFAULT 0 CHECK (carcara_verbal_consent IN (0, 1))",
     )?;
     ensure_col(
         "signal_corroborations",

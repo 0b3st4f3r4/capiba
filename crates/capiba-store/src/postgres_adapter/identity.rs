@@ -22,13 +22,14 @@ use crate::auth_repo::{
     GovBrClaimsInput, GovBrLoginOutcome, GovBrOAuthState, IDENTITY_CHALLENGE_TTL_GRACE_SECS,
     MAX_DAILY_ELIGIBILITY_PASSES, MAX_TEMP_STAY_DAYS, ProfileUpdatePolicy, ProfileUpdateQuota,
     RegisterCitizenInput, SESSION_TTL_DAYS, TemporaryStayOut, TerritorialEligibilityPass,
-    UpdateCitizenProfileInput, append_pass_pep_claim, base64url_encode_no_pad,
-    build_citizen_export_json_from_parts, build_profile_json_from_parts, compute_otp_hash,
-    compute_profile_update_quota_from_timestamps, decrypt_citizen_account_pii,
+    UpdateCitizenProfileInput, append_pass_carcara_claim, append_pass_pep_claim,
+    base64url_encode_no_pad, build_citizen_export_json_from_parts, build_profile_json_from_parts,
+    compute_otp_hash, compute_profile_update_quota_from_timestamps, decrypt_citizen_account_pii,
     decrypt_temporary_stay_pii, eligibility_pass_message, encrypt_identity_pii_value,
     generate_random_b64url, generate_session_token, generate_six_digit_otp,
-    normalize_action_scope, normalize_and_validate_public_exposure, normalize_lgpd_consent_version,
-    sanitize_return_to, scoped_eligibility_pass_message, stay_reason_label,
+    normalize_action_scope, normalize_and_validate_public_exposure,
+    normalize_carcara_term_version, normalize_lgpd_consent_version, sanitize_return_to,
+    scoped_eligibility_pass_message, stay_reason_label,
 };
 use crate::error::{StoreError, StoreResult};
 use crate::ledger_repo::utc_now_iso;
@@ -49,6 +50,7 @@ const CITIZEN_ACCOUNT_COLS: &str = "
     reference_facility_id, home_territory_id, home_rpa_id,
     public_exposure_status, public_exposure_role, public_exposure_org, public_exposure_relationship,
     lgpd_consent_version, lgpd_consent_accepted_at, lgpd_consent_revoked_at,
+    carcara_enabled, carcara_term_version, carcara_accepted_at, carcara_revoked_at,
     created_at, updated_at";
 
 const CITIZEN_ACCOUNT_COLS_CA: &str = "
@@ -59,6 +61,7 @@ const CITIZEN_ACCOUNT_COLS_CA: &str = "
     ca.reference_facility_id, ca.home_territory_id, ca.home_rpa_id,
     ca.public_exposure_status, ca.public_exposure_role, ca.public_exposure_org, ca.public_exposure_relationship,
     ca.lgpd_consent_version, ca.lgpd_consent_accepted_at, ca.lgpd_consent_revoked_at,
+    ca.carcara_enabled, ca.carcara_term_version, ca.carcara_accepted_at, ca.carcara_revoked_at,
     ca.created_at, ca.updated_at";
 
 fn row_to_pg_account(r: &Row) -> CitizenAccount {
@@ -92,8 +95,12 @@ fn row_to_pg_account(r: &Row) -> CitizenAccount {
             .unwrap_or_else(|| String::from(DEFAULT_LGPD_CONSENT_VERSION)),
         lgpd_consent_accepted_at: r.get(23),
         lgpd_consent_revoked_at: r.get(24),
-        created_at: r.get(25),
-        updated_at: r.get(26),
+        carcara_enabled: r.get::<_, Option<i32>>(25).unwrap_or(0) != 0,
+        carcara_term_version: r.get(26),
+        carcara_accepted_at: r.get(27),
+        carcara_revoked_at: r.get(28),
+        created_at: r.get(29),
+        updated_at: r.get(30),
     }
 }
 
@@ -167,6 +174,14 @@ impl PostgresIdentityStore {
             crate::migrations::PG_IDENTITY_MIGRATION_LOCK_KEY,
             "0001_identity_baseline",
             "Identity vault PostgreSQL baseline schema + schema_migrations",
+            POSTGRES_IDENTITY_SCHEMA_SQL,
+        )
+        .await?;
+        crate::migrations::run_pg_serialized_migration(
+            &client,
+            crate::migrations::PG_IDENTITY_MIGRATION_LOCK_KEY,
+            crate::migrations::MIGRATION_0005_IDENTITY_VERSION,
+            crate::migrations::MIGRATION_0005_IDENTITY_DESCRIPTION,
             POSTGRES_IDENTITY_SCHEMA_SQL,
         )
         .await
@@ -967,7 +982,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                     });
                 };
                 let mut account = row_to_pg_account(&r);
-                let stored_pw: String = r.get(27);
+                let stored_pw: String = r.get("password_hash");
                 if !verify_password_argon2id_async(password.to_owned(), stored_pw).await? {
                     return Err(StoreError::Auth {
                         status: 401,
@@ -1014,7 +1029,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 });
             };
             let mut account = row_to_pg_account(&r);
-            let stored_pw: String = r.get(27);
+            let stored_pw: String = r.get("password_hash");
             if !verify_password_argon2id_async(password.to_owned(), stored_pw).await? {
                 return Err(StoreError::Auth {
                     status: 401,
@@ -1627,6 +1642,8 @@ impl IdentityVaultStore for PostgresIdentityStore {
                      public_exposure_org = NULL,
                      public_exposure_relationship = NULL,
                      lgpd_consent_revoked_at = $2,
+                     carcara_enabled = 0,
+                     carcara_revoked_at = $2,
                      updated_at = $2
                  WHERE id = $3",
                 &[&anon_cpf_hash, &now_str, &account_id],
@@ -1684,8 +1701,8 @@ impl IdentityVaultStore for PostgresIdentityStore {
             };
             let mut current = row_to_pg_account(&r);
             decrypt_citizen_account_pii(&mut current, self.identity_at_rest_key.as_ref())?;
-            let current_pw_hash: String = r.get(27);
-            let current_addr_hash: Option<String> = r.get(28);
+            let current_pw_hash: String = r.get("password_hash");
+            let current_addr_hash: Option<String> = r.get("address_hash");
 
             let mut changed_fields: Vec<&'static str> = Vec::new();
             let next_name = match input.display_name {
@@ -2025,6 +2042,60 @@ impl IdentityVaultStore for PostgresIdentityStore {
                     )
                 };
 
+            let (
+                next_carcara_enabled,
+                next_carcara_term_version,
+                next_carcara_accepted_at,
+                next_carcara_revoked_at,
+            ) = if input.revoke_lgpd_consent == Some(true) || input.carcara_enabled == Some(false) {
+                if current.carcara_enabled {
+                    changed_fields.push("carcara_enabled");
+                    (
+                        false,
+                        current.carcara_term_version.clone(),
+                        current.carcara_accepted_at.clone(),
+                        Some(now_str.clone()),
+                    )
+                } else {
+                    (
+                        false,
+                        current.carcara_term_version.clone(),
+                        current.carcara_accepted_at.clone(),
+                        current.carcara_revoked_at.clone(),
+                    )
+                }
+            } else if input.carcara_enabled == Some(true) {
+                let ver = normalize_carcara_term_version(input.carcara_term_version.as_deref())?;
+                let already_same = current.carcara_enabled
+                    && current.carcara_term_version.as_deref() == Some(ver.as_str());
+                if !already_same && input.carcara_term_accepted != Some(true) {
+                    return Err(StoreError::Auth {
+                        status: 422,
+                        message: String::from(
+                            "Para ativar o modo Carcará (Coletor Comunitário), aceite explicitamente o Termo Carcará (consentimento verbal + LGPD/ECA).",
+                        ),
+                    });
+                }
+                if !already_same {
+                    changed_fields.push("carcara_enabled");
+                    (true, Some(ver), Some(now_str.clone()), None)
+                } else {
+                    (
+                        current.carcara_enabled,
+                        current.carcara_term_version.clone(),
+                        current.carcara_accepted_at.clone(),
+                        current.carcara_revoked_at.clone(),
+                    )
+                }
+            } else {
+                (
+                    current.carcara_enabled,
+                    current.carcara_term_version.clone(),
+                    current.carcara_accepted_at.clone(),
+                    current.carcara_revoked_at.clone(),
+                )
+            };
+
             if changed_fields.is_empty() {
                 return Err(StoreError::Auth {
                     status: 422,
@@ -2050,6 +2121,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
 
             let ev_i32 = i32::from(next_email_verified);
             let two_fa_i32 = i32::from(next_two_factor);
+            let carcara_i32 = i32::from(next_carcara_enabled);
             let key_opt = self.identity_at_rest_key.as_ref();
             let enc_str = |col: &str, val: &str| match key_opt {
                 Some(k) => encrypt_identity_pii_value(
@@ -2100,8 +2172,12 @@ impl IdentityVaultStore for PostgresIdentityStore {
                          lgpd_consent_version = $21,
                          lgpd_consent_accepted_at = $22,
                          lgpd_consent_revoked_at = $23,
-                         updated_at = $24
-                     WHERE id = $25",
+                         carcara_enabled = $24,
+                         carcara_term_version = $25,
+                         carcara_accepted_at = $26,
+                         carcara_revoked_at = $27,
+                         updated_at = $28
+                     WHERE id = $29",
                     &[
                         &stored_name,
                         &stored_email,
@@ -2126,6 +2202,10 @@ impl IdentityVaultStore for PostgresIdentityStore {
                         &next_consent_version,
                         &next_consent_accepted_at,
                         &next_consent_revoked_at,
+                        &carcara_i32,
+                        &next_carcara_term_version,
+                        &next_carcara_accepted_at,
+                        &next_carcara_revoked_at,
                         &now_str,
                         &account_id,
                     ],
@@ -2254,7 +2334,9 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 ),
             };
             let actor_pep_declared = account.is_publicly_exposed();
+            let actor_carcara_enabled = account.carcara_enabled;
             let msg = append_pass_pep_claim(msg, actor_pep_declared);
+            let msg = append_pass_carcara_claim(msg, actor_carcara_enabled);
             let signature = kp.sign(msg.as_bytes())?;
             let issuer_key_fingerprint_sha256 = Some(kp.public_key_info().key_fingerprint_sha256);
 
@@ -2268,6 +2350,7 @@ impl IdentityVaultStore for PostgresIdentityStore {
                 action_nullifier,
                 author_handle_sealed: Some(author_handle_sealed),
                 actor_pep_declared,
+                actor_carcara_enabled,
             })
         })
     }

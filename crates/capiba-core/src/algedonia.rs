@@ -25,6 +25,10 @@ pub const CONTRACT_SUBJECT_QUORUM_MIN_NULLIFIERS: i64 = 5;
 pub const CONTRACT_SUBJECT_QUORUM_MIN_LOCATIONS: i64 = 2;
 /// Minimum elapsed window (48 hours) required before lifting pre-quorum suppression.
 pub const CONTRACT_SUBJECT_QUORUM_MIN_WINDOW_SECS: i64 = 48 * 3_600;
+/// Canonical trust tier for community-collected signals submitted on behalf of unregistered residents (Carcará).
+pub const CARCARA_TRUST_TIER: &str = "carcara_collected";
+/// Default version identifier for the Carcará verbal-consent & LGPD/ECA opt-in term.
+pub const DEFAULT_CARCARA_TERM_VERSION: &str = "carcara-v1-2026";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AlgedoniaConfig {
@@ -522,6 +526,15 @@ pub fn evaluate_next_trust_tier(
                 "logged"
             }
         }
+        "carcara_collected" => {
+            if org_corroborations >= 1
+                || citizen_corroborations >= cfg.citizen_corroboration_threshold
+            {
+                "corroborated"
+            } else {
+                "carcara_collected"
+            }
+        }
         "corroborated" => "corroborated",
         "alert_ready" => return "alert_ready",
         "dispatched" => return "dispatched",
@@ -655,7 +668,7 @@ pub const fn evaluate_anti_sabotage_dual_quorum(input: DualQuorumInput) -> DualQ
 /// suppressed from public HTTP listings (anti-Súmula 227 STJ / anti-astroturfing):
 /// - Never suppresses `public_service` or `public_facility`.
 /// - Never suppresses when `has_verified_s3star_divergence == true`.
-/// - Suppresses `logged` / `flagged_anomaly` / `mediated_institutional` or any pre-quorum state.
+/// - Suppresses `logged` / `carcara_collected` / `flagged_anomaly` / `mediated_institutional` or any pre-quorum state.
 #[must_use]
 pub fn is_contract_subject_suppressed_pre_quorum(
     subject_kind: SignalTargetSubjectKind,
@@ -668,6 +681,7 @@ pub fn is_contract_subject_suppressed_pre_quorum(
     }
     let tier = current_tier.trim();
     let pre_promotion = tier.eq_ignore_ascii_case("logged")
+        || tier.eq_ignore_ascii_case("carcara_collected")
         || tier.eq_ignore_ascii_case("flagged_anomaly")
         || tier.eq_ignore_ascii_case("mediated_institutional");
     pre_promotion || !dual_quorum_met
@@ -1801,5 +1815,72 @@ mod tests {
             resolve_municipal_audit_court(Some("PE"), Some("2611606")).unwrap().court_code,
             "TCE-PE"
         );
+    }
+
+    #[test]
+    fn carcara_collected_enforces_anti_sybil_quorum_and_sumula_227_suppression() {
+        let cfg = AlgedoniaConfig::default();
+
+        // 0, 1, or 2 corroborations keep `carcara_collected` below quorum (1 Carcará cannot close quorum alone).
+        for cit in 0..3 {
+            let score = compute_algedonic_score_x100(3, cit, 0, 0, cfg.citizen_score_cap);
+            assert_eq!(
+                evaluate_next_trust_tier(CARCARA_TRUST_TIER, cit, 0, score, cfg),
+                CARCARA_TRUST_TIER
+            );
+        }
+
+        // 3 distinct registered citizens or distinct Carcarás promote to `corroborated` / `alert_ready`.
+        let score_sev2_3cit = compute_algedonic_score_x100(2, 3, 0, 0, cfg.citizen_score_cap);
+        assert_eq!(
+            evaluate_next_trust_tier(CARCARA_TRUST_TIER, 3, 0, score_sev2_3cit, cfg),
+            "corroborated"
+        );
+        let score_sev3_3cit = compute_algedonic_score_x100(3, 3, 0, 0, cfg.citizen_score_cap);
+        assert_eq!(
+            evaluate_next_trust_tier(CARCARA_TRUST_TIER, 3, 0, score_sev3_3cit, cfg),
+            "alert_ready"
+        );
+
+        // Verified OSC corroboration promotes `carcara_collected`.
+        let score_sev2_org = compute_algedonic_score_x100(2, 0, 1, 0, cfg.citizen_score_cap);
+        assert_eq!(
+            evaluate_next_trust_tier(CARCARA_TRUST_TIER, 0, 1, score_sev2_org, cfg),
+            "corroborated"
+        );
+
+        // Súmula 227 STJ: `carcara_collected` stays suppressed on contracts & concessions until promoted + dual quorum.
+        let full_quorum = DualQuorumInput {
+            subject_kind: SignalTargetSubjectKind::ConcessionOperator,
+            is_continuous_or_concession: true,
+            distinct_nullifiers: 5,
+            distinct_locations: 2,
+            elapsed_window_secs: CONTRACT_SUBJECT_QUORUM_MIN_WINDOW_SECS,
+            has_verified_s3star_divergence: false,
+        };
+        assert!(is_contract_subject_suppressed_from_metrics(
+            full_quorum,
+            CARCARA_TRUST_TIER
+        ));
+        assert!(is_contract_subject_suppressed_pre_quorum(
+            SignalTargetSubjectKind::PublicContract,
+            CARCARA_TRUST_TIER,
+            true,
+            false,
+        ));
+        // Verified S3* divergence still lifts suppression.
+        assert!(!is_contract_subject_suppressed_pre_quorum(
+            SignalTargetSubjectKind::PublicContract,
+            CARCARA_TRUST_TIER,
+            false,
+            true,
+        ));
+        // PublicService is not suppressed by Súmula 227.
+        assert!(!is_contract_subject_suppressed_pre_quorum(
+            SignalTargetSubjectKind::PublicService,
+            CARCARA_TRUST_TIER,
+            false,
+            false,
+        ));
     }
 }

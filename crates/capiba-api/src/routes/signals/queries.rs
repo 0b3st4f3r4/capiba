@@ -131,7 +131,7 @@ fn check_sumula227_candidate_db(
             && !has_s3_div
             && matches!(
                 tier,
-                "logged" | "flagged_anomaly" | "mediated_institutional"
+                "logged" | "carcara_collected" | "flagged_anomaly" | "mediated_institutional"
             )
         {
             return Ok(true);

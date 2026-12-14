@@ -21,6 +21,7 @@ As quatro cláusulas abaixo constituem o núcleo imutável da governança do Cap
    - O Capiba **não é GovTech** e não vende acesso, moderação, selos reputacionais ou painéis gerenciais ao Estado auditado.
 
 2. **Cláusula Pétrea II — Zero Extração ou Monetização de Dados ou Atenção da População**
+   - Vedação absoluta a anúncios, *tracking* comportamental, venda de perfis ou gamificação competitiva (pontos, medalhas, placares ou rankings de cidadãos). Os papéis da **Fauna Cívica Regional** (**Carcará** `NE`, **Boto** `N`, **Tamanduá-bandeira** `CO`, **João-de-barro** `SE` e **Quero-quero** `S`, além da Capivara-mãe) são estritamente funcionais e pedagógicos em Linguagem Simples (com fallback neutro Onda 2), mantendo **Cofre Temporal v2** e **Canal Seguro v2** neutros e sem login.
    - É proibida qualquer forma de venda, cessão onerosa, aluguel, perfilamento comportamental, corretagem de dados, publicidade direcionada ou engenharia de retenção/atenção sobre cidadãos usuários.
    - A proibição é reforçada **por construção no núcleo TCB (`capiba-core`)**: `RawCpf` e `RawDeviceCoords` não implementam `Debug`, `Display`, `Clone` ou `Serialize`; coordenadas geográficas são processadas exclusivamente em memória sem persistência; e todo texto público atravessa obrigatoriamente o guardrail ECA/LGPD (`privacy::sanitize_signal_text` → `SanitizedSummary`).
 

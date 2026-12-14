@@ -431,11 +431,14 @@ CREATE TABLE IF NOT EXISTS algedonic_signals (
     ),
     reporter_pseudonym_hash TEXT NOT NULL,
     reporter_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (reporter_pep_declared IN (0, 1)),
+    carcara_collected INTEGER NOT NULL DEFAULT 0 CHECK (carcara_collected IN (0, 1)),
+    carcara_verbal_consent INTEGER NOT NULL DEFAULT 0 CHECK (carcara_verbal_consent IN (0, 1)),
     author_corroborate_nullifier TEXT,
     author_attest_nullifier TEXT,
     trust_tier TEXT NOT NULL DEFAULT 'logged' CHECK (
         trust_tier IN (
             'logged',
+            'carcara_collected',
             'flagged_anomaly',
             'mediated_institutional',
             'corroborated',
@@ -482,6 +485,10 @@ ALTER TABLE algedonic_signals
     ADD COLUMN IF NOT EXISTS author_attest_nullifier TEXT;
 ALTER TABLE algedonic_signals
     ADD COLUMN IF NOT EXISTS reporter_pep_declared INTEGER NOT NULL DEFAULT 0 CHECK (reporter_pep_declared IN (0, 1));
+ALTER TABLE algedonic_signals
+    ADD COLUMN IF NOT EXISTS carcara_collected INTEGER NOT NULL DEFAULT 0 CHECK (carcara_collected IN (0, 1));
+ALTER TABLE algedonic_signals
+    ADD COLUMN IF NOT EXISTS carcara_verbal_consent INTEGER NOT NULL DEFAULT 0 CHECK (carcara_verbal_consent IN (0, 1));
 ALTER TABLE algedonic_signals
     ADD COLUMN IF NOT EXISTS embargo_status TEXT NOT NULL DEFAULT 'none';
 ALTER TABLE algedonic_signals
@@ -548,6 +555,7 @@ BEGIN
         ADD CONSTRAINT algedonic_signals_trust_tier_check
         CHECK (trust_tier IN (
             'logged',
+            'carcara_collected',
             'flagged_anomaly',
             'mediated_institutional',
             'corroborated',

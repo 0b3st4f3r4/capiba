@@ -44,11 +44,21 @@ pub struct TerritorialEligibilityPass {
     pub author_handle_sealed: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub actor_pep_declared: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub actor_carcara_enabled: bool,
 }
 
 pub(crate) fn append_pass_pep_claim(base_msg: String, actor_pep_declared: bool) -> String {
     if actor_pep_declared {
         format!("{base_msg}|pep=1")
+    } else {
+        base_msg
+    }
+}
+
+pub(crate) fn append_pass_carcara_claim(base_msg: String, actor_carcara_enabled: bool) -> String {
+    if actor_carcara_enabled {
+        format!("{base_msg}|carcara=1")
     } else {
         base_msg
     }
@@ -230,7 +240,9 @@ pub fn issue_territorial_eligibility_pass_scoped_with_pepper(
         ),
     };
     let actor_pep_declared = account.is_publicly_exposed();
+    let actor_carcara_enabled = account.carcara_enabled;
     let msg = append_pass_pep_claim(msg, actor_pep_declared);
+    let msg = append_pass_carcara_claim(msg, actor_carcara_enabled);
     let signature = kp.sign(msg.as_bytes())?;
     let issuer_key_fingerprint_sha256 = Some(kp.public_key_info().key_fingerprint_sha256);
 
@@ -244,6 +256,7 @@ pub fn issue_territorial_eligibility_pass_scoped_with_pepper(
         action_nullifier,
         author_handle_sealed: Some(author_handle_sealed),
         actor_pep_declared,
+        actor_carcara_enabled,
     })
 }
 
@@ -303,6 +316,7 @@ pub fn verify_territorial_eligibility_pass_with_public_key(
         _ => return false,
     };
     let msg = append_pass_pep_claim(msg, pass.actor_pep_declared);
+    let msg = append_pass_carcara_claim(msg, pass.actor_carcara_enabled);
     verify_with_public_key(pub_info, msg.as_bytes(), &pass.signature)
 }
 

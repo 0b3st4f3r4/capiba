@@ -876,7 +876,7 @@ export function renderRpaSvgMap() {
         <button type="button" class="map-hud-btn" data-map-zoom="reset" aria-label="Centralizar mapa" title="Centralizar">⌖</button>
       </div>
     </div>
-    <svg class="territory-svg ${isWholeMunicipality ? "whole-municipality" : ""} ${state.mapZoom > 1 ? "is-zoomed" : ""}" viewBox="0 0 ${svgWidth} ${svgHeight}" role="img" aria-label="Mapa territorial de ${escapeHtml(cityLabel)}">
+    <svg class="territory-svg ${isWholeMunicipality ? "whole-municipality" : ""} ${state.mapZoom > 1 ? "is-zoomed" : ""}" viewBox="0 0 ${svgWidth} ${svgHeight}" role="group" aria-label="Mapa territorial de ${escapeHtml(cityLabel)}">
       <g class="map-viewport" transform="translate(${state.mapPanX} ${state.mapPanY}) scale(${state.mapZoom})">
         ${shapesHtml}
       </g>

@@ -37,7 +37,7 @@ Este arquivo orienta agentes e contribuidores que trabalham no **Capiba** — in
 - `config/capiba.toml`: configuração não-secreta centralizada (precedência: env vars → `*_FILE` → `.env` → `config/capiba.toml`).
 - `config/policy-params.toml`: parâmetros analíticos e limiares de domínio versionados (`schema_version = 1`, `policy_epoch >= 1`).
 - `sql/`: schemas `schema.sql` e `schema_postgres.sql` (54 tabelas cívicas; 23 triggers SQLite / 21 triggers Postgres), mais `identity_schema.sql` e `identity_schema_postgres.sql` (9 tabelas de identidade).
-- `web/`: PWA zero-build (`index.html`, `pass-broker.html`, `app.js`, `offline-queue.js`, `sw.js`, `css/`, `js/` com 33 módulos ES, `assets/hero/`, `wasm/capiba_wasm.wasm`).
+- `web/`: PWA zero-build (`index.html`, `pass-broker.html`, `app.js`, `offline-queue.js`, `sw.js`, `css/`, `js/` com 34 módulos ES incluindo `fauna.js`, `assets/hero/`, `wasm/capiba_wasm.wasm`).
 - `scripts/`: `check_pwa_and_contracts.mjs` (ESM, IDs DOM, contratos API, 57 vetores WASM) e `check_doc_drift.py` (regras `D1`–`D11`).
 - `tests/pwa-e2e/`: suíte Playwright + `@axe-core/playwright` (`WCAG 2A/2AA`, CSP, jornadas por teclado).
 - `deploy/`: `Caddyfile*`, `entrypoint.sh`, `litestream*.yml`, `worm-backup.yml`, `helm/capiba/`, `k3s/integration-test.sh`, `tofu/magalu-cloud/`, `vps-br/`, `scripts/smoke-e2e.sh`.
@@ -90,7 +90,7 @@ Qualquer alteração deve preservar integralmente os contratos abaixo:
 
 ### 2.7 PWA Zero-Build, CSP e Reprodutibilidade WASM
 - `web/` usa apenas **ES Modules nativos**, sem bundler ou transpilador.
-- `web/sw.js` (`CACHE_NAME = "capiba-shell-v72"`) **deve** permanecer um script clássico (sem `import`/`export`), manter bypass `cache: "no-store"` para `/api/safe-channel/*` e respostas `no-store`/`private`, e nunca cachear mutações `/api/`.
+- `web/sw.js` (`CACHE_NAME = "capiba-shell-v73"`) **deve** permanecer um script clássico (sem `import`/`export`), manter bypass `cache: "no-store"` para `/api/safe-channel/*` e respostas `no-store`/`private`, e nunca cachear mutações `/api/`.
 - Respeite a CSP estrita (`script-src 'self' 'wasm-unsafe-eval'`), WCAG 2A/2AA e **Linguagem Simples** ativa por padrão (`plainGuide: true`, Lei nº 15.263/2025).
 - **Reprodutibilidade WASM:** qualquer alteração em `capiba-stoch`, `capiba-core` ou `capiba-wasm` exige recompilar e atualizar `web/wasm/capiba_wasm.wasm` — o job `wasm-repro` do CI exige SHA-256 idêntico ao gerado por `cargo build -p capiba-wasm --target wasm32-unknown-unknown --release`.
 

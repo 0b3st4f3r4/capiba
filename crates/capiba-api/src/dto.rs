@@ -123,6 +123,12 @@ pub struct UpdateProfileReq {
     pub lgpd_consent_version: Option<String>,
     #[serde(default)]
     pub revoke_lgpd_consent: Option<bool>,
+    #[serde(default)]
+    pub carcara_enabled: Option<bool>,
+    #[serde(default)]
+    pub carcara_term_version: Option<String>,
+    #[serde(default)]
+    pub carcara_term_accepted: Option<bool>,
     pub current_password: Option<String>,
     pub new_password: Option<String>,
 }
@@ -351,6 +357,10 @@ pub struct SubmitSignalReq {
     pub actor_pubkey_hex: Option<String>,
     #[serde(default)]
     pub protective_mode: bool,
+    #[serde(default, alias = "carcara_mode")]
+    pub carcara_collected: bool,
+    #[serde(default, alias = "carcara_verbal_consent_declared")]
+    pub carcara_verbal_consent: bool,
     #[serde(default)]
     pub target_subject_kind: Option<String>,
     #[serde(default)]

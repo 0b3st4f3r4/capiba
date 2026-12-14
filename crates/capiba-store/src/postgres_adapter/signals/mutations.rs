@@ -496,6 +496,11 @@ pub(super) async fn pg_submit_signal_with_target(
     let cfg = AlgedoniaConfig::default();
     let input = &full_input.base;
     let clean_summary = sanitize_signal_text(&input.summary)?;
+    if input.carcara_collected && !input.carcara_verbal_consent {
+        return Err(StoreError::BadRequest(String::from(
+            "Coleta Carcará exige declaração de consentimento verbal da pessoa relatante, sem dados pessoais identificáveis (LGPD/ECA).",
+        )));
+    }
     if !(1..=5).contains(&input.severity) {
         return Err(StoreError::BadRequest(String::from(
             "severity deve estar entre 1 e 5.",
@@ -638,6 +643,8 @@ pub(super) async fn pg_submit_signal_with_target(
     let burst_review_kind = burst_kind.as_str().map(String::from);
     let trust_tier = if burst_kind != crate::algedonia_repo::BurstAnomalyKind::None {
         "flagged_anomaly"
+    } else if input.carcara_collected {
+        capiba_core::CARCARA_TRUST_TIER
     } else {
         "logged"
     };
@@ -684,6 +691,8 @@ pub(super) async fn pg_submit_signal_with_target(
 
     let sev_i32 = i32::try_from(input.severity).unwrap_or(3);
     let pep_i32 = i32::from(input.reporter_pep_declared);
+    let carcara_col_i32 = i32::from(input.carcara_collected);
+    let carcara_consent_i32 = i32::from(input.carcara_verbal_consent);
     let summary_ref = clean_summary.as_str();
     let (embargo_status, protective_embargo_until): (&str, Option<String>) =
         if input.protective_mode {
@@ -705,12 +714,13 @@ pub(super) async fn pg_submit_signal_with_target(
             primary_authority_unit_id, current_escalation_stage,
             severity, summary, external_protocol_channel, external_protocol_code,
             location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
+            carcara_collected, carcara_verbal_consent,
             author_corroborate_nullifier, author_attest_nullifier, trust_tier,
             algedonic_score_x100, embargo_status, protective_embargo_until,
             target_subject_kind, contract_id, contractor_id, contractor_cnpj,
             cnpj_root_8, concession_id,
             created_at, updated_at, sla_due_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)",
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)",
         &[
             &signal_id,
             &protocol_code,
@@ -727,6 +737,8 @@ pub(super) async fn pg_submit_signal_with_target(
             &input.location_verification_status,
             &input.reporter_pseudonym_hash,
             &pep_i32,
+            &carcara_col_i32,
+            &carcara_consent_i32,
             &author_corr_nullifier,
             &author_att_nullifier,
             &trust_tier,
@@ -811,6 +823,8 @@ pub(super) async fn pg_submit_signal_with_target(
             "external_protocol_code": ext_code,
             "location_verification_status": input.location_verification_status,
             "reporter_pep_declared": input.reporter_pep_declared,
+            "carcara_collected": input.carcara_collected,
+            "carcara_verbal_consent": input.carcara_verbal_consent,
             "trust_tier": trust_tier,
             "burst_review_kind": burst_review_kind,
             "target_subject_kind": subj.target_subject_kind,
@@ -848,6 +862,8 @@ pub(super) async fn pg_submit_signal_with_target(
         entry_hash: entry.entry_hash,
         created_at: entry.created_at,
         reporter_pep_declared: input.reporter_pep_declared,
+        carcara_collected: input.carcara_collected,
+        carcara_verbal_consent: input.carcara_verbal_consent,
         burst_review_kind,
     })
 }
@@ -888,6 +904,7 @@ pub(super) async fn pg_corroborate_signal(store: &PostgresCivicStore, signal_id:
             "SELECT protocol_code, severity::BIGINT, trust_tier, primary_authority_unit_id,
                     current_escalation_stage::BIGINT, reporter_pseudonym_hash, territory_id, summary,
                     author_corroborate_nullifier, reporter_pep_declared,
+                    carcara_collected, carcara_verbal_consent,
                     embargo_status, protective_embargo_until
              FROM algedonic_signals WHERE id = $1",
             &[&signal_id],
@@ -909,8 +926,10 @@ pub(super) async fn pg_corroborate_signal(store: &PostgresCivicStore, signal_id:
     let signal_summary: String = sr.get(7);
     let author_corroborate_nullifier: Option<String> = sr.get(8);
     let reporter_pep_declared = sr.get::<_, i32>(9) != 0;
-    let cur_embargo_status: String = sr.get(10);
-    let cur_embargo_until: Option<String> = sr.get(11);
+    let carcara_collected = sr.get::<_, Option<i32>>(10).unwrap_or(0) != 0;
+    let carcara_verbal_consent = sr.get::<_, Option<i32>>(11).unwrap_or(0) != 0;
+    let cur_embargo_status: String = sr.get(12);
+    let cur_embargo_until: Option<String> = sr.get(13);
 
     if current_tier == "retracted" {
         return Err(StoreError::Conflict(String::from(
@@ -1163,6 +1182,8 @@ pub(super) async fn pg_corroborate_signal(store: &PostgresCivicStore, signal_id:
         entry_hash: entry.entry_hash,
         created_at: entry.created_at,
         reporter_pep_declared,
+        carcara_collected,
+        carcara_verbal_consent,
         burst_review_kind: None,
     })
 }
@@ -2370,6 +2391,8 @@ pub(super) async fn pg_submit_mediated_signal(store: &PostgresCivicStore, input:
         entry_hash: entry.entry_hash,
         created_at: entry.created_at,
         reporter_pep_declared: false,
+        carcara_collected: false,
+        carcara_verbal_consent: false,
         burst_review_kind: None,
     })
 }

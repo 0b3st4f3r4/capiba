@@ -168,6 +168,7 @@ export function tierBadgeClass(tier) {
     case "dispatched":
       return "badge-primary";
     case "response_under_review":
+    case "carcara_collected":
       return "badge-gold";
     case "escalated":
     case "flagged_anomaly":

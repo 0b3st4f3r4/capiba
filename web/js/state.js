@@ -225,6 +225,8 @@ export const STAGE_TITLES = {
 
 export const TIER_LABELS = {
   logged: "Registrado",
+  carcara_collected: "Coletado por Carcará (aguarda confirmação)",
+  mediated_institutional: "Mediado por entidade",
   flagged_anomaly: "Muitos relatos de uma vez (em revisão)",
   corroborated: "Confirmado por vizinhos",
   alert_ready: "Pronto para alerta",

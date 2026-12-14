@@ -41,13 +41,14 @@ pub mod reputation;
 pub mod sha256;
 
 pub use algedonia::{
-    AuditCourtKind, CONTRACT_SUBJECT_QUORUM_MIN_LOCATIONS,
+    AuditCourtKind, CARCARA_TRUST_TIER, CONTRACT_SUBJECT_QUORUM_MIN_LOCATIONS,
     CONTRACT_SUBJECT_QUORUM_MIN_NULLIFIERS, CONTRACT_SUBJECT_QUORUM_MIN_WINDOW_SECS,
     CooptationBypassDecision, CooptationBypassInput, CorrespondingCollegiateKind,
-    DualQuorumDecision, DualQuorumInput, MunicipalAuditCourt, SignalTargetSubjectKind,
-    corresponding_collegiates_for_subject, evaluate_anti_sabotage_dual_quorum,
-    evaluate_cooptation_bypass, is_contract_subject_suppressed_from_metrics,
-    is_contract_subject_suppressed_pre_quorum, resolve_municipal_audit_court,
+    DEFAULT_CARCARA_TERM_VERSION, DualQuorumDecision, DualQuorumInput, MunicipalAuditCourt,
+    SignalTargetSubjectKind, corresponding_collegiates_for_subject,
+    evaluate_anti_sabotage_dual_quorum, evaluate_cooptation_bypass,
+    is_contract_subject_suppressed_from_metrics, is_contract_subject_suppressed_pre_quorum,
+    resolve_municipal_audit_court,
 };
 pub use capital::{
     ClientelismRiskAssessment, ClientelismRiskInput, ConsortiumHubCapture,

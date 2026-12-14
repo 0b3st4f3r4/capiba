@@ -41,6 +41,7 @@ pub const ELIGIBLE_TIERS: &[&str] = &[
 
 pub const OPEN_TIERS: &[&str] = &[
     "logged",
+    "carcara_collected",
     "corroborated",
     "alert_ready",
     "dispatched",

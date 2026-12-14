@@ -441,8 +441,14 @@ pub async fn build_territory_evidence_bundle_with_params(
                 for sig in dossier.signals.iter().take(5) {
                     let sref = format!("SIG:{}", sig.protocol_code);
                     valid_ref_ids.insert(sref.clone());
-                    let is_corroborated = sig.trust_tier != "logged"
-                        && (sig.citizen_corroborations > 0 || sig.org_corroborations > 0);
+                    let is_corroborated = !matches!(
+                        sig.trust_tier.as_str(),
+                        "logged"
+                            | "carcara_collected"
+                            | "flagged_anomaly"
+                            | "mediated_institutional"
+                            | "retracted"
+                    ) && (sig.citizen_corroborations > 0 || sig.org_corroborations > 0);
                     let sig_fde = if is_corroborated {
                         fde_summary.true_count += 1;
                         FdeState::True

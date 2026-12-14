@@ -6,6 +6,7 @@ import {
   enqueueSignal,
   exportDtnBundleJson,
   getQueueStats,
+  hasValidSignedEnvelope,
   importDtnBundleJson,
   previewDtnBundleJson,
   purgeSafeChannelDrafts,
@@ -39,6 +40,7 @@ import {
   buildCorroborateMessage,
   buildSignalMessage,
   generateNonceHex,
+  getCachedEligibilityPass,
   getOrCreateEligibilityPass,
   signMessageHex
 } from "./device-crypto.js";
@@ -285,6 +287,9 @@ export function collectSignalFormPayload() {
   const external_protocol_code = $("#signal-ext-code")?.value.trim() || null;
   const protective_mode = Boolean($("#signal-protective-mode")?.checked);
   const safe_channel_mode = Boolean($("#signal-safe-channel-mode")?.checked);
+  const carcara_collected = !safe_channel_mode && Boolean($("#signal-carcara-mode")?.checked);
+  const carcara_verbal_consent =
+    carcara_collected && Boolean($("#signal-carcara-verbal-consent")?.checked);
 
   return {
     territory_id,
@@ -298,6 +303,8 @@ export function collectSignalFormPayload() {
     external_protocol_code,
     protective_mode: protective_mode || safe_channel_mode,
     safe_channel_mode,
+    carcara_collected,
+    carcara_verbal_consent,
     ...(subj
       ? {
           target_subject_kind: subj.subject_kind || null,
@@ -383,6 +390,12 @@ export async function handleSubmitSignal(event) {
     external_protocol_channel: payload.external_protocol_channel,
     external_protocol_code: payload.external_protocol_code,
     ...(payload.protective_mode ? { protective_mode: true } : {}),
+    ...(payload.carcara_collected
+      ? {
+          carcara_collected: true,
+          carcara_verbal_consent: Boolean(payload.carcara_verbal_consent)
+        }
+      : {}),
     ...(payload.target_subject_kind ? { target_subject_kind: payload.target_subject_kind } : {}),
     ...(payload.contract_id ? { contract_id: payload.contract_id } : {}),
     ...(payload.contractor_id ? { contractor_id: payload.contractor_id } : {}),
@@ -454,6 +467,14 @@ export async function handleSubmitSignal(event) {
     return;
   }
 
+  if (payload.carcara_collected && !payload.carcara_verbal_consent) {
+    errorBox.hidden = false;
+    errorBox.innerHTML = `<h3>Consentimento verbal obrigatório (Carcará · LGPD/ECA)</h3><p>Confirme que obteve o consentimento verbal da pessoa relatante, que não incluiu dados pessoais ou casos individuais de menores e que entregará o protocolo CAP.</p>`;
+    $("#signal-carcara-verbal-consent")?.focus();
+    submitBtn.disabled = false;
+    return;
+  }
+
   if (navigator.onLine === false) {
     if (payload.protective_mode) {
       await purgeSafeChannelDrafts();
@@ -463,13 +484,28 @@ export async function handleSubmitSignal(event) {
       return;
     }
     try {
-      const qRes = await enqueueSignal(baseBody);
+      let offlineEnvelope = null;
+      const cachedPass = await getCachedEligibilityPass(baseBody.territory_id).catch(() => null);
+      if (cachedPass && (!baseBody.carcara_collected || cachedPass.actor_carcara_enabled)) {
+        const offNonce = generateNonceHex();
+        const offMsg = buildSignalMessage(baseBody.territory_id, offNonce, baseBody.summary, {
+          carcaraCollected: Boolean(baseBody.carcara_collected),
+          carcaraVerbalConsent: Boolean(baseBody.carcara_verbal_consent)
+        });
+        offlineEnvelope = await signMessageHex(baseBody.territory_id, offMsg, {
+          nonce: offNonce,
+          eligibilityPass: cachedPass
+        });
+      }
+      const qRes = await enqueueSignal(baseBody, {
+        ...(offlineEnvelope ? { signed_envelope: offlineEnvelope } : {})
+      });
       receiptBox.hidden = false;
       receiptBox.innerHTML = qRes.enqueued
         ? `
         <h3>Sem conexão — ${escapeHtml(t.Singular)} ${escapeHtml(t.salvo)} na fila offline DTN (IndexedDB)</h3>
         <p style="margin:0.25rem 0;">
-          Seu relato coletivo foi guardado localmente (sem GPS bruto nem CPF · limite ${MAX_QUEUE_ITEMS} itens com prioridade vital) e será enviado automaticamente ao ledger assim que a conexão voltar.
+          ${baseBody.carcara_collected ? "<strong>Coleta Carcará (consentimento verbal declarado):</strong> " : ""}Seu relato coletivo foi guardado localmente (sem GPS bruto nem CPF · limite ${MAX_QUEUE_ITEMS} itens com prioridade vital)${offlineEnvelope ? " <strong>já pré-assinado</strong> para envio direto ou transporte por Portador DTN (Boto) mesmo sem login" : ""} e será enviado ao ledger assim que a conexão voltar.
           ${qRes.shed_count > 0 ? `<br><strong>Proteção vital da fila DTN:</strong> ${qRes.shed_count} item(ns) não-vital(is) de menor prioridade foi(ram) descartado(s) para preservar espaço.` : ""}
         </p>
       `
@@ -482,11 +518,14 @@ export async function handleSubmitSignal(event) {
       if (qRes.enqueued) {
         $("#signal-summary").value = "";
         if ($("#signal-ext-code")) $("#signal-ext-code").value = "";
+        if ($("#signal-carcara-verbal-consent")) $("#signal-carcara-verbal-consent").checked = false;
       }
       await refreshOfflineQueueBar();
       showToast(
         qRes.enqueued
-          ? `Modo offline: ${t.singular} ${t.salvo} na fila DTN local.`
+          ? offlineEnvelope
+            ? `Modo offline: ${t.singular} pré-assinado na fila DTN local.`
+            : `Modo offline: ${t.singular} ${t.salvo} na fila DTN local.`
           : "Fila DTN cheia: itens vitais/prioritários protegidos."
       );
     } catch (qErr) {
@@ -512,10 +551,32 @@ export async function handleSubmitSignal(event) {
     return;
   }
 
+  if (payload.carcara_collected && !state.citizen.carcara_enabled) {
+    errorBox.hidden = false;
+    errorBox.innerHTML = `
+      <h3>Ative o Termo Carcará no seu cadastro</h3>
+      <p>Para coletar relatos em nome de pessoas não cadastradas, ative o modo Carcará (Coletor Comunitário) no seu perfil aceitando o Termo Carcará (consentimento verbal + LGPD/ECA).</p>
+      <div class="btn-row">
+        <button type="button" class="btn btn-primary btn-sm" id="btn-open-carcara-optin-err">Ativar Termo Carcará no meu cadastro</button>
+      </div>
+    `;
+    $("#btn-open-carcara-optin-err")?.addEventListener("click", () => nav.openAuthDrawer("carcara"));
+    submitBtn.disabled = false;
+    return;
+  }
+
   try {
-    const eligibilityPass = await getOrCreateEligibilityPass(baseBody.territory_id, apiRequest);
+    const eligibilityPass = await getOrCreateEligibilityPass(
+      baseBody.territory_id,
+      apiRequest,
+      undefined,
+      { requireCarcara: Boolean(baseBody.carcara_collected) }
+    );
     const nonce = generateNonceHex();
-    const canonicalMsg = buildSignalMessage(baseBody.territory_id, nonce, baseBody.summary);
+    const canonicalMsg = buildSignalMessage(baseBody.territory_id, nonce, baseBody.summary, {
+      carcaraCollected: Boolean(baseBody.carcara_collected),
+      carcaraVerbalConsent: Boolean(baseBody.carcara_verbal_consent)
+    });
     const signed = await signMessageHex(baseBody.territory_id, canonicalMsg, {
       nonce,
       eligibilityPass,
@@ -552,6 +613,9 @@ export async function handleSubmitSignal(event) {
     const isContractTarget =
       baseBody.target_subject_kind === "public_contract" ||
       baseBody.target_subject_kind === "concession_operator";
+    const isCarcaraReceipt = Boolean(
+      receipt.carcara_collected || receipt.trust_tier === "carcara_collected"
+    );
 
     receiptBox.hidden = false;
     receiptBox.innerHTML = `
@@ -562,6 +626,15 @@ export async function handleSubmitSignal(event) {
         Prioridade: <strong>${escapeHtml(formatAlgedonicPriority(receipt.algedonic_score))}</strong>
         ${receipt.reporter_pep_declared ? ` · <span class="badge badge-gold">Indicador anônimo: vínculo público / PEP</span>` : ""}
       </p>
+      ${
+        isCarcaraReceipt
+          ? `<div class="carcara-receipt-callout" role="note">
+              <strong>Comprovante Carcará (entregue à pessoa relatante):</strong>
+              Protocolo <strong class="mono">${escapeHtml(receipt.protocol_code)}</strong> registrado em <code>carcara_collected</code> com consentimento verbal declarado (sem CPF nem nome de terceiros).
+              Ele sobe para <strong>Confirmado por vizinhos</strong> assim que outros moradores cadastrados, OSC verificada ou outros coletores distintos confirmarem.
+            </div>`
+          : ""
+      }
       ${
         isContractTarget
           ? `<p class="protective-quorum-notice">Registro protegido: antes da vitrine pública, relatos contra contratadas e concessionárias aguardam o quórum protetivo (pelo menos 5 relatos independentes ao longo de 48h).</p>`
@@ -577,6 +650,13 @@ export async function handleSubmitSignal(event) {
         <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-receipt-hash">
           Copiar protocolo e hash
         </button>
+        ${
+          isCarcaraReceipt
+            ? `<button type="button" class="btn btn-accent btn-sm" id="btn-copy-carcara-protocol">
+                Copiar comprovante CAP para a pessoa relatante
+              </button>`
+            : ""
+        }
       </div>
     `;
 
@@ -592,6 +672,13 @@ export async function handleSubmitSignal(event) {
         "Copie manualmente o protocolo exibido."
       )
     );
+    $("#btn-copy-carcara-protocol")?.addEventListener("click", () =>
+      copyTextWithFeedback(
+        `Capiba · Protocolo ${receipt.protocol_code} (Coleta Comunitária Carcará · camada carcara_collected) · Acompanhe gratuitamente no Capiba informando este código.`,
+        "Comprovante CAP pronto para entregar ou compartilhar!",
+        "Anote e entregue o código CAP exibido à pessoa relatante."
+      )
+    );
 
     if (receipt.resolved_targets) {
       $("#routing-preview-content").innerHTML = renderTargetsByStage(
@@ -602,6 +689,7 @@ export async function handleSubmitSignal(event) {
 
     $("#signal-summary").value = "";
     if ($("#signal-ext-code")) $("#signal-ext-code").value = "";
+    if ($("#signal-carcara-verbal-consent")) $("#signal-carcara-verbal-consent").checked = false;
     if ($("#signal-contracted-subject")) {
       $("#signal-contracted-subject").value = "";
       applySelectedContractedSubject(null);
@@ -651,7 +739,22 @@ export async function handleSubmitSignal(event) {
       `;
     } else if (!err.status || err.status === 503) {
       try {
-        const qRes = await enqueueSignal(baseBody);
+        let fallbackEnvelope = null;
+        const cachedPass = await getCachedEligibilityPass(baseBody.territory_id).catch(() => null);
+        if (cachedPass && (!baseBody.carcara_collected || cachedPass.actor_carcara_enabled)) {
+          const offNonce = generateNonceHex();
+          const offMsg = buildSignalMessage(baseBody.territory_id, offNonce, baseBody.summary, {
+            carcaraCollected: Boolean(baseBody.carcara_collected),
+            carcaraVerbalConsent: Boolean(baseBody.carcara_verbal_consent)
+          });
+          fallbackEnvelope = await signMessageHex(baseBody.territory_id, offMsg, {
+            nonce: offNonce,
+            eligibilityPass: cachedPass
+          });
+        }
+        const qRes = await enqueueSignal(baseBody, {
+          ...(fallbackEnvelope ? { signed_envelope: fallbackEnvelope } : {})
+        });
         errorBox.hidden = true;
         receiptBox.hidden = false;
         receiptBox.innerHTML = qRes.enqueued
@@ -923,17 +1026,35 @@ export async function refreshOfflineQueueBar() {
     titleEl.textContent = "Modo Offline DTN Ativo";
     summaryEl.textContent =
       count > 0
-        ? `${formatSignalCount(count)} pendente(s)${capacityText} no IndexedDB (sem GPS/CPF) aguardando reconexão ou pacote DTN.`
+        ? `${formatSignalCount(count)} pendente(s)${capacityText}${stats.signed_ready > 0 ? ` · ${stats.signed_ready} pré-assinado(s)` : ""} no IndexedDB (sem GPS/CPF) aguardando reconexão ou pacote DTN.`
         : `${t.novos} ${t.plural} serão ${t.salvos} localmente no IndexedDB (até ${stats.max_items} com proteção vital) e ${t.sincronizados} quando a rede voltar.`;
     if (syncBtn) syncBtn.hidden = true;
     if (loginCtaBtn) loginCtaBtn.hidden = true;
   } else {
-    titleEl.textContent = "Fila Offline DTN Local (IndexedDB)";
-    summaryEl.textContent = state.citizen
-      ? `${formatSignalCount(count)}${capacityText} aguardando envio prioritário ao ledger.`
-      : `${formatSignalCount(count)}${capacityText} pronto(s) na fila. Entre com CPF para sincronizar.`;
-    if (syncBtn) syncBtn.hidden = !state.citizen;
-    if (loginCtaBtn) loginCtaBtn.hidden = Boolean(state.citizen) || count === 0;
+    const signedReady = Number(stats.signed_ready || 0);
+    const unsignedCount = Number(stats.unsigned_count || 0);
+    const canSyncNow = Boolean(state.citizen) || signedReady > 0;
+    titleEl.textContent =
+      !state.citizen && signedReady > 0
+        ? "Portador DTN (Boto) — Pacotes Pré-Assinados Prontos"
+        : "Fila Offline DTN Local (IndexedDB)";
+    if (state.citizen) {
+      summaryEl.textContent = `${formatSignalCount(count)}${capacityText}${signedReady > 0 ? ` · ${signedReady} pré-assinado(s)` : ""} aguardando envio prioritário ao ledger.`;
+    } else if (signedReady > 0) {
+      summaryEl.textContent = `${signedReady} pacote(s) pré-assinado(s) pronto(s) para envio sem login${unsignedCount > 0 ? ` (${unsignedCount} rascunho(s) sem assinatura ainda requerem CPF)` : ""}${capacityText}.`;
+    } else {
+      summaryEl.textContent = `${formatSignalCount(count)}${capacityText} pronto(s) na fila. Entre com CPF para assinar e sincronizar.`;
+    }
+    if (syncBtn) {
+      syncBtn.hidden = !canSyncNow;
+      syncBtn.textContent =
+        !state.citizen && signedReady > 0
+          ? "Sincronizar pacotes pré-assinados (sem login)"
+          : "Sincronizar fila offline";
+    }
+    if (loginCtaBtn) {
+      loginCtaBtn.hidden = Boolean(state.citizen) || unsignedCount === 0;
+    }
   }
   if (exportBtn) {
     exportBtn.disabled = count === 0;
@@ -980,6 +1101,7 @@ export async function handleImportDtnBundleFile(file) {
       `Prévia do pacote DTN (SHA-256 ${preview.bundle_sha256_verified ? "verificado" : "não informado"}):`,
       `• Total no arquivo: ${preview.total}`,
       `• Novos válidos para importar: ${preview.valid}`,
+      `• Pré-assinados (envio sem login pelo Portador DTN / Boto): ${preview.signed_count || 0}`,
       `• Duplicados ignorados: ${preview.duplicates}`,
       `• Inválidos ignorados: ${preview.invalid}`,
       sampleLines ? `\nAmostra:\n${sampleLines}` : "",
@@ -1020,7 +1142,7 @@ export async function handleSyncOfflineQueue({ manual = false } = {}) {
   if (btn) btn.disabled = true;
   try {
     const res = await syncPendingSignals(async (payload, item) => {
-      if (item?.signed_envelope?.ephemeral_pubkey_hex && item?.signed_envelope?.signature_hex && item?.signed_envelope?.nonce && item?.signed_envelope?.eligibility_pass) {
+      if (hasValidSignedEnvelope(item)) {
         return submitSignal({
           ...payload,
           eligibility_pass: item.signed_envelope.eligibility_pass,
@@ -1030,13 +1152,21 @@ export async function handleSyncOfflineQueue({ manual = false } = {}) {
         });
       }
       if (!state.citizen) {
-        const err = new Error("Entre com seu CPF único para sincronizar os sinais pendentes.");
+        const err = new Error("Entre com seu CPF único para assinar e sincronizar rascunhos sem envelope pré-assinado.");
         err.status = 401;
         throw err;
       }
-      const eligibilityPass = await getOrCreateEligibilityPass(payload.territory_id, apiRequest);
+      const eligibilityPass = await getOrCreateEligibilityPass(
+        payload.territory_id,
+        apiRequest,
+        undefined,
+        { requireCarcara: Boolean(payload.carcara_collected) }
+      );
       const nonce = generateNonceHex();
-      const canonicalMsg = buildSignalMessage(payload.territory_id, nonce, payload.summary);
+      const canonicalMsg = buildSignalMessage(payload.territory_id, nonce, payload.summary, {
+        carcaraCollected: Boolean(payload.carcara_collected),
+        carcaraVerbalConsent: Boolean(payload.carcara_verbal_consent)
+      });
       const signed = await signMessageHex(payload.territory_id, canonicalMsg, {
         nonce,
         eligibilityPass,
@@ -1055,9 +1185,16 @@ export async function handleSyncOfflineQueue({ manual = false } = {}) {
     if (res.synced > 0) {
       nav.refreshLedgerAudit();
       nav.loadSignalsList();
-      showToast(`Fila offline sincronizada: ${formatSignalCount(res.synced)} ${res.synced === 1 ? t.enviado : t.enviados} ao ledger.`);
+      showToast(
+        !state.citizen
+          ? `Portador DTN: ${formatSignalCount(res.synced)} pacote(s) pré-assinado(s) ${res.synced === 1 ? t.enviado : t.enviados} ao ledger sem login.`
+          : `Fila offline sincronizada: ${formatSignalCount(res.synced)} ${res.synced === 1 ? t.enviado : t.enviados} ao ledger.`
+      );
     } else if (res.blocked > 0) {
-      showToast(`${formatSignalCount(res.blocked)} ${res.blocked === 1 ? t.bloqueado : t.bloqueados} por privacidade ECA/LGPD.`);
+      showToast(
+        res.errors[0] ||
+          `${formatSignalCount(res.blocked)} ${res.blocked === 1 ? t.bloqueado : t.bloqueados} na fila DTN.`
+      );
     } else if (manual && res.failed > 0) {
       showToast(
         `Não foi possível sincronizar ${formatSignalCount(res.failed)}: ${res.errors[0] || "verifique login/rede"}`
@@ -1068,8 +1205,61 @@ export async function handleSyncOfflineQueue({ manual = false } = {}) {
   }
 }
 
+export function refreshCarcaraUi() {
+  const modeChk = $("#signal-carcara-mode");
+  const consentWrap = $("#signal-carcara-consent-wrap");
+  const consentChk = $("#signal-carcara-verbal-consent");
+  const optinNotice = $("#signal-carcara-optin-notice");
+  const safeModeOn = Boolean($("#signal-safe-channel-mode")?.checked);
+  const fieldset = $("#signal-carcara-fieldset");
+  if (!modeChk) return;
+
+  if (safeModeOn) {
+    modeChk.checked = false;
+    modeChk.disabled = true;
+    if (fieldset) fieldset.hidden = true;
+  } else {
+    modeChk.disabled = false;
+    if (fieldset) fieldset.hidden = false;
+  }
+
+  const active = !safeModeOn && Boolean(modeChk.checked);
+  if (consentWrap) consentWrap.hidden = !active;
+  if (!active && consentChk) consentChk.checked = false;
+
+  if (optinNotice) {
+    if (!active) {
+      optinNotice.hidden = true;
+      optinNotice.innerHTML = "";
+    } else if (!state.citizen) {
+      optinNotice.hidden = false;
+      optinNotice.innerHTML = `
+        <span>Para registrar ou pré-assinar coleta Carcará, entre com sua conta CPF e ative o Termo Carcará no perfil.</span>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-open-carcara-optin">Entrar com CPF</button>
+      `;
+      $("#btn-open-carcara-optin")?.addEventListener("click", () => nav.openAuthDrawer("login"));
+    } else if (!state.citizen.carcara_enabled) {
+      optinNotice.hidden = false;
+      optinNotice.innerHTML = `
+        <span>Sua conta ainda não aceitou o <strong>Termo Carcará</strong> (consentimento verbal + LGPD/ECA). Ative no perfil antes de enviar.</span>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-open-carcara-optin">Ativar Termo Carcará</button>
+      `;
+      $("#btn-open-carcara-optin")?.addEventListener("click", () => nav.openAuthDrawer("carcara"));
+    } else {
+      optinNotice.hidden = false;
+      optinNotice.innerHTML = `
+        <span><strong>Termo Carcará ativo</strong> na sua conta · alcance mantido na sua região base ou estadia temporária.</span>
+      `;
+    }
+  }
+}
+
 export function bindSignalEvents() {
   restoreSignalDraft();
+  refreshCarcaraUi();
+  $("#signal-carcara-mode")?.addEventListener("change", () => {
+    refreshCarcaraUi();
+  });
   $("#signal-summary")?.addEventListener("input", () => {
     updateSignalSummaryFeedback();
     saveSignalDraft();
@@ -1126,6 +1316,7 @@ export function bindSignalEvents() {
         ? "Enviar pelo Canal Seguro v2 (Dead-Drop)"
         : "Registrar sinal no Ledger";
     }
+    refreshCarcaraUi();
   };
   $("#signal-protective-mode")?.addEventListener("change", syncProtectiveDraftPolicy);
   $("#signal-safe-channel-mode")?.addEventListener("change", syncProtectiveDraftPolicy);

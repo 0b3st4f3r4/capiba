@@ -1247,6 +1247,7 @@ pub(crate) async fn pg_build_signal_sync_payload<C: GenericClient + Sync>(
                     current_escalation_stage::BIGINT, severity::BIGINT, summary,
                     external_protocol_channel, external_protocol_code,
                     location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
+                    carcara_collected, carcara_verbal_consent,
                     author_corroborate_nullifier, author_attest_nullifier,
                     trust_tier, algedonic_score_x100, created_at, updated_at, sla_due_at
              FROM algedonic_signals WHERE id = $1",
@@ -1276,13 +1277,15 @@ pub(crate) async fn pg_build_signal_sync_payload<C: GenericClient + Sync>(
         location_verification_status: sr.get(13),
         reporter_pseudonym_hash: sr.get(14),
         reporter_pep_declared: sr.get::<_, i32>(15) != 0,
-        author_corroborate_nullifier: sr.get(16),
-        author_attest_nullifier: sr.get(17),
-        trust_tier: sr.get(18),
-        algedonic_score_x100: sr.get(19),
-        created_at: sr.get(20),
-        updated_at: sr.get(21),
-        sla_due_at: sr.get(22),
+        carcara_collected: sr.get::<_, Option<i32>>(16).unwrap_or(0) != 0,
+        carcara_verbal_consent: sr.get::<_, Option<i32>>(17).unwrap_or(0) != 0,
+        author_corroborate_nullifier: sr.get(18),
+        author_attest_nullifier: sr.get(19),
+        trust_tier: sr.get(20),
+        algedonic_score_x100: sr.get(21),
+        created_at: sr.get(22),
+        updated_at: sr.get(23),
+        sla_due_at: sr.get(24),
     };
 
     let targets: Vec<FederatedSignalTargetRecord> = client
@@ -1813,6 +1816,8 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let rep_pep_i32 = i32::from(sig_in.reporter_pep_declared);
+        let carcara_col_i32 = i32::from(sig_in.carcara_collected);
+        let carcara_consent_i32 = i32::from(sig_in.carcara_collected && sig_in.carcara_verbal_consent);
         client
             .execute(
                 "INSERT INTO algedonic_signals (
@@ -1821,9 +1826,10 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
                     current_escalation_stage, severity, summary,
                     external_protocol_channel, external_protocol_code,
                     location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
+                    carcara_collected, carcara_verbal_consent,
                     author_corroborate_nullifier, author_attest_nullifier,
                     trust_tier, algedonic_score_x100, created_at, updated_at, sla_due_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
                  ON CONFLICT(id) DO NOTHING",
                 &[
                     &sig_in.id,
@@ -1842,6 +1848,8 @@ async fn pg_apply_algedonic_signal_event<C: GenericClient + Sync>(
                     &sig_in.location_verification_status,
                     &sig_in.reporter_pseudonym_hash,
                     &rep_pep_i32,
+                    &carcara_col_i32,
+                    &carcara_consent_i32,
                     &auth_corr_n,
                     &auth_att_n,
                     &sig_in.trust_tier,

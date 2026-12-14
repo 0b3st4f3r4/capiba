@@ -222,6 +222,60 @@ export const GLOSSARY_ENTRIES = [
       "Empacota relatos sensíveis no próprio aparelho com criptografia ECDH P-256 + AES-GCM, divide em baldes rotativos sem registro de IP ou dispositivo e limpa o rascunho em até 5 minutos em celulares emprestados.",
     example: "Você pode enviar prova sem deixar histórico nem cache no celular de outra pessoa.",
     keywords: "canal seguro dead-drop super_bucket no-store aparelho emprestado"
+  },
+  {
+    id: "fauna-civica",
+    term: "Fauna Cívica Regional (5 Papéis · Sem Gamificação)",
+    shortTitle: "Funções práticas do controle social por macrorregião",
+    summary:
+      "Além da Capivara-mãe da plataforma, cada macrorregião dá nome a uma função cívica prática: Carcará (NE), Boto (N), Tamanduá-bandeira (CO), João-de-barro (SE) e Quero-quero (S). Pela Cláusula Pétrea II, não há pontos, medalhas ou placares; o Cofre Temporal v2 e o Canal Seguro v2 permanecem neutros e sem login.",
+    example: "Cada pessoa escolhe a função prática de que precisa, com descrição neutra em Linguagem Simples.",
+    keywords: "fauna civica regional capivara carcara boto tamandua joao-de-barro quero-quero papeis"
+  },
+  {
+    id: "fauna-carcara",
+    term: "Carcará — Coletor Comunitário (Nordeste)",
+    shortTitle: "Coleta relatos de pessoas sem cadastro ou sem celular",
+    summary:
+      "Pessoa cadastrada com CPF único que aceita o Termo Carcará (consentimento verbal + LGPD/ECA) para registrar relatos coletivos em nome de vizinhos não cadastrados na sua região base ou estadia temporária. Entra na camada própria carcara_collected: 1 Carcará não fecha quórum sozinho nem dribla a Súmula 227 STJ.",
+    example: "Ao concluir o registro, o Carcará entrega o protocolo CAP à pessoa relatante para acompanhamento.",
+    keywords: "carcara coletor comunitario nordeste consentimento verbal carcara_collected nao cadastrado"
+  },
+  {
+    id: "fauna-boto",
+    term: "Boto — Portador Offline DTN (Norte)",
+    shortTitle: "Transporta e sincroniza pacotes DTN pré-assinados mesmo sem login",
+    summary:
+      "Qualquer pessoa que leva um arquivo DTN (.json) de uma área sem internet até um ponto conectado pode importar e sincronizar pacotes pré-assinados sem fazer login, preservando a assinatura Ed25519 e o passe PQC originais.",
+    example: "Um barco ou morador que chega à sede do município sincroniza os pacotes pré-assinados da comunidade.",
+    keywords: "boto portador offline dtn norte pacote pre-assinado sem login"
+  },
+  {
+    id: "fauna-tamandua",
+    term: "Tamanduá-bandeira — Vistoriador Proativo S3* (Centro-Oeste)",
+    shortTitle: "Audita obras e contratos caros sem reclamações registradas",
+    summary:
+      "Percorre a fila do Sistema 3* (contratos silenciosos de alto valor) para fazer vistoria independente em campo e verificar se o serviço ou obra foi entregue conforme contratado.",
+    example: "Um contrato milionário sem nenhuma queixa recebe checagem aleatória em campo.",
+    keywords: "tamandua bandeira vistoriador proativo s3* centro-oeste contratos silenciosos"
+  },
+  {
+    id: "fauna-joao-de-barro",
+    term: "João-de-barro — Articulador de Ofícios PQC & Verificador WASM (Sudeste)",
+    shortTitle: "Monta ofícios verificáveis e confere provas criptográficas localmente",
+    summary:
+      "Estrutura dossiês e ofícios assinados em PQC (Ed25519 + ML-DSA-65) para protocolos oficiais (156, Fala.BR, MP, TCE) e confere a integridade Merkle e os vetores do núcleo diretamente em WebAssembly no navegador.",
+    example: "Qualquer coletivo verifica a autenticidade do documento antes de protocolar no órgão.",
+    keywords: "joao de barro articulador oficios pqc verificador wasm sudeste merkle"
+  },
+  {
+    id: "fauna-quero-quero",
+    term: "Quero-quero — Sentinela Anti-Maquiagem em Campo (Sul)",
+    shortTitle: "Confere na rua se a resposta oficial realmente resolveu o problema",
+    summary:
+      "Monitora chamados em Resposta em Análise e mobiliza testemunhas independentes para confirmar ou contestar a solução em campo com quórum comunitário (delta_status_zero), impedindo encerramento de fachada.",
+    example: "Se o órgão disser que tapou o buraco mas a rua segue igual, a contestação escalona automaticamente.",
+    keywords: "quero-quero sentinela anti-maquiagem sul delta_status_zero contestacao"
   }
 ];
 

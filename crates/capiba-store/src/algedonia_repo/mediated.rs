@@ -571,6 +571,8 @@ pub fn submit_mediated_signal(
         entry_hash: entry.entry_hash,
         created_at: entry.created_at,
         reporter_pep_declared: false,
+        carcara_collected: false,
+        carcara_verbal_consent: false,
         burst_review_kind: None,
     })
 }

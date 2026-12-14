@@ -119,6 +119,14 @@ pub(crate) async fn init_pg_civic_schema(client: &impl GenericClient) -> StoreRe
         POSTGRES_SCHEMA_SQL,
     )
     .await?;
+    crate::migrations::run_pg_serialized_migration(
+        client,
+        crate::migrations::PG_CIVIC_MIGRATION_LOCK_KEY,
+        crate::migrations::MIGRATION_0005_VERSION,
+        crate::migrations::MIGRATION_0005_DESCRIPTION,
+        POSTGRES_SCHEMA_SQL,
+    )
+    .await?;
     for &(code, label, loa, sub, prio, desc) in DEFAULT_POLICY_DOMAINS {
         client
             .execute(
@@ -908,5 +916,284 @@ mod tests {
             .await
             .expect("pg dossier");
         assert_eq!(dossier.flagged_anomaly_count, 0);
+    }
+
+    #[tokio::test]
+    async fn postgres_carcara_opt_in_legacy_identity_migration_and_sumula227_suppression() {
+        use std::sync::Arc;
+        use crate::algedonia_repo::{
+            ContractSubjectTargetInput, SubmitSignalInput, SubmitSignalWithTargetInput,
+        };
+        use crate::auth_repo::{
+            ProfileUpdatePolicy, RegisterCitizenInput, UpdateCitizenProfileInput,
+            current_epoch_day,
+        };
+        use crate::ports::{IdentityVaultStore, SignalStorePort};
+        use crate::pqc::HybridKeypair;
+
+        let _pg_guard = crate::pg_test_lock().lock().await;
+        let require_pg = std::env::var("CAPIBA_REQUIRE_PG_TESTS").as_deref() == Ok("1");
+        let (pg_url, id_url) = match (
+            std::env::var("CAPIBA_TEST_POSTGRES_URL"),
+            std::env::var("CAPIBA_TEST_IDENTITY_POSTGRES_URL"),
+        ) {
+            (Ok(c), Ok(i)) if !c.trim().is_empty() && !i.trim().is_empty() => (c, i),
+            _ if require_pg => {
+                panic!(
+                    "CAPIBA_REQUIRE_PG_TESTS=1 exige CAPIBA_TEST_POSTGRES_URL e CAPIBA_TEST_IDENTITY_POSTGRES_URL"
+                );
+            }
+            _ => return,
+        };
+
+        let store = PostgresCivicStore::connect(&pg_url, false).expect("connect pg civic");
+        store.init_schema().await.expect("init pg civic schema");
+        let id_store =
+            PostgresIdentityStore::connect(&id_url, store.clone()).expect("connect pg identity");
+        id_store
+            .init_identity_schema()
+            .await
+            .expect("init pg identity baseline");
+
+        // 1. Simulate a legacy Postgres identity DB that already applied 0001_identity_baseline
+        //    before Carcara columns existed, then verify init_identity_schema() upgrades it cleanly.
+        let id_client = id_store.id_client().await.expect("pg id client");
+        id_client
+            .batch_execute(
+                "DELETE FROM schema_migrations WHERE version = '0005_identity_carcara_opt_in';
+                 ALTER TABLE citizen_accounts
+                     DROP COLUMN IF EXISTS carcara_enabled,
+                     DROP COLUMN IF EXISTS carcara_term_version,
+                     DROP COLUMN IF EXISTS carcara_accepted_at,
+                     DROP COLUMN IF EXISTS carcara_revoked_at;",
+            )
+            .await
+            .expect("simulate legacy pg identity schema");
+        drop(id_client);
+
+        id_store
+            .init_identity_schema()
+            .await
+            .expect("upgrade legacy pg identity schema with 0005");
+
+        let id_client = id_store.id_client().await.expect("pg id client 2");
+        id_client
+            .batch_execute("TRUNCATE TABLE citizen_accounts CASCADE;")
+            .await
+            .expect("truncate pg identity");
+        drop(id_client);
+
+        // Seed minimal territory + authority unit in civic DB
+        let client = store.client().await.expect("pg civic client");
+        client
+            .batch_execute(
+                "INSERT INTO territories (id, parent_id, level, name, created_at) VALUES
+                    ('br-pe-pg-carcara', NULL, 'municipality', 'Recife PG', '2026-01-01T00:00:00Z')
+                 ON CONFLICT (id) DO NOTHING;
+                 INSERT INTO authority_units (id, name, branch, unit_kind, scope_level, can_receive_direct_dispatch, sla_days, active, created_at) VALUES
+                    ('sec-pg-carcara', 'Secretaria Municipal PG', 'executive', 'secretariat_or_ministry', 'municipal', 1, 15, 1, '2026-01-01T00:00:00Z')
+                 ON CONFLICT (id) DO NOTHING;
+                 INSERT INTO authority_territories (authority_unit_id, territory_id, coverage_role) VALUES
+                    ('sec-pg-carcara', 'br-pe-pg-carcara', 'primary')
+                 ON CONFLICT DO NOTHING;
+                 INSERT INTO competence_routing_rules (id, policy_domain_code, demand_nature, federative_sphere, target_unit_kind, target_scope_level, authority_unit_id, raci_role, activation_stage, include_top_k_legislators, notes) VALUES
+                    ('r-pg-carcara-saude', 'saude', 'service_or_infrastructure_gap', 'municipal', 'secretariat_or_ministry', 'municipal', 'sec-pg-carcara', 'primary_executor', 1, 0, 'PG Carcara'),
+                    ('r-pg-carcara-orc', 'orcamento_integridade_administracao', 'service_or_infrastructure_gap', 'municipal', 'secretariat_or_ministry', 'municipal', 'sec-pg-carcara', 'primary_executor', 1, 0, 'PG Carcara')
+                 ON CONFLICT (id) DO NOTHING;
+                 DELETE FROM algedonic_signals WHERE territory_id = 'br-pe-pg-carcara';",
+            )
+            .await
+            .expect("seed pg carcara territory");
+        drop(client);
+
+        // 2. Register, verify CPF + email login (regression test for shifted password_hash column),
+        //    enable Carcara opt-in (regression test for shifted address_hash column), and issue pass.
+        let salt = "pg-carcara-salt-test";
+        let reg_acc = id_store
+            .register_citizen_account_only(
+                RegisterCitizenInput {
+                    cpf_raw: String::from("52998224725"),
+                    display_name: String::from("Coletora Carcara PG"),
+                    email: Some(String::from("carcara.pg@capiba.org.br")),
+                    password: String::from("SenhaForteCarcara#2026"),
+                    two_factor_email_enabled: Some(false),
+                    housing_status: String::from("fixed_residence"),
+                    cep: Some(String::from("50030-230")),
+                    address_street: Some(String::from("Rua do Bom Jesus, 10")),
+                    address_neighborhood: String::from("Recife"),
+                    address_city: String::from("Recife"),
+                    address_state: String::from("PE"),
+                    reference_facility_id: None,
+                    territory_id: Some(String::from("br-pe-pg-carcara")),
+                    public_exposure_status: String::from("none"),
+                    public_exposure_role: None,
+                    public_exposure_org: None,
+                    public_exposure_relationship: None,
+                    lgpd_consent_accepted: Some(true),
+                    lgpd_consent_version: Some(String::from("lgpd-v1-2026")),
+                },
+                salt,
+            )
+            .await
+            .expect("pg register carcara citizen");
+        assert!(!reg_acc.carcara_enabled);
+
+        let by_cpf = id_store
+            .verify_citizen_credentials("52998224725", "SenhaForteCarcara#2026", salt)
+            .await
+            .expect("pg login by CPF");
+        assert_eq!(by_cpf.id, reg_acc.id);
+
+        let by_email = id_store
+            .verify_citizen_credentials(
+                "carcara.pg@capiba.org.br",
+                "SenhaForteCarcara#2026",
+                salt,
+            )
+            .await
+            .expect("pg login by email");
+        assert_eq!(by_email.id, reg_acc.id);
+
+        let (updated, _quota) = id_store
+            .update_citizen_profile(
+                &reg_acc.id,
+                UpdateCitizenProfileInput {
+                    carcara_enabled: Some(true),
+                    carcara_term_version: Some(String::from("carcara-v1-2026")),
+                    carcara_term_accepted: Some(true),
+                    ..Default::default()
+                },
+                salt,
+                ProfileUpdatePolicy::default(),
+            )
+            .await
+            .expect("pg update profile carcara opt-in");
+        assert!(updated.carcara_enabled);
+        assert_eq!(
+            updated.carcara_term_version.as_deref(),
+            Some("carcara-v1-2026")
+        );
+
+        let kp = Arc::new(
+            HybridKeypair::from_seed_material("pg-carcara-test-signing-seed-material-2026")
+                .expect("hybrid kp"),
+        );
+        let pass = id_store
+            .issue_territorial_eligibility_pass(
+                kp,
+                &updated,
+                "br-pe-pg-carcara",
+                &hex::encode([42u8; 32]),
+                current_epoch_day(),
+                None,
+                None,
+            )
+            .await
+            .expect("pg issue carcara eligibility pass");
+        assert!(pass.actor_carcara_enabled);
+
+        // 3. Submit non-contract + public_contract carcara_collected signals on Postgres.
+        let pub_input = SubmitSignalWithTargetInput {
+            base: SubmitSignalInput {
+                preassigned_signal_id: Some(String::from("pg-carcara-pub-1")),
+                territory_id: String::from("br-pe-pg-carcara"),
+                facility_id: None,
+                policy_domain_code: Some(String::from("saude")),
+                demand_nature: String::from("service_or_infrastructure_gap"),
+                federative_sphere: Some(String::from("municipal")),
+                severity: 2,
+                summary: String::from(
+                    "Posto sem dipirona para moradores idosos da comunidade.",
+                ),
+                external_protocol_channel: None,
+                external_protocol_code: None,
+                location_verification_status: String::from("not_provided"),
+                reporter_pseudonym_hash: String::from("pg-carcara-rep-1"),
+                reporter_pep_declared: false,
+                author_corroborate_nullifier: Some(String::from("pg-carcara-nul-1")),
+                author_attest_nullifier: None,
+                protective_mode: false,
+                carcara_collected: true,
+                carcara_verbal_consent: true,
+            },
+            subject: ContractSubjectTargetInput::default(),
+        };
+        let public_sig = store
+            .submit_signal_with_target(&pub_input, None)
+            .await
+            .expect("pg submit public carcara signal");
+        assert_eq!(public_sig.trust_tier, "carcara_collected");
+        assert!(public_sig.carcara_collected);
+        assert!(public_sig.carcara_verbal_consent);
+
+        let ctr_input = SubmitSignalWithTargetInput {
+            base: SubmitSignalInput {
+                preassigned_signal_id: Some(String::from("pg-carcara-ctr-1")),
+                territory_id: String::from("br-pe-pg-carcara"),
+                facility_id: None,
+                policy_domain_code: Some(String::from(
+                    "orcamento_integridade_administracao",
+                )),
+                demand_nature: String::from("service_or_infrastructure_gap"),
+                federative_sphere: Some(String::from("municipal")),
+                severity: 3,
+                summary: String::from(
+                    "Obra contratada paralisada sem execucao no bairro PG.",
+                ),
+                external_protocol_channel: None,
+                external_protocol_code: None,
+                location_verification_status: String::from("not_provided"),
+                reporter_pseudonym_hash: String::from("pg-carcara-rep-1"),
+                reporter_pep_declared: false,
+                author_corroborate_nullifier: Some(String::from("pg-carcara-nul-2")),
+                author_attest_nullifier: None,
+                protective_mode: false,
+                carcara_collected: true,
+                carcara_verbal_consent: true,
+            },
+            subject: ContractSubjectTargetInput {
+                target_subject_kind: Some(String::from("public_contract")),
+                contractor_cnpj: Some(String::from("12345678000195")),
+                ..Default::default()
+            },
+        };
+        let contract_sig = store
+            .submit_signal_with_target(&ctr_input, None)
+            .await
+            .expect("pg submit contract carcara signal");
+        assert_eq!(contract_sig.trust_tier, "carcara_collected");
+
+        // 4. Regression check: Postgres list_signals_page MUST suppress pre-quorum public_contract
+        //    carcara_collected signals (Sumula 227 STJ), while exposing non-contract carcara_collected!
+        let (rows, total) = store
+            .list_signals_page(
+                Some("br-pe-pg-carcara"),
+                None,
+                Some("carcara_collected"),
+                None,
+                50,
+                0,
+            )
+            .await
+            .expect("pg list carcara signals");
+        assert_eq!(total, 1, "only non-contract carcara signal must be listed");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "pg-carcara-pub-1");
+        assert!(rows[0].carcara_collected);
+        assert!(rows[0].carcara_verbal_consent);
+        assert!(
+            rows.iter().all(|r| r.id != "pg-carcara-ctr-1"),
+            "Sumula 227 MUST suppress pre-quorum carcara_collected contract signal on Postgres"
+        );
+
+        // 5. OPEN_TIERS check: find_similar_open_signals surfaces carcara_collected for neighbor corroboration
+        let similar = store
+            .find_similar_open_signals("br-pe-pg-carcara", Some("saude"), None, 10)
+            .await
+            .expect("pg similar open signals");
+        assert!(
+            similar.iter().any(|s| s.id == "pg-carcara-pub-1"),
+            "find_similar_open_signals must include carcara_collected signals"
+        );
     }
 }

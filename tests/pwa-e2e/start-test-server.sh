@@ -16,6 +16,7 @@ export CAPIBA_DB_PATH="$TMP_DIR/capiba.db"
 export CAPIBA_IDENTITY_DB_PATH="$TMP_DIR/identity.db"
 export CAPIBA_CUSTODY_PATH="$TMP_DIR/custody.redb"
 export CAPIBA_STATIC_DATA_DIR="$TMP_DIR/static"
+export CAPIBA_LAKEHOUSE_DIR="$TMP_DIR/lakehouse"
 export CAPIBA_WEB_DIR="$ROOT_DIR/web"
 export CAPIBA_SALT="${CAPIBA_SALT:-capiba-e2e-salt-0123456789abcdef}"
 export CAPIBA_IDENTITY_PEPPER="${CAPIBA_IDENTITY_PEPPER:-capiba-e2e-pepper-0123456789abcdef}"
@@ -31,7 +32,7 @@ API_BIN="${CAPIBA_API_BIN:-$ROOT_DIR/target/debug/capiba-api}"
 ETL_BIN="${CAPIBA_ETL_BIN:-$ROOT_DIR/target/debug/capiba-etl}"
 
 if [ -x "$ETL_BIN" ]; then
-  "$ETL_BIN" --db-path "$CAPIBA_DB_PATH" --static-dir "$CAPIBA_STATIC_DATA_DIR" --sync-catalog --offline >/dev/null 2>&1 || true
+  "$ETL_BIN" --db-path "$CAPIBA_DB_PATH" --static-dir "$CAPIBA_STATIC_DATA_DIR" --lakehouse-dir "$TMP_DIR/lakehouse" --offline >/dev/null 2>&1 || true
 fi
 
 if [ -x "$API_BIN" ]; then

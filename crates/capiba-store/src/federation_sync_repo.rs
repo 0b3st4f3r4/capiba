@@ -138,6 +138,10 @@ pub struct FederatedSignalRecord {
     #[serde(default)]
     pub reporter_pep_declared: bool,
     #[serde(default)]
+    pub carcara_collected: bool,
+    #[serde(default)]
+    pub carcara_verbal_consent: bool,
+    #[serde(default)]
     pub author_corroborate_nullifier: Option<String>,
     #[serde(default)]
     pub author_attest_nullifier: Option<String>,
@@ -679,6 +683,7 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
                     current_escalation_stage, severity, summary,
                     external_protocol_channel, external_protocol_code,
                     location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
+                    carcara_collected, carcara_verbal_consent,
                     author_corroborate_nullifier, author_attest_nullifier,
                     trust_tier, algedonic_score_x100, created_at, updated_at, sla_due_at
              FROM algedonic_signals WHERE id = ?1",
@@ -701,13 +706,15 @@ pub fn build_signal_sync_payload(conn: &Connection, signal_id: &str) -> StoreRes
                     location_verification_status: r.get(13)?,
                     reporter_pseudonym_hash: r.get(14)?,
                     reporter_pep_declared: r.get::<_, i64>(15)? != 0,
-                    author_corroborate_nullifier: r.get(16)?,
-                    author_attest_nullifier: r.get(17)?,
-                    trust_tier: r.get(18)?,
-                    algedonic_score_x100: r.get(19)?,
-                    created_at: r.get(20)?,
-                    updated_at: r.get(21)?,
-                    sla_due_at: r.get(22)?,
+                    carcara_collected: r.get::<_, Option<i64>>(16)?.unwrap_or(0) != 0,
+                    carcara_verbal_consent: r.get::<_, Option<i64>>(17)?.unwrap_or(0) != 0,
+                    author_corroborate_nullifier: r.get(18)?,
+                    author_attest_nullifier: r.get(19)?,
+                    trust_tier: r.get(20)?,
+                    algedonic_score_x100: r.get(21)?,
+                    created_at: r.get(22)?,
+                    updated_at: r.get(23)?,
+                    sla_due_at: r.get(24)?,
                 })
             },
         )
@@ -1422,7 +1429,7 @@ fn apply_municipality_activated_event(
 
 pub(crate) fn tier_rank(tier: &str) -> u8 {
     match tier {
-        "logged" => 0,
+        "logged" | "carcara_collected" => 0,
         "flagged_anomaly" => 1,
         "corroborated" => 2,
         "alert_ready" => 3,
@@ -1522,9 +1529,10 @@ fn apply_algedonic_signal_event(
                 current_escalation_stage, severity, summary,
                 external_protocol_channel, external_protocol_code,
                 location_verification_status, reporter_pseudonym_hash, reporter_pep_declared,
+                carcara_collected, carcara_verbal_consent,
                 author_corroborate_nullifier, author_attest_nullifier,
                 trust_tier, algedonic_score_x100, created_at, updated_at, sla_due_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 sig_in.id,
                 sig_in.protocol_code,
@@ -1542,6 +1550,8 @@ fn apply_algedonic_signal_event(
                 sig_in.location_verification_status,
                 sig_in.reporter_pseudonym_hash,
                 i64::from(sig_in.reporter_pep_declared),
+                i64::from(sig_in.carcara_collected),
+                i64::from(sig_in.carcara_collected && sig_in.carcara_verbal_consent),
                 auth_corr_n,
                 auth_att_n,
                 sig_in.trust_tier,
@@ -2897,5 +2907,146 @@ mod tests {
         let err_cont = apply_federated_event(&node_b, &ev_cont_bad, &trusted)
             .expect_err("tampered contestation signature must fail");
         assert!(matches!(err_cont, StoreError::Auth { status: 401, .. }));
+    }
+
+    #[test]
+    fn carcara_collected_federation_sync_preserves_provenance_and_converges_without_regression() {
+        let mut node_a = setup_node_db();
+        let node_b = setup_node_db();
+        let sk_a = SigningKey::from_bytes(&[51u8; 32]);
+        let trusted_for_b = vec![TrustedPeerKey {
+            node_id: String::from("node-a"),
+            ed25519_pubkey_hex: hex::encode(sk_a.verifying_key().to_bytes()),
+        }];
+
+        let sig = submit_signal(
+            &mut node_a,
+            &SubmitSignalInput {
+                territory_id: String::from("recife"),
+                summary: String::from("Moradores sem acesso a remedios basicos na UBS local."),
+                severity: 2,
+                reporter_pseudonym_hash: String::from("carcara-author-hash"),
+                policy_domain_code: Some(String::from("educacao")),
+                demand_nature: String::from("service_or_infrastructure_gap"),
+                federative_sphere: Some(String::from("municipal")),
+                facility_id: None,
+                external_protocol_channel: None,
+                external_protocol_code: None,
+                location_verification_status: String::from("not_provided"),
+                carcara_collected: true,
+                carcara_verbal_consent: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("submit carcara on node_a");
+        assert_eq!(sig.trust_tier, "carcara_collected");
+
+        // 1. Sync initial carcara_collected signal to node_b and verify provenance preserved.
+        let init_payload = build_signal_sync_payload(&node_a, &sig.signal_id).expect("payload 1");
+        assert_eq!(init_payload["signal"]["carcara_collected"], true);
+        assert_eq!(init_payload["signal"]["carcara_verbal_consent"], true);
+        let ev1 = enqueue_outbox_event(
+            &node_a,
+            &NewOutboxEvent {
+                origin_node_id: String::from("node-a"),
+                event_id: Some(String::from("ev-carcara-init")),
+                event_type: String::from("algedonic_signals"),
+                entity_id: sig.signal_id.clone(),
+                natural_key: sig.signal_id.clone(),
+                payload_json: init_payload.to_string(),
+                actor_proof_json: None,
+                urgent: false,
+                created_at: None,
+            },
+            Some(&sk_a),
+        )
+        .expect("enqueue ev1");
+        apply_federated_event(&node_b, &ev1, &trusted_for_b).expect("apply ev1 on node_b");
+
+        let (tier_b1, carcara_b1, consent_b1): (String, i64, i64) = node_b
+            .query_row(
+                "SELECT trust_tier, carcara_collected, carcara_verbal_consent
+                 FROM algedonic_signals WHERE id = ?1",
+                [&sig.signal_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("node_b row 1");
+        assert_eq!(tier_b1, "carcara_collected");
+        assert_eq!(carcara_b1, 1);
+        assert_eq!(consent_b1, 1);
+
+        // 2. Promote signal on node_a via verified OSC corroboration -> corroborated, sync to node_b.
+        crate::algedonia_repo::corroborate_signal(
+            &mut node_a,
+            &sig.signal_id,
+            "community_org",
+            "org-1",
+            Some("org-1"),
+            None,
+            None,
+        )
+        .expect("osc corroborate on node_a");
+        let promoted_payload =
+            build_signal_sync_payload(&node_a, &sig.signal_id).expect("payload 2");
+        let ev2 = enqueue_outbox_event(
+            &node_a,
+            &NewOutboxEvent {
+                origin_node_id: String::from("node-a"),
+                event_id: Some(String::from("ev-carcara-promoted")),
+                event_type: String::from("algedonic_signals"),
+                entity_id: sig.signal_id.clone(),
+                natural_key: sig.signal_id.clone(),
+                payload_json: promoted_payload.to_string(),
+                actor_proof_json: None,
+                urgent: false,
+                created_at: None,
+            },
+            Some(&sk_a),
+        )
+        .expect("enqueue ev2");
+        apply_federated_event(&node_b, &ev2, &trusted_for_b).expect("apply ev2 on node_b");
+
+        let tier_b2: String = node_b
+            .query_row(
+                "SELECT trust_tier FROM algedonic_signals WHERE id = ?1",
+                [&sig.signal_id],
+                |r| r.get(0),
+            )
+            .expect("node_b row 2");
+        assert_eq!(tier_b2, "corroborated");
+
+        // 3. Replaying an older carcara_collected event MUST NOT regress node_b below corroborated!
+        let ev3_stale = enqueue_outbox_event(
+            &node_a,
+            &NewOutboxEvent {
+                origin_node_id: String::from("node-a"),
+                event_id: Some(String::from("ev-carcara-stale-replay")),
+                event_type: String::from("algedonic_signals"),
+                entity_id: sig.signal_id.clone(),
+                natural_key: sig.signal_id.clone(),
+                payload_json: init_payload.to_string(),
+                actor_proof_json: None,
+                urgent: false,
+                created_at: None,
+            },
+            Some(&sk_a),
+        )
+        .expect("enqueue ev3");
+        apply_federated_event(&node_b, &ev3_stale, &trusted_for_b)
+            .expect("apply stale replay on node_b");
+
+        let (tier_b3, carcara_b3): (String, i64) = node_b
+            .query_row(
+                "SELECT trust_tier, carcara_collected FROM algedonic_signals WHERE id = ?1",
+                [&sig.signal_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("node_b row 3");
+        assert_eq!(
+            tier_b3, "corroborated",
+            "stale carcara_collected replay must never regress corroborated"
+        );
+        assert_eq!(carcara_b3, 1);
     }
 }
