@@ -151,7 +151,7 @@ export async function populateContractedSubjects(territoryId, policyDomainCode =
   const prevValue = select.value;
   contractedSubjectsByOption = new Map();
 
-  if (!territoryId) {
+  if (!territoryId || navigator.onLine === false) {
     state.contractedSubjects = null;
     select.innerHTML = `<option value="">Nenhuma empresa ou concessionária específica</option>`;
     applySelectedContractedSubject(null);
@@ -799,6 +799,10 @@ export async function handleSubmitSignal(event) {
 export async function loadSimilarSignals() {
   const box = $("#similar-signals-box");
   if (!box) return;
+  if (navigator.onLine === false) {
+    box.hidden = true;
+    return;
+  }
   const territory_id = $("#signal-territory")?.value;
   if (!territory_id) {
     box.hidden = true;

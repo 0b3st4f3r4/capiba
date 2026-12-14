@@ -180,7 +180,7 @@ function getMunCacheKey() {
 }
 
 function ensureRepSubtabData(subtab) {
-  if (state.connectionMode !== "online") return;
+  if (state.connectionMode !== "online" || navigator.onLine === false) return;
   const cacheKey = `${getMunCacheKey()}:rep:${subtab}`;
   if (state.loadedTabs[cacheKey]) return;
   state.loadedTabs[cacheKey] = true;
@@ -198,7 +198,7 @@ function ensureRepSubtabData(subtab) {
 }
 
 function ensureCurSubtabData(subtab) {
-  if (state.connectionMode !== "online") return;
+  if (state.connectionMode !== "online" || navigator.onLine === false) return;
   const cacheKey = `${getMunCacheKey()}:cur:${subtab}`;
   if (state.loadedTabs[cacheKey]) return;
   state.loadedTabs[cacheKey] = true;
@@ -276,11 +276,11 @@ function switchTab(tabName, { subtab = null, updateHash = true } = {}) {
     switchRepSubtab(subtab || state.activeRepSubtab || "overview", { updateHash: false });
   } else if (targetTab === "signal") {
     renderSignalAuthBar();
-    if (state.connectionMode === "online") {
+    if (state.connectionMode === "online" && navigator.onLine !== false) {
       loadSimilarSignals();
     }
   } else if (targetTab === "curation") {
-    if (state.connectionMode === "online") {
+    if (state.connectionMode === "online" && navigator.onLine !== false) {
       refreshLedgerAudit();
     }
     switchCurSubtab(subtab || state.activeCurSubtab || "signals", { updateHash: false });
